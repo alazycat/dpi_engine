@@ -1,0 +1,70 @@
+# Build directories
+build/
+builddir/
+out/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.*.swp
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Compiled objects
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+
+# Executables
+*.exe
+*.out
+*.app
+
+# Test coverage
+*.gcda
+*.gcno
+*.gcov
+coverage/
+coverage.info
+
+# Profiling
+*.prof
+gmon.out
+*.log
+
+# Package managers
+node_modules/
+vendor/bundle/
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.orig
+
+# Core dumps
+core
+core.*
+vgcore.*
+
+# Configuration files with sensitive data
+*.env
+*.env.local
+*.secret
+credentials*.json
+*.pem
+*.key

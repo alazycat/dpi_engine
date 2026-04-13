@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: LGPL-3.0
+# Copyright (C) 2026 DPI Engine Authors
+#
+# Test configuration
+
+# cmocka dependency for unit testing
+cmocka_dep = dependency('cmocka', required: true)
+
+# Unit test sources that don't use DPDK (can use UNIT_TESTING)
+simple_test_sources = [
+  'unit/test_utils.c',
+  'unit/test_hash.c',
+  'unit/test_log.c',
+  'unit/test_config.c',
+]
+
+# Unit test sources that use DPDK (avoid UNIT_TESTING macro conflict)
+dpdk_test_sources = [
+  'unit/test_dpi_engine.c',
+  'unit/test_dpi_flow.c',
+  'unit/test_metadata_extract.c',
+]
+
+# Common test dependencies
+test_deps = [dpi_engine_dep, cmocka_dep]
+
+# Build simple tests with UNIT_TESTING
+foreach test_src : simple_test_sources
+  test_name = test_src.split('/')[-1].replace('.c', '')
+
+  test_exe = executable(test_name,
+    test_src,
+    include_directories: inc_dir,
+    dependencies: test_deps,
+    c_args: cflags + ['-DUNIT_TESTING'],
+  )
+
+  test(test_name, test_exe, timeout: 30)
+endforeach
+
+# Build DPDK tests without UNIT_TESTING (avoids macro conflict)
+foreach test_src : dpdk_test_sources
+  test_name = test_src.split('/')[-1].replace('.c', '')
+
+  test_exe = executable(test_name,
+    test_src,
+    include_directories: inc_dir,
+    dependencies: test_deps,
+    c_args: cflags,
+  )
+
+  test(test_name, test_exe, timeout: 30)
+endforeach
+
+# Integration tests (require DPDK)
+if get_option('enable_integration_tests')
+  subdir('integration')
+endif
+
+# Coverage configuration
+if get_option('enable_coverage')
+  coverage_args = ['--coverage', '-fprofile-arcs', '-ftest-coverage']
+  add_project_arguments(coverage_args, language: 'c')
+  add_project_link_arguments(coverage_args, language: 'c')
+endif

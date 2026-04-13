@@ -1,0 +1,5 @@
+# Build options
+option('enable_tests', type: 'boolean', value: false, description: 'Build unit tests')
+option('enable_debug', type: 'boolean', value: false, description: 'Enable debug build')
+option('enable_coverage', type: 'boolean', value: false, description: 'Enable code coverage')
+option('enable_integration_tests', type: 'boolean', value: false, description: 'Build integration tests (requires DPDK)')

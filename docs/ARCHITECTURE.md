@@ -1,0 +1,764 @@
+# DPI引擎架构设计文档
+
+## 1. 项目概述
+
+### 1.1 项目目标
+构建一个基于DPDK的高性能应用层协议解析引擎，实现：
+- **DPI（深度包检测）**：识别应用层协议
+- **元数据提取**：提取HTTP URL、TLS证书、DNS查询等关键信息
+- **文件还原**：独立进程重组和还原传输文件
+
+### 1.2 关键约束
+- 文件还原功能必须在独立进程中运行
+- 主进程与文件还原进程通过高性能IPC通信
+- 底层数据包收发使用DPDK
+
+---
+
+## 2. 技术选型
+
+### 2.1 协议解析库：nDPI
+| 特性 | 说明 |
+|------|------|
+| 协议支持 | 450+ Layer-7协议 |
+| 许可证 | LGPLv3（开源商用友好） |
+| DPDK集成 | 原生支持（example/ndpiReader） |
+| 元数据提取 | 内置HTTP URL、TLS证书、DNS查询等 |
+| 性能 | 已验证100G线速处理能力 |
+
+**选择理由**：
+- 业界验证的开源DPI库，ntop产品家族使用
+- 原生支持DPDK和PF_RING
+- 元数据提取功能完备，无需重复开发
+- 活跃维护，每周更新签名库
+
+### 2.2 进程间通信：DPDK Ring
+| 特性 | 说明 |
+|------|------|
+| 实现方式 | 基于共享内存的无锁环形队列 |
+| 性能 | 零拷贝、无锁、多生产者多消费者 |
+| 内存布局 | 位于DPDK hugepage共享内存 |
+| API | rte_ring_* |
+
+**选择理由**：
+- DPDK原生支持，与DPDK生态无缝集成
+- 高性能：无锁设计、批量操作
+- 多进程安全：Primary/Secondary进程共享
+- 相比System V IPC/消息队列性能更优
+
+### 2.3 构建系统：Meson + Ninja
+- DPDK官方推荐构建系统
+- 比autotools更快更现代
+- 支持跨平台编译
+
+---
+
+## 3. 目录结构
+
+```
+dpi_engine/
+├── docs/                          # 文档目录
+│   ├── ARCHITECTURE.md            # 架构设计文档
+│   ├── DESIGN.md                  # 详细设计文档
+│   └── API.md                     # API文档
+│
+├── src/                           # 源代码
+│   ├── main/                      # 主程序入口
+│   │   ├── dpi_main.c             # DPI主进程入口
+│   │   └── file_restore_main.c    # 文件还原进程入口
+│   │
+│   ├── dpdk/                      # DPDK收发包模块
+│   │   ├── dpdk_port.c            # 端口初始化
+│   │   ├── dpdk_port.h
+│   │   ├── dpdk_ring.c            # Ring队列封装
+│   │   ├── dpdk_ring.h
+│   │   ├── dpdk_mbuf.c            # mbuf处理
+│   │   └── dpdk_mbuf.h
+│   │
+│   ├── dpi/                       # DPI解析模块
+│   │   ├── dpi_engine.c           # nDPI封装
+│   │   ├── dpi_engine.h
+│   │   ├── dpi_flow.c             # 流管理
+│   │   ├── dpi_flow.h
+│   │   └── protocols/             # 自定义协议解析器
+│   │       ├── protocol_http.c
+│   │       ├── protocol_tls.c
+│   │       └── protocol_dns.c
+│   │
+│   ├── metadata/                  # 元数据提取模块
+│   │   ├── metadata_extract.c     # 元数据提取主逻辑
+│   │   ├── metadata_extract.h
+│   │   ├── meta_http.c            # HTTP元数据
+│   │   ├── meta_tls.c             # TLS元数据
+│   │   ├── meta_dns.c             # DNS元数据
+│   │   └── meta_common.h          # 公共定义
+│   │
+│   ├── file_restore/              # 文件还原模块（独立进程）
+│   │   ├── fr_main.c              # 文件还原主循环
+│   │   ├── fr_main.h
+│   │   ├── fr_stream.c            # 流重组
+│   │   ├── fr_stream.h
+│   │   ├── fr_file.c              # 文件重组
+│   │   └── fr_file.h
+│   │
+│   ├── ipc/                       # 进程间通信
+│   │   ├── ipc_ring.c             # DPDK Ring实现
+│   │   ├── ipc_ring.h
+│   │   ├── ipc_msg.c              # 消息定义
+│   │   └── ipc_msg.h
+│   │
+│   ├── common/                    # 公共模块
+│   │   ├── config.c               # 配置解析
+│   │   ├── config.h
+│   │   ├── log.c                  # 日志系统
+│   │   ├── log.h
+│   │   ├── utils.c                # 工具函数
+│   │   ├── utils.h
+│   │   ├── hash.c                 # 哈希表
+│   │   └── hash.h
+│   │
+│   └── include/                   # 公共头文件
+│       ├── dpi_types.h            # 类型定义
+│       ├── dpi_errno.h            # 错误码
+│       └── dpi_const.h            # 常量定义
+│
+├── tests/                         # 测试代码
+│   ├── unit/                      # 单元测试
+│   └── integration/               # 集成测试
+│
+├── config/                        # 配置文件
+│   ├── dpi_engine.conf            # 主配置
+│   └── protocols.conf             # 协议配置
+│
+├── scripts/                       # 脚本
+│   ├── setup_hugepages.sh         # 配置大页
+│   └── start.sh                   # 启动脚本
+│
+├── meson.build                    # Meson构建配置
+├── meson_options.txt              # 构建选项
+└── README.md                      # 项目说明
+```
+
+---
+
+## 4. 核心模块设计
+
+### 4.1 DPDK收发包模块 (`src/dpdk/`)
+
+#### 4.1.1 主要功能
+- 端口初始化与配置
+- 接收队列管理（Rx）
+- 发送队列管理（Tx，可选用于IPS模式）
+- mbuf池管理
+
+#### 4.1.2 关键结构
+
+```c
+/* dpdk_port.h */
+
+/* 端口配置 */
+struct dpdk_port_config {
+    uint16_t port_id;           /* 端口ID */
+    uint16_t nb_rx_queues;     /* Rx队列数 */
+    uint16_t nb_tx_queues;     /* Tx队列数 */
+    uint16_t rx_desc;          /* Rx描述符数量 */
+    uint16_t tx_desc;          /* Tx描述符数量 */
+    uint32_t mbuf_pool_size;   /* mbuf池大小 */
+};
+
+/* 端口上下文 */
+struct dpdk_port_ctx {
+    uint16_t port_id;
+    struct rte_mempool *mbuf_pool;
+    uint16_t nb_rx_queues;
+    uint16_t nb_tx_queues;
+};
+```
+
+#### 4.1.3 主要接口
+
+```c
+/* 端口初始化 */
+int dpdk_port_init(struct dpdk_port_config *cfg, struct dpdk_port_ctx **ctx);
+
+/* 端口启动 */
+int dpdk_port_start(struct dpdk_port_ctx *ctx);
+
+/* 接收数据包 */
+uint16_t dpdk_rx_burst(struct dpdk_port_ctx *ctx, uint16_t queue_id,
+                       struct rte_mbuf **mbufs, uint16_t nb_mbufs);
+
+/* 发送数据包 */
+uint16_t dpdk_tx_burst(struct dpdk_port_ctx *ctx, uint16_t queue_id,
+                       struct rte_mbuf **mbufs, uint16_t nb_mbufs);
+
+/* 端口停止 */
+void dpdk_port_stop(struct dpdk_port_ctx *ctx);
+```
+
+### 4.2 DPI解析模块 (`src/dpi/`)
+
+#### 4.2.1 主要功能
+- nDPI库初始化与管理
+- 流状态跟踪
+- 协议识别
+- 自定义协议解析器扩展
+
+#### 4.2.2 关键结构
+
+```c
+/* dpi_flow.h */
+
+/* 流标识（5元组） */
+struct flow_key {
+    uint32_t src_ip;
+    uint32_t dst_ip;
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint8_t  protocol;      /* TCP=6, UDP=17 */
+    uint16_t vlan_id;
+};
+
+/* 流状态 */
+struct dpi_flow {
+    struct flow_key key;
+    struct ndpi_flow *ndpi_flow;  /* nDPI流结构 */
+    uint8_t protocol_detected;    /* 协议已识别标志 */
+    uint16_t protocol_id;          /* 识别的协议ID */
+    uint64_t bytes_in;             /* 入方向字节数 */
+    uint64_t bytes_out;            /* 出方向字节数 */
+    uint32_t packets_in;           /* 入方向包数 */
+    uint32_t packets_out;          /* 出方向包数 */
+    time_t   start_time;           /* 流开始时间 */
+    time_t   last_time;            /* 最后活跃时间 */
+};
+
+/* DPI引擎上下文 */
+struct dpi_engine_ctx {
+    ndpi_detector *ndpi;
+    struct dpi_flow **flow_table;  /* 流哈希表 */
+    uint32_t flow_table_size;
+    uint32_t max_flows;
+};
+```
+
+#### 4.2.3 主要接口
+
+```c
+/* DPI引擎初始化 */
+int dpi_engine_init(struct dpi_engine_config *cfg, struct dpi_engine_ctx **ctx);
+
+/* 处理单个数据包 */
+int dpi_process_packet(struct dpi_engine_ctx *ctx, struct rte_mbuf *mbuf,
+                       struct dpi_flow **flow);
+
+/* 获取流识别的协议 */
+int dpi_get_protocol(struct dpi_flow *flow, struct dpi_proto_info *info);
+
+/* 流超时检测 */
+void dpi_check_flow_timeout(struct dpi_engine_ctx *ctx, time_t timeout);
+
+/* 流销毁 */
+void dpi_flow_destroy(struct dpi_flow *flow);
+```
+
+### 4.3 元数据提取模块 (`src/metadata/`)
+
+#### 4.3.1 主要功能
+- 根据协议类型提取关键元数据
+- 元数据格式化输出
+- 支持的元数据类型：
+  - HTTP: URL, User-Agent, Content-Type, Host
+  - TLS: SNI, 证书信息, 加密套件
+  - DNS: 查询域名, 响应IP
+  - SMTP: 发件人, 收件人
+  - FTP: 用户名, 文件名
+
+#### 4.3.2 关键结构
+
+```c
+/* meta_common.h */
+
+/* 元数据类型 */
+enum meta_type {
+    META_HTTP = 1,
+    META_TLS,
+    META_DNS,
+    META_SMTP,
+    META_FTP,
+};
+
+/* 通用元数据头部 */
+struct metadata_header {
+    enum meta_type type;
+    uint32_t length;
+    uint64_t flow_id;      /* 关联的流ID */
+    uint64_t timestamp;
+};
+
+/* HTTP元数据 */
+struct metadata_http {
+    struct metadata_header hdr;
+    char *method;          /* GET/POST/... */
+    char *url;             /* 完整URL */
+    char *host;
+    char *user_agent;
+    char *content_type;
+    char *referer;
+};
+
+/* TLS元数据 */
+struct metadata_tls {
+    struct metadata_header hdr;
+    char *sni;             /* Server Name Indication */
+    char *issuer;
+    char *subject;
+    char *serial_number;
+    uint16_t cipher_suite;
+    uint8_t tls_version;   /* 1.2, 1.3 */
+};
+
+/* DNS元数据 */
+struct metadata_dns {
+    struct metadata_header hdr;
+    char *query_name;
+    uint16_t query_type;   /* A, AAAA, MX, ... */
+    uint32_t *response_ips;
+    uint16_t response_ip_count;
+};
+```
+
+### 4.4 文件还原模块 (`src/file_restore/`)
+
+#### 4.4.1 功能定位
+- **独立进程运行**
+- 接收来自主进程的重组请求
+- 流重组（TCP序列号处理）
+- 文件完整性与格式检测
+- 文件存储管理
+
+#### 4.4.2 关键结构
+
+```c
+/* fr_stream.h */
+
+/* TCP流重组状态 */
+struct tcp_stream {
+    struct flow_key key;
+    uint32_t next_seq_expected;   /* 期望的序列号 */
+    struct rte_ring *segment_ring; /* 报文段队列 */
+    struct tcp_segment *segments;  /* 排序后的段列表 */
+    uint32_t total_bytes;
+    uint8_t  state;               /* TCP状态机 */
+};
+
+/* 文件重组状态 */
+struct file_context {
+    uint64_t file_id;
+    struct tcp_stream *stream;
+    uint8_t *file_buffer;         /* 文件缓冲区 */
+    uint32_t buffer_size;
+    uint32_t bytes_received;
+    char *filename;               /* 提取的文件名 */
+    char *content_type;           /* MIME类型 */
+    uint8_t  complete;            /* 是否完整 */
+};
+
+/* 文件还原进程上下文 */
+struct fr_process_ctx {
+    struct rte_ring *request_ring;  /* 从主进程接收请求 */
+    struct rte_ring *response_ring; /* 向主进程回复 */
+    struct file_context **files_table; /* 文件上下文哈希表 */
+    uint32_t max_files;
+    char *output_dir;               /* 文件输出目录 */
+};
+```
+
+#### 4.4.3 主循环伪代码
+
+```c
+void file_restore_main_loop(struct fr_process_ctx *ctx) {
+    struct ipc_msg *msg;
+
+    while (!stop_requested) {
+        /* 1. 从Ring队列获取请求 */
+        if (rte_ring_dequeue(ctx->request_ring, (void **)&msg) == 0) {
+
+            switch (msg->type) {
+            case IPC_MSG_FILE_START:
+                /* 开始新文件还原 */
+                handle_file_start(ctx, msg);
+                break;
+
+            case IPC_MSG_FILE_DATA:
+                /* 文件数据块 */
+                handle_file_data(ctx, msg);
+                break;
+
+            case IPC_MSG_FILE_END:
+                /* 文件结束 */
+                handle_file_end(ctx, msg);
+                break;
+
+            case IPC_MSG_FLOW_EXPIRE:
+                /* 流超时，清理资源 */
+                handle_flow_expire(ctx, msg);
+                break;
+            }
+        }
+
+        /* 2. 处理超时文件 */
+        check_timeout_files(ctx);
+
+        /* 3. 写入完整文件到磁盘 */
+        flush_completed_files(ctx);
+    }
+}
+```
+
+### 4.5 进程间通信模块 (`src/ipc/`)
+
+#### 4.5.1 通信架构
+
+```
+┌────────────────────┐                    ┌────────────────────┐
+│                    │  request_ring      │                    │
+│   DPI主进程        │ ─────────────────► │  文件还原进程       │
+│   (Primary)        │                    │  (Secondary)       │
+│                    │ ◄───────────────── │                    │
+│                    │  response_ring     │                    │
+└────────────────────┘                    └────────────────────┘
+```
+
+#### 4.5.2 消息格式
+
+```c
+/* ipc_msg.h */
+
+/* 消息类型 */
+enum ipc_msg_type {
+    IPC_MSG_FILE_START = 1,    /* 开始文件还原 */
+    IPC_MSG_FILE_DATA,         /* 文件数据 */
+    IPC_MSG_FILE_END,          /* 文件结束 */
+    IPC_MSG_FILE_COMPLETE,     /* 文件还原完成（响应） */
+    IPC_MSG_FLOW_EXPIRE,       /* 流超时 */
+    IPC_MSG_ERROR,             /* 错误 */
+};
+
+/* IPC消息头部 */
+struct ipc_msg_hdr {
+    enum ipc_msg_type type;
+    uint32_t length;
+    uint64_t msg_id;          /* 消息唯一ID */
+    uint64_t flow_id;         /* 关联的流ID */
+};
+
+/* 文件开始消息 */
+struct ipc_msg_file_start {
+    struct ipc_msg_hdr hdr;
+    struct flow_key key;
+    char filename[256];
+    char content_type[64];
+    uint64_t file_id;
+};
+
+/* 文件数据消息 */
+struct ipc_msg_file_data {
+    struct ipc_msg_hdr hdr;
+    uint64_t file_id;
+    uint32_t seq_num;         /* 序列号 */
+    uint32_t data_len;
+    uint8_t  data[0];         /* 可变长度数据 */
+};
+
+/* 文件完成响应 */
+struct ipc_msg_file_complete {
+    struct ipc_msg_hdr hdr;
+    uint64_t file_id;
+    char    filepath[512];    /* 保存的文件路径 */
+    uint8_t  success;         /* 是否成功 */
+    uint32_t file_size;       /* 文件大小 */
+};
+```
+
+#### 4.5.3 DPDK Ring初始化
+
+```c
+/* 主进程：创建共享Ring */
+struct rte_ring *request_ring;
+struct rte_ring *response_ring;
+
+request_ring = rte_ring_create("file_request_ring",
+                                RING_SIZE,
+                                rte_socket_id(),
+                                RING_F_SP_ENQ | RING_F_SC_DEQ);
+
+response_ring = rte_ring_create("file_response_ring",
+                                 RING_SIZE,
+                                 rte_socket_id(),
+                                 RING_F_SP_ENQ | RING_F_SC_DEQ);
+
+/* 文件还原进程：从共享内存获取Ring */
+struct rte_ring *request_ring = rte_ring_lookup("file_request_ring");
+struct rte_ring *response_ring = rte_ring_lookup("file_response_ring");
+```
+
+---
+
+## 5. 数据流设计
+
+### 5.1 主进程数据流
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                          DPI主进程 (Primary)                          │
+│                                                                       │
+│   ┌─────────────┐    ┌─────────────┐    ┌─────────────┐              │
+│   │             │    │             │    │             │              │
+│   │  DPDK Rx    │───►│  DPI解析    │───►│ 元数据提取   │              │
+│   │  (收发包)   │    │  (nDPI)     │    │             │              │
+│   │             │    │             │    │             │              │
+│   └─────────────┘    └──────┬──────┘    └──────┬──────┘              │
+│                              │                   │                    │
+│                              │                   │                    │
+│                              ▼                   ▼                    │
+│                      ┌─────────────┐      ┌─────────────┐            │
+│                      │             │      │             │            │
+│                      │  流表管理    │      │ 输出队列    │            │
+│                      │             │      │ (日志/API)  │            │
+│                      └──────┬──────┘      └─────────────┘            │
+│                             │                                        │
+│                             │ 检测到文件传输                          │
+│                             ▼                                        │
+│                      ┌─────────────┐                                │
+│                      │             │                                │
+│                      │ IPC发送请求  │───────────────────────┐        │
+│                      │             │                       │        │
+│                      └─────────────┘                       │        │
+│                                                            │        │
+└────────────────────────────────────────────────────────────│────────┘
+                                                             │
+                                                             ▼
+                                                    ┌───────────────┐
+                                                    │  request_ring │
+                                                    └───────┬───────┘
+                                                            │
+                                                            ▼
+```
+
+### 5.2 文件还原进程数据流
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                      文件还原进程 (Secondary)                          │
+│                                                                       │
+│   ┌─────────────┐    ┌─────────────┐    ┌─────────────┐              │
+│   │             │    │             │    │             │              │
+│   │ Ring接收    │───►│ TCP流重组    │───►│ 文件重组     │              │
+│   │             │    │             │    │             │              │
+│   └─────────────┘    └─────────────┘    └──────┬──────┘              │
+│                                                 │                    │
+│                                                 ▼                    │
+│                                          ┌─────────────┐            │
+│                                          │             │            │
+│                                          │ 文件完整性   │            │
+│                                          │ 检测        │            │
+│                                          └──────┬──────┘            │
+│                                                 │                    │
+│                                                 ▼                    │
+│                                          ┌─────────────┐            │
+│                                          │             │            │
+│                                          │ 写入磁盘    │            │
+│                                          │             │            │
+│                                          └──────┬──────┘            │
+│                                                 │                    │
+│                                                 ▼                    │
+│                                          ┌─────────────┐            │
+│                                          │             │            │
+│                                          │ 响应队列    │─────────►  │
+│                                          │             │            │
+│                                          └─────────────┘            │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### 5.3 完整数据流时序
+
+```
+时间轴 │ DPI主进程                  │ IPC Ring          │ 文件还原进程
+    ──┼───────────────────────────┼───────────────────┼─────────────────
+      │                           │                   │
+ T0   │ DPDK收到数据包             │                   │
+      │ ├─> DPI协议识别            │                   │
+      │ ├─> 检测到HTTP文件下载     │                   │
+      │                           │                   │
+ T1   │ 发送 IPC_MSG_FILE_START   │                   │
+      │ ─────────────────────────►│                   │
+      │                           │ ──────────────────►│ 创建文件上下文
+      │                           │                   │
+ T2   │ 收到文件数据包             │                   │
+      │ 发送 IPC_MSG_FILE_DATA    │                   │
+      │ ─────────────────────────►│                   │
+      │                           │ ──────────────────►│ 缓存数据
+      │                           │                   │
+ T3   │ ... (重复T2)              │                   │
+      │                           │                   │
+ T4   │ 文件传输结束               │                   │
+      │ 发送 IPC_MSG_FILE_END     │                   │
+      │ ─────────────────────────►│                   │
+      │                           │ ──────────────────►│ 完成文件重组
+      │                           │                   │ ├─> 完整性校验
+      │                           │                   │ ├─> 写入磁盘
+      │                           │                   │
+ T5   │                           │◄────────────────── │
+      │◄────────────────────────── │ IPC_MSG_FILE_COMPLETE
+      │ 收到文件还原结果           │                   │
+      │                           │                   │
+```
+
+---
+
+## 6. DPDK多进程模型
+
+### 6.1 进程模型选择
+
+采用 **非对称多进程模型 (Asymmetric/Non-Peer)**：
+- Primary进程：DPI主进程，负责收包、解析、元数据提取
+- Secondary进程：文件还原进程，独立运行
+
+### 6.2 启动流程
+
+```bash
+# 1. 配置大页内存
+./scripts/setup_hugepages.sh
+
+# 2. 启动DPI主进程 (Primary)
+sudo ./dpi_main -c 0x0F -n 4 --file-prefix=dpi_engine -- -c config/dpi_engine.conf
+
+# 3. 启动文件还原进程 (Secondary)
+sudo ./file_restore_main -c 0xF0 -n 4 --file-prefix=dpi_engine --proc-type=secondary -- -c config/dpi_engine.conf -o /var/dpi_files
+```
+
+### 6.3 关键参数说明
+
+| 参数 | Primary进程 | Secondary进程 | 说明 |
+|------|-------------|---------------|------|
+| `--file-prefix` | dpi_engine | dpi_engine | **必须相同**，共享内存标识 |
+| `--proc-type` | primary | secondary | 进程类型 |
+| `-c` (coremask) | 0x0F | 0xF0 | **必须不同**，避免CPU竞争 |
+| 共享对象 | 主动创建 | 主动查找 | Ring、mempool等 |
+
+---
+
+## 7. 配置管理
+
+### 7.1 主配置文件 (`config/dpi_engine.conf`)
+
+```ini
+[dpdk]
+# 端口配置
+port_id = 0
+nb_rx_queues = 2
+nb_tx_queues = 2
+rx_desc = 1024
+tx_desc = 1024
+mbuf_pool_size = 8192
+
+# CPU核心绑定
+rx_lcore = 0,1
+worker_lcore = 2,3
+
+[dpi]
+# 流表大小
+flow_table_size = 65536
+max_flows = 1000000
+flow_timeout = 300        # 流超时（秒）
+
+# 协议配置
+enable_protocols = http,https,dns,ftp,smtp,pop3,imap
+
+[metadata]
+# 输出配置
+output_type = json        # json, syslog, kafka
+output_path = /var/log/dpi/metadata.json
+batch_size = 1000
+batch_timeout = 5         # 批量输出超时（秒）
+
+[file_restore]
+# IPC配置
+request_ring_size = 4096
+response_ring_size = 1024
+
+[log]
+level = INFO              # DEBUG, INFO, WARN, ERROR
+path = /var/log/dpi/
+```
+
+---
+
+## 8. 性能优化要点
+
+### 8.1 DPDK层
+- 使用RSS+CRC哈希实现流量分发
+- 批量收发包 (`rte_eth_rx_burst`)
+- 多队列(rx/tx)绑定不同CPU核心
+- 独占CPU核心（避免调度）
+
+### 8.2 DPI层
+- 流查找使用DPDK cuckoo hash (`rte_hash`)
+- 定期批量清理超时流
+- nDPI检测结果缓存
+
+### 8.3 IPC层
+- 单生产者单消费者模式 (`RING_F_SP_ENQ | RING_F_SC_DEQ`)
+- 批量消息入队（减少内存屏障）
+- 消息内存池预分配
+
+### 8.4 文件还原层
+- 零拷贝数据传递（共享内存指针）
+- 异步磁盘写入
+- 大文件分块处理
+
+---
+
+## 9. 扩展性设计
+
+### 9.1 新增协议解析
+
+1. 在 `src/dpi/protocols/` 添加新协议文件
+2. 注册协议检测回调
+3. 在配置文件启用协议
+
+### 9.2 多文件还原进程
+
+可扩展为多个Secondary进程：
+```
+┌──────────┐     ┌──────────────┐
+│ DPI主进程 ├────►│ request_ring │
+└──────────┘     └───┬──────┬───┘
+                     │      │
+              ┌──────┘      └──────┐
+              ▼                    ▼
+       ┌─────────────┐      ┌─────────────┐
+       │ 文件还原#1   │      │ 文件还原#2   │
+       └─────────────┘      └─────────────┘
+```
+
+通过流哈希分流到不同进程。
+
+---
+
+## 10. 参考资源
+
+### 10.1 官方资料
+- [nDPI GitHub](https://github.com/ntop/nDPI) - 协议解析库
+- [DPDK官方文档](https://doc.dpdk.org/) - DPDK技术文档
+- [DPDK多进程示例](https://doc.dpdk.org/guides/sample_app_ug/multi_process.html)
+
+### 10.2 技术论文
+- Luca Deri, "nDPI: Open-source high-speed deep packet inspection" (IWCMC 2014)
+- "Using nDPI over DPDK to Classify and Block Unwanted Network Traffic" (DPDK Summit 2018)
+
+---
+
+*文档版本: v1.0*
+*创建日期: 2026-04-13*
