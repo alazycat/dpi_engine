@@ -1,0 +1,230 @@
+name: DPI Engine CI/CD
+
+on:
+  push:
+    branches: [ main, master, develop ]
+  pull_request:
+    branches: [ main, master, develop ]
+
+env:
+  CC: gcc
+  CXX: g++
+
+jobs:
+  # ============================================
+  # Build & Test Job
+  # ============================================
+  build-and-test:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y \
+            build-essential \
+            meson \
+            ninja-build \
+            pkg-config \
+            libnuma-dev \
+            python3 \
+            python3-pip \
+            git \
+            cppcheck \
+            lcov \
+            doxygen \
+            graphviz
+
+      - name: Install DPDK
+        run: |
+          apt-get install -y \
+            dpdk \
+            libdpdk-dev \
+            dpdk-dev
+
+      - name: Setup build directory
+        run: |
+          meson setup build \
+            -Denable_tests=true \
+            -Denable_coverage=true \
+            -Denable_debug=true \
+            -Dwerror=true
+
+      - name: Build
+        run: ninja -C build
+
+      - name: Static analysis (cppcheck)
+        run: |
+          cppcheck --version
+          cppcheck \
+            --enable=all \
+            --std=c11 \
+            --suppress=missingIncludeSystem \
+            --error-exitcode=1 \
+            --inline-suppr \
+            -I src/include \
+            src/ 2>&1 | tee cppcheck-report.txt
+
+      - name: Upload cppcheck report
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: cppcheck-report
+          path: cppcheck-report.txt
+
+      - name: Run unit tests
+        run: |
+          ninja -C build test || (cat build/meson-logs/testlog.txt && exit 1)
+
+      - name: Generate coverage report
+        run: |
+          cd build
+          lcov --capture --directory . --output-file coverage.info
+          lcov --remove coverage.info '/usr/*' --output-file coverage.info
+          lcov --list coverage.info
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: build/coverage.info
+          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Archive build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-output
+          path: |
+            build/dpi_main
+            build/file_restore_main
+          retention-days: 7
+
+  # ============================================
+  # Security Scan Job
+  # ============================================
+  security-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'table'
+          exit-code: '0'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+
+      - name: Run Semgrep security scan
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: >-
+            p/security-audit
+            p/secrets
+            p/c
+
+  # ============================================
+  # Code Quality Check Job
+  # ============================================
+  code-quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check for secrets
+        run: |
+          # Check for potential secrets
+          if grep -rE "(password|secret|api_key|token)\s*=\s*['\"][^'\"]+['\"]" src/; then
+            echo "ERROR: Potential secrets found in source code"
+            exit 1
+          fi
+          echo "No secrets detected"
+
+      - name: Check file encoding
+        run: |
+          # Ensure all C files are UTF-8
+          find src/ -name "*.c" -o -name "*.h" | while read file; do
+            if ! file -b --mime-encoding "$file" | grep -q "utf-8\|us-ascii"; then
+              echo "ERROR: $file is not UTF-8 encoded"
+              exit 1
+            fi
+          done
+          echo "All files have correct encoding"
+
+      - name: Check for trailing whitespace
+        run: |
+          if find src/ -name "*.c" -o -name "*.h" | xargs grep -l '[[:space:]]$'; then
+            echo "WARNING: Files with trailing whitespace found"
+          fi
+
+      - name: Check for TODO/FIXME
+        run: |
+          echo "TODO/FIXME items:"
+          grep -rn "TODO\|FIXME" src/ || echo "No TODO/FIXME items found"
+
+  # ============================================
+  # Documentation Build Job
+  # ============================================
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Doxygen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y doxygen graphviz
+
+      - name: Generate documentation
+        run: |
+          if [ -f "Doxyfile" ]; then
+            doxygen Doxyfile
+            echo "Documentation generated"
+          else
+            echo "No Doxyfile found, skipping documentation generation"
+          fi
+
+  # ============================================
+  # Release Job (on tags)
+  # ============================================
+  release:
+    needs: [build-and-test, security-scan, code-quality]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build dpdk libdpdk-dev
+
+      - name: Build release
+        run: |
+          meson setup build --buildtype=release -Denable_tests=false
+          ninja -C build
+
+      - name: Create release archive
+        run: |
+          VERSION=${GITHUB_REF#refs/tags/}
+          tar -czvf dpi-engine-${VERSION}.tar.gz \
+            -C build dpi_main file_restore_main \
+            -C .. config scripts README.md LICENSE
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: dpi-engine-*.tar.gz
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

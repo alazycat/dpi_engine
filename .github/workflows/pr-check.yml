@@ -1,0 +1,66 @@
+name: PR Check
+
+on:
+  pull_request:
+    branches: [ main, master, develop ]
+
+jobs:
+  check-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check PR title format
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          # Check conventional commit format
+          if ! echo "$PR_TITLE" | grep -qE "^(feat|fix|refactor|docs|test|chore|perf|ci)(\(.+\))?: .+"; then
+            echo "ERROR: PR title must follow conventional commit format"
+            echo "Example: 'feat: Add new protocol parser' or 'fix: Resolve memory leak in flow manager'"
+            exit 1
+          fi
+          echo "PR title format is valid"
+
+      - name: Check for large files
+        run: |
+          # Check for files larger than 1MB
+          large_files=$(find . -type f -size +1M -not -path './.git/*' -not -path './build/*')
+          if [ -n "$large_files" ]; then
+            echo "WARNING: Large files detected:"
+            echo "$large_files"
+          fi
+
+      - name: Check branch name
+        env:
+          BRANCH_NAME: ${{ github.head_ref }}
+        run: |
+          # Check branch naming convention
+          if ! echo "$BRANCH_NAME" | grep -qE "^(feature|bugfix|hotfix|release|docs|refactor)/.+$"; then
+            echo "WARNING: Branch name does not follow convention"
+            echo "Recommended: feature/description, bugfix/description, hotfix/description"
+          fi
+
+      - name: Count changed files
+        run: |
+          # Get number of changed files
+          changed_files=$(git diff --name-only origin/${{ github.base_ref }}...HEAD | wc -l)
+          echo "Changed files: $changed_files"
+
+          if [ "$changed_files" -gt 50 ]; then
+            echo "WARNING: Large number of files changed ($changed_files). Consider splitting into smaller PRs."
+          fi
+
+      - name: Check for merge conflicts
+        run: |
+          git fetch origin ${{ github.base_ref }}
+          git merge --no-commit --no-ff origin/${{ github.base_ref }}
+          if git status | grep -q "Unmerged paths"; then
+            echo "ERROR: Merge conflicts detected. Please resolve before merging."
+            git merge --abort
+            exit 1
+          fi
+          git merge --abort

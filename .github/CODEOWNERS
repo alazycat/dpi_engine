@@ -1,0 +1,24 @@
+# CODEOWNERS - Define code ownership for review requirements
+
+# Default owners for everything
+* @netmare
+
+# Source code ownership
+/src/dpdk/ @netmare
+/src/dpi/ @netmare
+/src/metadata/ @netmare
+/src/file_restore/ @netmare
+/src/ipc/ @netmare
+/src/common/ @netmare
+
+# Documentation
+/docs/ @netmare
+/README.md @netmare
+/CLAUDE.md @netmare
+
+# Build configuration
+/meson.build @netmare
+/meson_options.txt @netmare
+
+# CI/CD configuration
+/.github/ @netmare
