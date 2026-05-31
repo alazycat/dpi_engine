@@ -48,6 +48,7 @@ dpdk_sources = files(
   'src/dpdk/dpdk_port.c',
   'src/dpdk/dpdk_ring.c',
   'src/dpdk/dpdk_mbuf.c',
+  'src/dpdk/dpdk_hash.c',
 )
 
 dpdk_deps = [dpdk_dep]

@@ -9,6 +9,8 @@
 #include <unistd.h>
 
 #include <rte_malloc.h>
+#include <rte_pause.h>
+#include <rte_cycles.h>
 
 #include "ipc_ring.h"
 #include "../dpdk/dpdk_ring.h"
@@ -43,11 +45,13 @@ static const ipc_ring_config_t default_config = {
  * ============================================================================ */
 
 /**
- * @brief Wait with timeout
+ * @brief Wait with timeout and adaptive backoff
  */
 static bool wait_for_ring(dpdk_ring_t *ring, uint32_t timeout_ms, bool wait_for_data)
 {
     uint64_t start, elapsed;
+    uint32_t spin_count = 0;
+    const uint32_t spin_limit = 1000;  /* Spin for ~1us before yielding */
 
     if (timeout_ms == 0) {
         return true; /* No wait, just try */
@@ -72,8 +76,15 @@ static bool wait_for_ring(dpdk_ring_t *ring, uint32_t timeout_ms, bool wait_for_
             return false;
         }
 
-        /* Small delay to avoid busy spinning */
-        usleep(1000);
+        /* Adaptive backoff: spin briefly, then yield */
+        if (spin_count < spin_limit) {
+            /* Busy spin for low latency */
+            spin_count++;
+            rte_pause();
+        } else {
+            /* Yield CPU after spin limit */
+            rte_delay_us(1);
+        }
 
     } while (true);
 }

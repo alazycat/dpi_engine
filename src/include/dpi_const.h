@@ -27,7 +27,8 @@ extern "C" {
 
 /* Default DPDK parameters */
 #define DPI_DEFAULT_MBUF_SIZE       2048        /**< Default mbuf data size */
-#define DPI_DEFAULT_MBUF_CACHE_SIZE 256         /**< Per-core cache size */
+#define DPI_DEFAULT_MBUF_CACHE_SIZE 512         /**< Per-core cache size (optimized for performance) */
+#define DPI_DEFAULT_CACHE_SIZE      DPI_DEFAULT_MBUF_CACHE_SIZE /**< Alias for cache size */
 #define DPI_DEFAULT_RING_SIZE       4096        /**< Default ring queue size */
 #define DPI_DEFAULT_BURST_SIZE      32          /**< Default burst size */
 

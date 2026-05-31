@@ -73,3 +73,18 @@ if get_option('enable_coverage')
   add_project_arguments(coverage_args, language: 'c')
   add_project_link_arguments(coverage_args, language: 'c')
 endif
+
+# Performance tests (not run automatically, use 'run_perf_tests.sh')
+executable('test_perf_hash',
+  'perf/test_perf_hash.c',
+  include_directories: inc_dir,
+  dependencies: [dpi_engine_dep],
+  c_args: cflags,
+)
+
+executable('test_perf_ipc',
+  'perf/test_perf_ipc.c',
+  include_directories: inc_dir,
+  dependencies: [dpi_engine_dep],
+  c_args: cflags,
+)

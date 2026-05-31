@@ -318,7 +318,8 @@ int main(int argc, char **argv)
     port_config.rx_desc = config_get_uint("dpdk", "rx_desc", DPI_DEFAULT_RX_DESC);
     port_config.tx_desc = config_get_uint("dpdk", "tx_desc", DPI_DEFAULT_TX_DESC);
     port_config.mbuf_pool_size = config_get_uint("dpdk", "mbuf_pool_size", DPI_DEFAULT_MEMPOOL_SIZE);
-    port_config.mbuf_data_size = DPI_DEFAULT_MBUF_SIZE;
+    port_config.mbuf_cache_size = config_get_uint("dpdk", "mbuf_cache_size", DPI_DEFAULT_CACHE_SIZE);
+    port_config.mbuf_data_size = config_get_uint("dpdk", "mbuf_data_size", DPI_DEFAULT_MBUF_SIZE);
     port_config.socket_id = -1;
     port_config.promiscuous = true;
     port_config.rss_enable = true;
