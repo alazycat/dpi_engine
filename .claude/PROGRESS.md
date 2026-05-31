@@ -31,7 +31,12 @@
 |------|------|------|--------|------|
 | dpi_engine.c/h | ✅ | 85% | - | nDPI封装骨架完成，已添加内存策略文档 |
 | dpi_flow.c/h | ✅ | 85% | - | 流管理骨架完成 |
-| protocols/ | ❌ | 0% | - | **待创建** - 自定义协议解析器 |
+| protocols/proto_parser.c/h | ✅ | 85% | - | 协议解析器框架 |
+| protocols/proto_mysql.c | ✅ | 80% | - | MySQL协议解析器 |
+| protocols/proto_redis.c | ✅ | 80% | - | Redis协议解析器 |
+| protocols/proto_modbus.c | ✅ | 80% | - | Modbus工业协议解析器 |
+| protocols/proto_mqtt.c | ✅ | 80% | - | MQTT消息协议解析器 |
+| protocols/proto_postgres.c | ✅ | 80% | - | PostgreSQL协议解析器 |
 
 ### 元数据提取模块
 | 组件 | 状态 | 进度 | 负责人 | 备注 |
@@ -129,7 +134,7 @@
 |----|------|----------|------|----------|----------|
 | R001 | dpdk_mbuf模块未创建 | 🔴 高 | ✅ 已解决 | 2026-05-31 | 已实现 |
 | R002 | 元数据提取器未实现 | 🔴 高 | ✅ 已解决 | 2026-05-31 | 已拆分实现 |
-| R003 | 自定义协议解析器未创建 | 🟡 中 | 待处理 | 2026-05-31 | 中期目标 |
+| R003 | 自定义协议解析器未创建 | 🟡 中 | ✅ 已解决 | 2026-05-31 | 已实现框架和5个解析器 |
 
 ---
 
@@ -137,8 +142,8 @@
 
 | 模块 | 文件数 | 代码行数 | 备注 |
 |------|--------|----------|------|
-| src/ | 23 | ~6,100 | 所有源文件 |
-| tests/unit/ | 11 | ~2,400 | 单元测试 |
+| src/ | 29 | ~7,800 | 所有源文件 |
+| tests/unit/ | 12 | ~2,800 | 单元测试 |
 | docs/ | 2 | - | ARCHITECTURE.md, CI_CD.md |
 
 ---
@@ -160,18 +165,19 @@
 ### 本周目标
 - [x] 提交当前未提交的改进代码
 - [x] 创建 dpdk_mbuf.c/h 模块
-- [ ] 创建元数据提取器骨架文件
+- [x] 创建元数据提取器骨架文件
+- [x] 创建自定义协议解析器
 
 ### 短期目标 (1-2周)
 - [x] 实现dpdk_mbuf核心功能
-- [ ] 实现meta_http元数据提取
-- [ ] 实现meta_tls元数据提取
+- [x] 实现meta_http元数据提取
+- [x] 实现meta_tls元数据提取
 - [ ] 增加更多单元测试覆盖
 
 ### 中期目标 (1个月)
 - [ ] 完成DPDK收发包模块
 - [ ] 完成DPI解析模块
-- [ ] 实现所有元数据提取器
+- [x] 实现所有元数据提取器
 - [ ] 性能基准测试
 
 ---
@@ -182,10 +188,17 @@
 - 更新进度文件，反映真实项目状态
 - CI/CD流水线已配置完成 (commit e1ea3c9)
 - **创建dpdk_mbuf模块**: 数据包解析核心实现 (commit ceac2c3)
-- **创建元数据提取模块**: HTTP/TLS/DNS 独立实现
+- **创建元数据提取模块**: HTTP/TLS/DNS 独立实现 (commit 3335422)
   - meta_http: HTTP方法、URL、Host、UA、状态码提取
   - meta_tls: SNI、TLS版本、密码套件、证书信息提取
   - meta_dns: 查询名、类型、响应IP提取
+- **创建自定义协议解析器**: 5个常用协议解析器
+  - proto_parser: 可扩展的协议解析器框架
+  - proto_mysql: MySQL数据库协议
+  - proto_redis: Redis缓存协议
+  - proto_modbus: Modbus工业协议
+  - proto_mqtt: MQTT消息协议
+  - proto_postgres: PostgreSQL数据库协议
 - 提交代码改进 (commit 44406b0):
   - utils.c: 线程安全CRC32初始化
   - dpi_engine.c: 内存分配策略文档

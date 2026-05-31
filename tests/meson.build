@@ -23,6 +23,7 @@ dpdk_test_sources = [
   'unit/test_meta_http.c',
   'unit/test_meta_tls.c',
   'unit/test_meta_dns.c',
+  'unit/test_proto_parser.c',
 ]
 
 # Common test dependencies
