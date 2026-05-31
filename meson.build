@@ -47,6 +47,7 @@ common_deps = [pthread_dep]
 dpdk_sources = files(
   'src/dpdk/dpdk_port.c',
   'src/dpdk/dpdk_ring.c',
+  'src/dpdk/dpdk_mbuf.c',
 )
 
 dpdk_deps = [dpdk_dep]

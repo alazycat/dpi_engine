@@ -19,6 +19,7 @@ dpdk_test_sources = [
   'unit/test_dpi_engine.c',
   'unit/test_dpi_flow.c',
   'unit/test_metadata_extract.c',
+  'unit/test_dpdk_mbuf.c',
 ]
 
 # Common test dependencies
