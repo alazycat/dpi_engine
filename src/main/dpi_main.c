@@ -21,8 +21,10 @@
 #include "../common/utils.h"
 #include "../dpdk/dpdk_port.h"
 #include "../dpdk/dpdk_ring.h"
+#include "../dpdk/dpdk_mbuf.h"
 #include "../dpi/dpi_engine.h"
 #include "../dpi/dpi_flow.h"
+#include "../dpi/file_detector.h"
 #include "../ipc/ipc_ring.h"
 #include "../metadata/metadata_extract.h"
 
@@ -107,7 +109,8 @@ static int parse_args(int argc, char **argv)
 /* Main packet processing loop */
 static void packet_processing_loop(struct dpdk_port_ctx *port_ctx,
                                     dpi_engine_ctx_t *dpi_ctx,
-                                    flow_table_t *flow_table)
+                                    flow_table_t *flow_table,
+                                    file_detector_ctx_t *file_detector)
 {
     struct rte_mbuf *mbufs[DPI_DEFAULT_BURST_SIZE];
     uint16_t nb_rx;
@@ -118,6 +121,7 @@ static void packet_processing_loop(struct dpdk_port_ctx *port_ctx,
     uint64_t now;
     uint64_t packets_processed = 0;
     uint64_t last_stats_time = 0;
+    struct ipc_msg_header ipc_response;
 
     LOG_INFO("Starting packet processing loop on port %u", port_ctx->port_id);
 
@@ -141,7 +145,16 @@ static void packet_processing_loop(struct dpdk_port_ctx *port_ctx,
                 if (flow->protocol_detected) {
                     /* Extract metadata if needed */
                     if (metadata_has_extractable(flow->protocol_id)) {
-                        /* TODO: Handle file transfers, send to secondary */
+                        /* Check for file transfer if detector is enabled */
+                        if (file_detector != NULL) {
+                            struct dpi_pkt_info pkt_info;
+                            ret = dpi_mbuf_parse(mbufs[i], &pkt_info);
+                            if (ret == DPI_SUCCESS && pkt_info.payload_len > 0) {
+                                file_detector_check(file_detector, flow,
+                                                     pkt_info.payload,
+                                                     pkt_info.payload_len);
+                            }
+                        }
                     }
                 }
             }
@@ -163,9 +176,10 @@ static void packet_processing_loop(struct dpdk_port_ctx *port_ctx,
         /* Periodic statistics */
         if (now - last_stats_time > DPI_STATS_INTERVAL * 1000) {
             uint32_t rx_pps = packets_processed / DPI_STATS_INTERVAL;
-            LOG_INFO("Processed %lu packets (%u pps), %u active flows",
+            uint32_t active_files = file_detector ? file_detector_active_count(file_detector) : 0;
+            LOG_INFO("Processed %lu packets (%u pps), %u active flows, %u file transfers",
                      packets_processed, rx_pps,
-                     flow_table_count(flow_table));
+                     flow_table_count(flow_table), active_files);
 
             /* Reset counter */
             packets_processed = 0;
@@ -186,6 +200,8 @@ int main(int argc, char **argv)
     flow_table_config_t flow_config = {0};
     flow_table_t *flow_table = NULL;
     ipc_ctx_t *ipc_ctx = NULL;
+    file_detector_ctx_t *file_detector = NULL;
+    file_detector_config_t fd_config = {0};
     log_config_t log_config = {0};
 
     /* Setup signal handlers */
@@ -280,6 +296,18 @@ int main(int argc, char **argv)
         if (ret != DPI_SUCCESS) {
             LOG_WARN("Failed to initialize IPC: %s", dpi_strerror(ret));
             /* Continue without IPC */
+        } else {
+            /* Initialize file detector */
+            fd_config.max_concurrent = DPI_FILE_MAX_CONCURRENT;
+            fd_config.chunk_size = 32 * 1024;  /* 32KB chunks */
+            fd_config.timeout = DPI_FILE_TRANSFER_TIMEOUT;
+            fd_config.enabled = true;
+
+            ret = file_detector_init(&fd_config, ipc_ctx, &file_detector);
+            if (ret != DPI_SUCCESS) {
+                LOG_WARN("Failed to initialize file detector: %s", dpi_strerror(ret));
+                /* Continue without file detection */
+            }
         }
     }
 
@@ -325,11 +353,12 @@ int main(int argc, char **argv)
     dpdk_port_print_info(port_ctx);
 
     /* Main loop */
-    packet_processing_loop(port_ctx, dpi_ctx, flow_table);
+    packet_processing_loop(port_ctx, dpi_ctx, flow_table, file_detector);
 
     /* Cleanup */
     LOG_INFO("Shutting down...");
 
+    if (file_detector) file_detector_cleanup(file_detector);
     dpdk_port_stop(port_ctx);
     dpdk_port_close(port_ctx);
     if (ipc_ctx) ipc_ring_cleanup(ipc_ctx);

@@ -35,7 +35,7 @@ struct active_file {
     uint64_t file_id;
     uint64_t flow_id;
     file_context_t *file_ctx;
-    tcp_stream_t *stream;
+    struct tcp_stream *stream;
     time_t last_activity;
     uint32_t timeout;
     uint8_t in_use;
@@ -135,7 +135,7 @@ static struct active_file *alloc_file_entry(struct fr_internal_ctx *ctx,
 
     slot = find_free_slot(ctx);
     if (slot < 0) {
-        LOG_WARN("No free file slots available");
+        LOG_WARN("%s", "No free file slots available");
         return NULL;
     }
 
@@ -208,7 +208,7 @@ static int handle_file_start(struct fr_internal_ctx *ctx,
     /* Allocate entry */
     entry = alloc_file_entry(ctx, msg->file_id, msg->hdr.flow_id);
     if (entry == NULL) {
-        LOG_ERROR("Failed to allocate file entry");
+        LOG_ERROR("%s", "Failed to allocate file entry");
         return -DPI_ENOMEM;
     }
 
@@ -219,7 +219,7 @@ static int handle_file_start(struct fr_internal_ctx *ctx,
     entry->file_ctx = fr_file_create(msg->file_id, output_dir,
                                       msg->filename, msg->content_type);
     if (entry->file_ctx == NULL) {
-        LOG_ERROR("Failed to create file context");
+        LOG_ERROR("%s", "Failed to create file context");
         free_file_entry(ctx, entry);
         ctx->files_failed++;
         return -DPI_E_FILE_OPEN;
@@ -423,13 +423,13 @@ int fr_process_init(fr_process_ctx_t *ctx)
     /* Initialize modules */
     ret = fr_stream_init();
     if (ret != DPI_SUCCESS) {
-        LOG_ERROR("Failed to initialize stream module");
+        LOG_ERROR("%s", "Failed to initialize stream module");
         return ret;
     }
 
     ret = fr_file_init(ctx->output_dir);
     if (ret != DPI_SUCCESS) {
-        LOG_ERROR("Failed to initialize file module");
+        LOG_ERROR("%s", "Failed to initialize file module");
         return ret;
     }
 
@@ -437,7 +437,7 @@ int fr_process_init(fr_process_ctx_t *ctx)
     internal = rte_zmalloc("fr_ctx", sizeof(struct fr_internal_ctx),
                             RTE_CACHE_LINE_SIZE);
     if (internal == NULL) {
-        LOG_ERROR("Failed to allocate internal context");
+        LOG_ERROR("%s", "Failed to allocate internal context");
         return -DPI_ENOMEM;
     }
 
@@ -448,14 +448,14 @@ int fr_process_init(fr_process_ctx_t *ctx)
 
     internal->file_hash = dpi_hash_create(&hash_config);
     if (internal->file_hash == NULL) {
-        LOG_ERROR("Failed to create file hash table");
+        LOG_ERROR("%s", "Failed to create file hash table");
         rte_free(internal);
         return -DPI_ENOMEM;
     }
 
     internal->flow_hash = dpi_hash_create(&hash_config);
     if (internal->flow_hash == NULL) {
-        LOG_ERROR("Failed to create flow hash table");
+        LOG_ERROR("%s", "Failed to create flow hash table");
         dpi_hash_destroy(internal->file_hash);
         rte_free(internal);
         return -DPI_ENOMEM;
@@ -515,7 +515,7 @@ void fr_process_cleanup(fr_process_ctx_t *ctx)
     rte_free(internal);
     ctx->files_table = NULL;
 
-    LOG_DEBUG("File restore process cleaned up");
+    LOG_DEBUG("%s", "File restore process cleaned up");
 }
 
 int fr_process_step(fr_process_ctx_t *ctx, uint32_t timeout_ms)

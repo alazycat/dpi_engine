@@ -218,8 +218,8 @@ static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
     info->l3_len = IPV6_HEADER_LEN;
     info->l3_total_len = rte_be_to_cpu_16(ip6_hdr->payload_len) + IPV6_HEADER_LEN;
 
-    info->src_ip6 = ip6_hdr->src_addr;
-    info->dst_ip6 = ip6_hdr->dst_addr;
+    info->src_ip6 = ip6_hdr->src_addr.a;
+    info->dst_ip6 = ip6_hdr->dst_addr.a;
     info->ip_proto = ip6_hdr->proto;
 
     /* IPv6 doesn't have fragmentation in base header (extension headers handle it) */

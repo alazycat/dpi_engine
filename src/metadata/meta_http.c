@@ -121,8 +121,8 @@ int meta_http_extract(struct ndpi_flow_struct *ndpi_flow,
     http->status_code = ndpi_flow->http.response_status_code;
 
     /* Convert method enum to string */
-    ndpi_http_method_enum method = ndpi_flow->http.method;
-    if (method >= 0 && method < (ndpi_http_method_enum)ARRAY_SIZE(http_method_strings)) {
+    ndpi_http_method method = ndpi_flow->http.method;
+    if (method >= 0 && method < (ndpi_http_method)ARRAY_SIZE(http_method_strings)) {
         strcpy(http->method, http_method_strings[method]);
     } else {
         strcpy(http->method, "UNKNOWN");
@@ -148,9 +148,9 @@ bool meta_http_has_data(const struct ndpi_flow_struct *ndpi_flow)
             ndpi_flow->http.method != NDPI_HTTP_METHOD_UNKNOWN);
 }
 
-const char *meta_http_method_str(ndpi_http_method_enum method)
+const char *meta_http_method_str(ndpi_http_method method)
 {
-    if (method >= 0 && method < (ndpi_http_method_enum)ARRAY_SIZE(http_method_strings)) {
+    if (method >= 0 && method < (ndpi_http_method)ARRAY_SIZE(http_method_strings)) {
         return http_method_strings[method];
     }
     return "UNKNOWN";

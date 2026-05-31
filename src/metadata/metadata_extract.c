@@ -163,3 +163,37 @@ const char *metadata_type_name(enum dpi_meta_type type)
 
     return "UNKNOWN";
 }
+
+/* ============================================================================
+ * Protocol-Specific Wrapper Functions
+ * ============================================================================ */
+
+int metadata_extract_http(struct ndpi_flow_struct *ndpi_flow,
+                           struct dpi_meta_http *http)
+{
+    if (ndpi_flow == NULL || http == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    return meta_http_extract(ndpi_flow, http);
+}
+
+int metadata_extract_tls(struct ndpi_flow_struct *ndpi_flow,
+                          struct dpi_meta_tls *tls)
+{
+    if (ndpi_flow == NULL || tls == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    return meta_tls_extract(ndpi_flow, tls);
+}
+
+int metadata_extract_dns(struct ndpi_flow_struct *ndpi_flow,
+                          struct dpi_meta_dns *dns)
+{
+    if (ndpi_flow == NULL || dns == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    return meta_dns_extract(ndpi_flow, dns);
+}

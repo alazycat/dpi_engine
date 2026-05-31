@@ -56,6 +56,8 @@ dpdk_deps = [dpdk_dep]
 dpi_sources = files(
   'src/dpi/dpi_engine.c',
   'src/dpi/dpi_flow.c',
+  'src/dpi/file_detector.c',
+  'src/dpi/file_magic.c',
   'src/dpi/protocols/proto_parser.c',
   'src/dpi/protocols/proto_mysql.c',
   'src/dpi/protocols/proto_redis.c',

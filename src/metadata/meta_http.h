@@ -52,7 +52,7 @@ bool meta_http_has_data(const struct ndpi_flow_struct *ndpi_flow);
  * @param method nDPI HTTP method enum
  * @return Method string (GET, POST, etc.)
  */
-const char *meta_http_method_str(ndpi_http_method_enum method);
+const char *meta_http_method_str(ndpi_http_method method);
 
 /**
  * @brief Format HTTP metadata as JSON
