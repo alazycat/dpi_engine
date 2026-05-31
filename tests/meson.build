@@ -20,6 +20,9 @@ dpdk_test_sources = [
   'unit/test_dpi_flow.c',
   'unit/test_metadata_extract.c',
   'unit/test_dpdk_mbuf.c',
+  'unit/test_meta_http.c',
+  'unit/test_meta_tls.c',
+  'unit/test_meta_dns.c',
 ]
 
 # Common test dependencies

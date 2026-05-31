@@ -69,6 +69,9 @@ ipc_sources = files(
 # Metadata module sources
 metadata_sources = files(
   'src/metadata/metadata_extract.c',
+  'src/metadata/meta_http.c',
+  'src/metadata/meta_tls.c',
+  'src/metadata/meta_dns.c',
 )
 
 # File restore module sources
