@@ -747,7 +747,179 @@ path = /var/log/dpi/
 
 ---
 
-## 10. 参考资源
+## 10. 文件检测与还原模块（新增）
+
+### 10.1 模块概览
+
+| 模块 | 文件 | 功能 |
+|------|------|------|
+| file_magic | `src/dpi/file_magic.c` | 文件魔数识别（30+文件类型） |
+| file_detector | `src/dpi/file_detector.c` | HTTP文件传输检测 |
+| fr_stream | `src/file_restore/fr_stream.c` | TCP流重组与窗口管理 |
+| fr_file | `src/file_restore/fr_file.c` | 文件存储与完整性校验 |
+| fr_main | `src/file_restore/fr_main.c` | 文件还原进程主循环 |
+
+### 10.2 文件魔数识别
+
+支持识别的文件类型：
+
+| 类别 | 文件类型 |
+|------|----------|
+| 图像 | PNG, JPEG, GIF, BMP, WEBP, TIFF, ICO |
+| 文档 | PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, RTF |
+| 压缩 | ZIP, RAR, 7Z, TAR, GZ, BZ2, XZ |
+| 视频 | MP4, AVI, MKV, MOV, WMV, FLV, WebM |
+| 音频 | MP3, WAV, FLAC, AAC, OGG, WMA |
+| 可执行 | EXE, ELF, DLL, SO, Mach-O, Java Class |
+| 数据库 | SQLite |
+| 文本 | TXT, XML, JSON, HTML, CSV |
+
+```c
+/* 使用示例 */
+const uint8_t *data = ...; /* 文件前32字节 */
+const file_type_info_t *info = file_magic_identify(data, len);
+if (info) {
+    printf("Type: %s, Ext: %s, MIME: %s\n",
+           info->name, info->extension, info->mime_type);
+}
+```
+
+### 10.3 HTTP文件传输检测
+
+功能特性：
+- 自动检测HTTP响应中的文件下载
+- 解析Content-Type、Content-Disposition、Content-Length
+- 支持Chunked传输编码
+- 魔数验证（Content-Type与实际内容对比）
+- IPC消息生成与发送
+
+```c
+/* 初始化 */
+file_detector_config_t config = {
+    .max_concurrent = DPI_FILE_MAX_CONCURRENT,
+    .chunk_size = 32 * 1024,
+    .timeout = DPI_FILE_TRANSFER_TIMEOUT,
+    .enabled = true,
+};
+file_detector_init(&config, ipc_ctx, &detector);
+
+/* 处理数据包 */
+file_detector_check(detector, flow, payload, payload_len);
+```
+
+### 10.4 TCP窗口管理
+
+实现RFC 7323窗口缩放：
+- 窗口缩放因子（最高14位左移）
+- 滑动窗口状态跟踪
+- 零窗口检测与超时
+- 窗口更新事件回调
+
+```c
+/* 设置窗口缩放 */
+fr_stream_set_window_scale(stream, send_scale, recv_scale);
+
+/* 获取可用窗口 */
+uint32_t usable = fr_stream_get_usable_window(stream);
+
+/* 检测零窗口 */
+bool closed = fr_stream_window_closed(stream);
+```
+
+### 10.5 快速重传检测
+
+实现RFC 5681快速重传算法：
+- 重复ACK计数（阈值：3）
+- 高序列号跟踪
+- 快速恢复状态机
+- 重传事件回调
+
+```c
+/* 设置回调 */
+fr_stream_set_callback(stream, fr_callback, user_data);
+
+/* 回调类型 */
+typedef enum fr_result {
+    FR_RESULT_NONE,           /* 无事件 */
+    FR_RESULT_FAST_REXMIT,     /* 快速重传 */
+    FR_RESULT_DUP_ACK,         /* 重复ACK */
+    FR_RESULT_OOO_DATA,       /* 乱序数据 */
+    FR_RESULT_RETRANSMIT,      /* 重传 */
+} fr_result_t;
+```
+
+### 10.6 进程架构
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                    DPI 主进程 (Primary)                              │
+│                                                                      │
+│  ┌──────────────┐    ┌──────────────┐    ┌──────────────┐          │
+│  │  DPDK Rx     │───▶│  DPI Engine  │───▶│file_detector │          │
+│  │  (收发包)    │    │  (nDPI)      │    │  (文件检测)   │          │
+│  └──────────────┘    └──────────────┘    └───────┬──────┘          │
+│                                                   │                  │
+│                                           IPC Ring│                  │
+└───────────────────────────────────────────────────│──────────────────┘
+                                                    │
+                                                    ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                   文件还原进程 (Secondary)                            │
+│                                                                      │
+│  ┌──────────────┐    ┌──────────────┐    ┌──────────────┐          │
+│  │  IPC Ring    │───▶│   fr_main    │───▶│   fr_file    │          │
+│  │  (消息接收)   │    │  (主循环)     │    │  (文件存储)   │          │
+│  └──────────────┘    └──────────────┘    └──────────────┘          │
+│                             │                                        │
+│                             ▼                                        │
+│                      ┌──────────────┐                               │
+│                      │  fr_stream   │                               │
+│                      │  (TCP重组)    │                               │
+│                      └──────────────┘                               │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 11. 性能基准
+
+### 11.1 目标指标
+
+| 指标 | 目标值 | 测试方法 |
+|------|--------|----------|
+| 10G线速处理 | ≥ 10Mpps | DPDK testpmd基准测试 |
+| 流表容量 | ≥ 100万并发流 | 流表压力测试 |
+| 协议识别延迟 | < 100μs | 协议识别延迟测试 |
+| 文件还原延迟 | < 1s | 文件还原性能测试 |
+
+### 11.2 单元测试覆盖
+
+```
+当前测试状态：17/17 通过
+
+测试模块：
+├── test_utils            ✅
+├── test_hash             ✅
+├── test_log              ✅
+├── test_config           ✅
+├── test_fr_file          ✅
+├── test_fr_main          ✅
+├── test_dpi_flow         ✅
+├── test_metadata_extract ✅
+├── test_dpdk_mbuf        ✅
+├── test_meta_http        ✅
+├── test_meta_tls         ✅
+├── test_meta_dns         ✅
+├── test_proto_parser     ✅
+├── test_fr_stream        ✅
+├── test_file_magic       ✅
+├── test_file_detector    ✅
+└── test_dpi_engine       ✅
+```
+
+---
+
+## 12. 参考资源
 
 ### 10.1 官方资料
 - [nDPI GitHub](https://github.com/ntop/nDPI) - 协议解析库
