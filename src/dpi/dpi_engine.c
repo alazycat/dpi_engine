@@ -2,6 +2,26 @@
  * Copyright (C) 2026 DPI Engine Authors
  *
  * dpi_engine.c - DPI Engine Implementation (nDPI 5.0 Wrapper)
+ *
+ * NOTE: Memory Allocation Strategy
+ * ================================
+ * This module uses standard C memory allocators (calloc/free) instead of
+ * DPDK allocators (rte_zmalloc/rte_free) for the following reasons:
+ *
+ * 1. nDPI library compatibility: nDPI expects standard C memory management
+ *    for its internal structures. Using DPDK allocators could cause issues
+ *    if nDPI internally uses realloc or other standard C functions.
+ *
+ * 2. Control plane vs data plane: DPI engine initialization and flow
+ *    allocation occur in the control plane (startup, flow creation), not
+ *    in the packet processing fast path. The performance difference is
+ *    negligible for these one-time allocations.
+ *
+ * 3. Portability: Using standard allocators allows this module to be used
+ *    in non-DPDK environments if needed.
+ *
+ * For packet processing in the fast path, DPDK allocators should still be
+ * used. See dpi_flow.c for flow table implementation using rte_zmalloc.
  */
 
 #include <stdio.h>

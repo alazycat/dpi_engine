@@ -56,8 +56,15 @@ struct file_context {
     time_t last_write_time;     /**< Last write time */
 };
 
-/* Global output directory */
-static char g_output_dir[MAX_PATH_LEN] = DPI_FILE_OUTPUT_DIR;
+/* Module-level output directory configuration.
+ * This is a static configuration parameter set during module initialization,
+ * not a dynamic shared state accessed during packet processing.
+ *
+ * Thread safety: Set once during fr_file_init() before multi-threaded
+ * operation begins. Read-only during file creation, so no synchronization
+ * needed after initialization.
+ */
+static char s_output_dir[MAX_PATH_LEN] = DPI_FILE_OUTPUT_DIR;
 
 /* ============================================================================
  * Internal Functions
@@ -165,17 +172,17 @@ int fr_file_init(const char *output_dir)
     int ret;
 
     if (output_dir != NULL) {
-        strncpy(g_output_dir, output_dir, sizeof(g_output_dir) - 1);
-        g_output_dir[sizeof(g_output_dir) - 1] = '\0';
+        strncpy(s_output_dir, output_dir, sizeof(s_output_dir) - 1);
+        s_output_dir[sizeof(s_output_dir) - 1] = '\0';
     }
 
     /* Ensure output directory exists */
-    ret = ensure_directory(g_output_dir);
+    ret = ensure_directory(s_output_dir);
     if (ret != DPI_SUCCESS) {
         return ret;
     }
 
-    LOG_DEBUG("File module initialized, output_dir=%s", g_output_dir);
+    LOG_DEBUG("File module initialized, output_dir=%s", s_output_dir);
     return DPI_SUCCESS;
 }
 
@@ -187,19 +194,19 @@ file_context_t *fr_file_create(uint64_t file_id, const char *output_dir,
     const char *outdir;
 
     if (filename == NULL) {
-        LOG_ERROR("filename is NULL");
+        LOG_ERROR("%s", "filename is NULL");
         return NULL;
     }
 
     /* Use provided output dir or default */
     outdir = (output_dir != NULL && output_dir[0] != '\0') ?
-             output_dir : g_output_dir;
+             output_dir : s_output_dir;
 
     /* Allocate context */
     ctx = rte_zmalloc("file_ctx", sizeof(struct file_context),
                        RTE_CACHE_LINE_SIZE);
     if (ctx == NULL) {
-        LOG_ERROR("Failed to allocate file context");
+        LOG_ERROR("%s", "Failed to allocate file context");
         return NULL;
     }
 

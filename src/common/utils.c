@@ -553,31 +553,36 @@ uint32_t dpi_next_pow2(uint32_t x)
  * CRC Utilities
  * ============================================================================ */
 
-/* CRC32 lookup table */
+/* CRC32 lookup table - thread-safe initialization */
 static uint32_t crc32_table[256];
-static int crc32_table_init = 0;
+static volatile int crc32_table_init = 0;
 
 static void init_crc32_table(void)
 {
     uint32_t i, j, crc;
 
-    if (crc32_table_init) {
-        return;
-    }
-
-    for (i = 0; i < 256; i++) {
-        crc = i;
-        for (j = 0; j < 8; j++) {
-            if (crc & 1) {
-                crc = (crc >> 1) ^ 0xEDB88320;
-            } else {
-                crc >>= 1;
+    /* Use atomic compare-and-swap for thread-safe initialization */
+    if (__sync_bool_compare_and_swap(&crc32_table_init, 0, 1)) {
+        /* We won the race, initialize the table */
+        for (i = 0; i < 256; i++) {
+            crc = i;
+            for (j = 0; j < 8; j++) {
+                if (crc & 1) {
+                    crc = (crc >> 1) ^ 0xEDB88320;
+                } else {
+                    crc >>= 1;
+                }
             }
+            crc32_table[i] = crc;
         }
-        crc32_table[i] = crc;
+        /* Mark as fully initialized */
+        __sync_bool_compare_and_swap(&crc32_table_init, 1, 2);
+    } else {
+        /* Another thread is initializing, wait for completion */
+        while (crc32_table_init == 1) {
+            /* Busy wait - table init is fast, this won't take long */
+        }
     }
-
-    crc32_table_init = 1;
 }
 
 uint32_t dpi_crc32(const void *data, size_t len, uint32_t init)
