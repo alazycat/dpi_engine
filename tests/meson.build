@@ -12,6 +12,8 @@ simple_test_sources = [
   'unit/test_hash.c',
   'unit/test_log.c',
   'unit/test_config.c',
+  'unit/test_fr_file.c',
+  'unit/test_fr_main.c',
 ]
 
 # Unit test sources that use DPDK (avoid UNIT_TESTING macro conflict)

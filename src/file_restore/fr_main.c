@@ -25,6 +25,15 @@
  * Internal Definitions
  * ============================================================================ */
 
+/* Memory allocation - use standard C functions in unit test mode */
+#ifdef UNIT_TESTING
+#define FR_ALLOC(size) calloc(1, size)
+#define FR_FREE(ptr) free(ptr)
+#else
+#define FR_ALLOC(size) rte_zmalloc("fr_ctx", size, RTE_CACHE_LINE_SIZE)
+#define FR_FREE(ptr) rte_free(ptr)
+#endif
+
 /** Maximum concurrent files being processed */
 #define MAX_ACTIVE_FILES    DPI_FILE_MAX_CONCURRENT
 
@@ -434,8 +443,7 @@ int fr_process_init(fr_process_ctx_t *ctx)
     }
 
     /* Allocate internal context */
-    internal = rte_zmalloc("fr_ctx", sizeof(struct fr_internal_ctx),
-                            RTE_CACHE_LINE_SIZE);
+    internal = FR_ALLOC(sizeof(struct fr_internal_ctx));
     if (internal == NULL) {
         LOG_ERROR("%s", "Failed to allocate internal context");
         return -DPI_ENOMEM;
@@ -449,7 +457,7 @@ int fr_process_init(fr_process_ctx_t *ctx)
     internal->file_hash = dpi_hash_create(&hash_config);
     if (internal->file_hash == NULL) {
         LOG_ERROR("%s", "Failed to create file hash table");
-        rte_free(internal);
+        FR_FREE(internal);
         return -DPI_ENOMEM;
     }
 
@@ -457,7 +465,7 @@ int fr_process_init(fr_process_ctx_t *ctx)
     if (internal->flow_hash == NULL) {
         LOG_ERROR("%s", "Failed to create flow hash table");
         dpi_hash_destroy(internal->file_hash);
-        rte_free(internal);
+        FR_FREE(internal);
         return -DPI_ENOMEM;
     }
 
@@ -512,7 +520,7 @@ void fr_process_cleanup(fr_process_ctx_t *ctx)
              internal->files_started, internal->files_completed,
              internal->files_failed, internal->bytes_written);
 
-    rte_free(internal);
+    FR_FREE(internal);
     ctx->files_table = NULL;
 
     LOG_DEBUG("%s", "File restore process cleaned up");

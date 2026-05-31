@@ -26,6 +26,15 @@
  * Internal Definitions
  * ============================================================================ */
 
+/* Memory allocation - use standard C functions in unit test mode */
+#ifdef UNIT_TESTING
+#define FR_ALLOC(size) calloc(1, size)
+#define FR_FREE(ptr) free(ptr)
+#else
+#define FR_ALLOC(size) rte_zmalloc("file_ctx", size, RTE_CACHE_LINE_SIZE)
+#define FR_FREE(ptr) rte_free(ptr)
+#endif
+
 /** Maximum path length */
 #define MAX_PATH_LEN    512
 
@@ -203,8 +212,7 @@ file_context_t *fr_file_create(uint64_t file_id, const char *output_dir,
              output_dir : s_output_dir;
 
     /* Allocate context */
-    ctx = rte_zmalloc("file_ctx", sizeof(struct file_context),
-                       RTE_CACHE_LINE_SIZE);
+    ctx = FR_ALLOC(sizeof(struct file_context));
     if (ctx == NULL) {
         LOG_ERROR("%s", "Failed to allocate file context");
         return NULL;
@@ -249,7 +257,7 @@ file_context_t *fr_file_create(uint64_t file_id, const char *output_dir,
     ctx->fd = open(ctx->filepath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (ctx->fd < 0) {
         LOG_ERROR("Failed to open file %s: %s", ctx->filepath, strerror(errno));
-        rte_free(ctx);
+        FR_FREE(ctx);
         return NULL;
     }
 
@@ -276,7 +284,7 @@ void fr_file_destroy(file_context_t *ctx)
 
     LOG_DEBUG("Destroyed file context: id=%lu", ctx->file_id);
 
-    rte_free(ctx);
+    FR_FREE(ctx);
 }
 
 int fr_file_write(file_context_t *ctx, const uint8_t *data, uint32_t len)
