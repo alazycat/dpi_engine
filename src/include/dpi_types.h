@@ -242,8 +242,8 @@ enum dpi_meta_type {
     DPI_META_FTP,
     DPI_META_SSH,
     DPI_META_MYSQL,      /* MySQL database */
-    DPI_META_POSTGRES,   /* PostgreSQL database (reserved) */
-    DPI_META_REDIS,      /* Redis (reserved) */
+    DPI_META_POSTGRES,   /* PostgreSQL database */
+    DPI_META_REDIS,      /* Redis */
     DPI_META_MAX,
 };
 
@@ -563,9 +563,41 @@ struct dpi_meta_postgres {
     uint8_t  reserved[3];           /**< Reserved for alignment */
 };
 
+/* ============================================================================
+ * Redis Metadata Types
+ * ============================================================================ */
+
 /**
- * @brief File transfer direction
+ * @brief Redis operation type enumeration
  */
+enum dpi_redis_op_type {
+    DPI_REDIS_OP_READ = 0,         /**< Read operations: GET, HGET, LPOP, RPOP, etc. */
+    DPI_REDIS_OP_WRITE = 1,        /**< Write operations: SET, HSET, LPUSH, RPUSH, etc. */
+    DPI_REDIS_OP_DELETE = 2,       /**< Delete operations: DEL, UNLINK, FLUSHDB, etc. */
+    DPI_REDIS_OP_ADMIN = 3,        /**< Admin operations: CONFIG, SHUTDOWN, INFO, etc. */
+    DPI_REDIS_OP_TRANS = 4,        /**< Transaction: MULTI, EXEC, WATCH, etc. */
+};
+
+/**
+ * @brief Redis metadata structure
+ */
+struct dpi_meta_redis {
+    struct dpi_metadata_hdr hdr;
+    char command[32];              /**< Redis command (uppercase) */
+    char key[512];                 /**< First key argument */
+    char pattern[256];             /**< Pattern for KEYS/SCAN commands */
+    char client_addr[64];          /**< Client address (from CLIENT LIST) */
+    char server_version[16];       /**< Redis version (from INFO) */
+    char error_message[128];       /**< Error message if failed */
+    uint32_t db_index;             /**< Current database index (from SELECT) */
+    uint32_t key_count;            /**< Number of keys in command */
+    uint32_t value_size;           /**< Value size for SET/HSET */
+    uint8_t  op_type;              /**< Operation type enum */
+    uint8_t  is_dangerous;         /**< Dangerous command flag */
+    uint8_t  auth_success;         /**< Authentication success flag */
+    uint8_t  is_cluster;           /**< Cluster command flag */
+    uint8_t  reserved[4];          /**< Reserved for alignment */
+};
 enum dpi_file_direction {
     DPI_FILE_DOWNLOAD = 0,      /**< File download */
     DPI_FILE_UPLOAD,            /**< File upload */
