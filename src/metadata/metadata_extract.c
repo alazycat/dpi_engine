@@ -19,6 +19,7 @@
 #include "meta_ftp.h"
 #include "meta_ssh.h"
 #include "meta_mysql.h"
+#include "meta_postgres.h"
 #include "../common/log.h"
 #include "../common/utils.h"
 
@@ -27,13 +28,14 @@
  * ============================================================================ */
 
 static const char *meta_type_names[] = {
-    [DPI_META_HTTP]  = "HTTP",
-    [DPI_META_TLS]   = "TLS",
-    [DPI_META_DNS]   = "DNS",
-    [DPI_META_SMTP]  = "SMTP",
-    [DPI_META_FTP]   = "FTP",
-    [DPI_META_SSH]   = "SSH",
-    [DPI_META_MYSQL] = "MySQL",
+    [DPI_META_HTTP]     = "HTTP",
+    [DPI_META_TLS]      = "TLS",
+    [DPI_META_DNS]      = "DNS",
+    [DPI_META_SMTP]     = "SMTP",
+    [DPI_META_FTP]      = "FTP",
+    [DPI_META_SSH]      = "SSH",
+    [DPI_META_MYSQL]    = "MySQL",
+    [DPI_META_POSTGRES] = "PostgreSQL",
 };
 
 /* ============================================================================
@@ -83,6 +85,9 @@ int metadata_extract(dpi_engine_ctx_t *dpi_ctx,
     case DPI_META_MYSQL:
         ret = meta_mysql_extract(ndpi_flow, &result->data.mysql);
         break;
+    case DPI_META_POSTGRES:
+        ret = meta_postgres_extract(ndpi_flow, &result->data.postgres);
+        break;
     default:
         return -DPI_E_META_TYPE;
     }
@@ -124,6 +129,9 @@ int metadata_to_json(const metadata_result_t *result, char *buf, size_t size)
     case DPI_META_MYSQL:
         return meta_mysql_to_json(&result->data.mysql, buf, size);
 
+    case DPI_META_POSTGRES:
+        return meta_postgres_to_json(&result->data.postgres, buf, size);
+
     default:
         return snprintf(buf, size, "{\"type\":\"UNKNOWN\"}");
     }
@@ -157,6 +165,9 @@ int metadata_to_log(const metadata_result_t *result, char *buf, size_t size)
     case DPI_META_MYSQL:
         return meta_mysql_to_log(&result->data.mysql, buf, size);
 
+    case DPI_META_POSTGRES:
+        return meta_postgres_to_log(&result->data.postgres, buf, size);
+
     default: {
         char ts_buf[32];
         dpi_time_format(result->data.http.hdr.timestamp, ts_buf, sizeof(ts_buf));
@@ -175,6 +186,7 @@ bool metadata_has_extractable(uint16_t protocol_id)
     case NDPI_PROTOCOL_FTP_CONTROL:  /* FTP control channel */
     case NDPI_PROTOCOL_SSH:          /* SSH protocol */
     case NDPI_PROTOCOL_MYSQL:        /* MySQL database */
+    case NDPI_PROTOCOL_POSTGRES:      /* PostgreSQL database */
         return true;
     default:
         return false;
@@ -198,6 +210,8 @@ enum dpi_meta_type metadata_type_for_protocol(uint16_t protocol_id)
         return DPI_META_SSH;
     case NDPI_PROTOCOL_MYSQL:         /* MySQL database */
         return DPI_META_MYSQL;
+    case NDPI_PROTOCOL_POSTGRES:      /* PostgreSQL database */
+        return DPI_META_POSTGRES;
     default:
         return 0;
     }
@@ -205,7 +219,7 @@ enum dpi_meta_type metadata_type_for_protocol(uint16_t protocol_id)
 
 const char *metadata_type_name(enum dpi_meta_type type)
 {
-    if (type > 0 && type <= DPI_META_MYSQL) {
+    if (type > 0 && type <= DPI_META_POSTGRES) {
         return meta_type_names[type];
     }
 
@@ -284,4 +298,14 @@ int metadata_extract_mysql(struct ndpi_flow_struct *ndpi_flow,
     }
 
     return meta_mysql_extract(ndpi_flow, mysql);
+}
+
+int metadata_extract_postgres(struct ndpi_flow_struct *ndpi_flow,
+                               struct dpi_meta_postgres *postgres)
+{
+    if (ndpi_flow == NULL || postgres == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    return meta_postgres_extract(ndpi_flow, postgres);
 }

@@ -490,8 +490,78 @@ struct dpi_meta_mysql {
 };
 
 /* ============================================================================
- * File Detection Types
+ * PostgreSQL Metadata Types
  * ============================================================================ */
+
+/**
+ * @brief PostgreSQL message type enumeration
+ */
+enum dpi_pgsql_msg_type {
+    DPI_PGSQL_MSG_QUERY = 'Q',       /**< Simple Query */
+    DPI_PGSQL_MSG_PARSE = 'P',       /**< Parse (prepared statement) */
+    DPI_PGSQL_MSG_BIND = 'B',        /**< Bind parameters */
+    DPI_PGSQL_MSG_EXECUTE = 'E',     /**< Execute */
+    DPI_PGSQL_MSG_DESCRIBE = 'D',    /**< Describe portal/statement */
+    DPI_PGSQL_MSG_SYNC = 'S',        /**< Sync */
+    DPI_PGSQL_MSG_CLOSE = 'C',       /**< Close portal/statement */
+    DPI_PGSQL_MSG_TERMINATE = 'X',   /**< Terminate connection */
+    DPI_PGSQL_MSG_COPY_DATA = 'd',   /**< COPY data */
+    DPI_PGSQL_MSG_COPY_DONE = 'c',   /**< COPY done */
+    DPI_PGSQL_MSG_COPY_FAIL = 'f',   /**< COPY fail */
+    DPI_PGSQL_MSG_AUTH = 'R',        /**< Authentication message (backend) */
+    DPI_PGSQL_MSG_ERROR = 'E',       /**< Error response (backend) */
+    DPI_PGSQL_MSG_NOTICE = 'N',      /**< Notice (backend) */
+    DPI_PGSQL_MSG_PARAMETER = 'S',   /**< Parameter status (backend) */
+    DPI_PGSQL_MSG_BACKEND_KEY = 'K', /**< Backend key data (backend) */
+    DPI_PGSQL_MSG_READY = 'Z',       /**< Ready for query (backend) */
+    DPI_PGSQL_MSG_ROW_DESC = 'T',    /**< Row description (backend) */
+    DPI_PGSQL_MSG_DATA_ROW = 'D',    /**< Data row (backend) */
+    DPI_PGSQL_MSG_COMPLETE = 'C',    /**< Command complete (backend) */
+    DPI_PGSQL_MSG_EMPTY = 'I',       /**< Empty query (backend) */
+};
+
+/**
+ * @brief PostgreSQL authentication method
+ */
+enum dpi_pgsql_auth_method {
+    DPI_PGSQL_AUTH_UNKNOWN = 0,
+    DPI_PGSQL_AUTH_OK = 3,           /**< AuthenticationOk */
+    DPI_PGSQL_AUTH_KERBEROS = 4,     /**< KerberosV4 (obsolete) */
+    DPI_PGSQL_AUTH_KERBEROS5 = 5,    /**< KerberosV5 */
+    DPI_PGSQL_AUTH_CLEARTEXT = 6,    /**< CleartextPassword */
+    DPI_PGSQL_AUTH_MD5 = 7,          /**< MD5Password */
+    DPI_PGSQL_AUTH_GSS = 8,          /**< GSSAPI */
+    DPI_PGSQL_AUTH_GSS_CONTINUE = 9, /**< GSSAPI continue */
+    DPI_PGSQL_AUTH_SSPI = 10,        /**< SSPI (Windows) */
+    DPI_PGSQL_AUTH_SASL = 11,        /**< SASL (SCRAM-SHA-256) */
+    DPI_PGSQL_AUTH_SASL_CONTINUE = 12, /**< SASL continue */
+    DPI_PGSQL_AUTH_SASL_FINAL = 13,  /**< SASL final */
+};
+
+/**
+ * @brief PostgreSQL metadata structure
+ */
+struct dpi_meta_postgres {
+    struct dpi_metadata_hdr hdr;
+    char username[64];              /**< Login username */
+    char database[64];              /**< Target database */
+    char server_version[32];        /**< PostgreSQL server version (e.g., "14.2") */
+    char client_encoding[32];       /**< Client encoding (UTF8, LATIN1, etc.) */
+    char query[2048];               /**< SQL query (truncated to fit) */
+    char table[128];                /**< Extracted table name */
+    char error_message[256];        /**< Error message if failed */
+    char application_name[64];      /**< Application name parameter */
+    uint32_t backend_pid;           /**< Backend process PID */
+    uint32_t backend_key;           /**< Cancel key */
+    uint16_t server_port;           /**< Server port (default 5432) */
+    uint8_t  msg_type;              /**< Current message type */
+    uint8_t  auth_method;           /**< Authentication method enum */
+    uint8_t  auth_success;          /**< Authentication success flag */
+    uint8_t  ssl_used;              /**< SSL connection flag */
+    uint8_t  is_prepared;           /**< Prepared statement flag */
+    uint8_t  sensitive_op;          /**< Sensitive operation flag */
+    uint8_t  reserved[3];           /**< Reserved for alignment */
+};
 
 /**
  * @brief File transfer direction

@@ -35,6 +35,7 @@ typedef struct metadata_result {
         struct dpi_meta_ftp ftp;
         struct dpi_meta_ssh ssh;
         struct dpi_meta_mysql mysql;
+        struct dpi_meta_postgres postgres;
     } data;
 } metadata_result_t;
 
@@ -96,6 +97,12 @@ int metadata_extract_ssh(struct ndpi_flow_struct *ndpi_flow,
  */
 int metadata_extract_mysql(struct ndpi_flow_struct *ndpi_flow,
                             struct dpi_meta_mysql *mysql);
+
+/**
+ * @brief Extract PostgreSQL metadata
+ */
+int metadata_extract_postgres(struct ndpi_flow_struct *ndpi_flow,
+                               struct dpi_meta_postgres *postgres);
 
 /* ============================================================================
  * Metadata Output

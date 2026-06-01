@@ -85,6 +85,7 @@ metadata_sources = files(
   'src/metadata/meta_ftp.c',
   'src/metadata/meta_ssh.c',
   'src/metadata/meta_mysql.c',
+  'src/metadata/meta_postgres.c',
 )
 
 # File restore module sources
