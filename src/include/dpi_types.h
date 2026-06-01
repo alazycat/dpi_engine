@@ -241,6 +241,9 @@ enum dpi_meta_type {
     DPI_META_SMTP,
     DPI_META_FTP,
     DPI_META_SSH,
+    DPI_META_MYSQL,      /* MySQL database */
+    DPI_META_POSTGRES,   /* PostgreSQL database (reserved) */
+    DPI_META_REDIS,      /* Redis (reserved) */
     DPI_META_MAX,
 };
 
@@ -407,6 +410,83 @@ struct dpi_meta_ssh {
     uint8_t  protocol_version;    /**< SSH protocol version (1 or 2) */
     uint8_t  handshake_complete;  /**< Handshake completion flag */
     uint8_t  obsolete_cipher;     /**< Obsolete cipher detected flag */
+};
+
+/* ============================================================================
+ * MySQL Metadata Types
+ * ============================================================================ */
+
+/**
+ * @brief MySQL command type enumeration
+ */
+enum dpi_mysql_command {
+    DPI_MYSQL_CMD_SLEEP = 0,
+    DPI_MYSQL_CMD_QUIT = 1,
+    DPI_MYSQL_CMD_INIT_DB = 2,
+    DPI_MYSQL_CMD_QUERY = 3,
+    DPI_MYSQL_CMD_FIELD_LIST = 4,
+    DPI_MYSQL_CMD_CREATE_DB = 5,
+    DPI_MYSQL_CMD_DROP_DB = 6,
+    DPI_MYSQL_CMD_REFRESH = 7,
+    DPI_MYSQL_CMD_SHUTDOWN = 8,
+    DPI_MYSQL_CMD_STATISTICS = 9,
+    DPI_MYSQL_CMD_PROCESS_INFO = 10,
+    DPI_MYSQL_CMD_CONNECT = 11,
+    DPI_MYSQL_CMD_PROCESS_KILL = 12,
+    DPI_MYSQL_CMD_DEBUG = 13,
+    DPI_MYSQL_CMD_PING = 14,
+    DPI_MYSQL_CMD_TIME = 15,
+    DPI_MYSQL_CMD_DELAYED_INSERT = 16,
+    DPI_MYSQL_CMD_CHANGE_USER = 17,
+    DPI_MYSQL_CMD_BINLOG_DUMP = 18,
+    DPI_MYSQL_CMD_TABLE_DUMP = 19,
+    DPI_MYSQL_CMD_CONNECT_OUT = 20,
+    DPI_MYSQL_CMD_REGISTER_SLAVE = 21,
+    DPI_MYSQL_CMD_STMT_PREPARE = 22,
+    DPI_MYSQL_CMD_STMT_EXECUTE = 23,
+    DPI_MYSQL_CMD_STMT_SEND_LONG_DATA = 24,
+    DPI_MYSQL_CMD_STMT_CLOSE = 25,
+    DPI_MYSQL_CMD_STMT_RESET = 26,
+    DPI_MYSQL_CMD_SET_OPTION = 27,
+    DPI_MYSQL_CMD_STMT_FETCH = 28,
+    DPI_MYSQL_CMD_RESET_CONNECTION = 31,
+};
+
+/**
+ * @brief MySQL authentication method
+ */
+enum dpi_mysql_auth_method {
+    DPI_MYSQL_AUTH_UNKNOWN = 0,
+    DPI_MYSQL_AUTH_NATIVE = 1,       /**< mysql_native_password */
+    DPI_MYSQL_AUTH_SHA256 = 2,       /**< sha256_password */
+    DPI_MYSQL_AUTH_CACHING_SHA2 = 3, /**< caching_sha2_password */
+    DPI_MYSQL_AUTH_CLEAR = 4,        /**< mysql_clear_password */
+    DPI_MYSQL_AUTH_LDAP = 5,         /**< authentication_ldap */
+    DPI_MYSQL_AUTH_PLUGIN = 6,       /**< Other plugin-based auth */
+};
+
+/**
+ * @brief MySQL metadata structure
+ */
+struct dpi_meta_mysql {
+    struct dpi_metadata_hdr hdr;
+    char username[64];              /**< Login username */
+    char database[64];              /**< Current/selected database */
+    char server_version[32];        /**< MySQL server version (e.g., "5.7.32-log") */
+    char client_version[32];        /**< Client version (from greeting response) */
+    char query[2048];               /**< SQL query (truncated to fit) */
+    char table[128];                /**< Extracted table name */
+    char auth_plugin[32];           /**< Authentication plugin name */
+    uint32_t connection_id;         /**< MySQL connection ID */
+    uint16_t server_port;           /**< Server port (default 3306) */
+    uint16_t error_code;            /**< Error code (if error response) */
+    uint8_t  command;               /**< Current command type */
+    uint8_t  auth_method;           /**< Authentication method enum */
+    uint8_t  auth_success;          /**< Authentication success flag */
+    uint8_t  ssl_enabled;            /**< SSL/TLS connection flag */
+    uint8_t  is_admin;               /**< Admin command flag */
+    uint8_t  sensitive_op;           /**< Sensitive operation flag (DROP/DELETE/TRUNCATE) */
+    uint8_t  reserved[3];           /**< Reserved for alignment */
 };
 
 /* ============================================================================
