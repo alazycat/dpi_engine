@@ -31,6 +31,7 @@
 #include "../metadata/metadata_extract.h"
 #include "../metadata/meta_smtp.h"
 #include "../metadata/meta_ftp.h"
+#include "../metadata/meta_ssh.h"
 
 /* Global state */
 static volatile int g_running = 1;
@@ -178,6 +179,16 @@ static void packet_processing_loop(struct dpdk_port_ctx *port_ctx,
                                 }
                                 meta_ftp_process_packet(pkt_info.payload, pkt_info.payload_len,
                                                          is_from_client, &flow->meta.ftp);
+                            }
+                            /* Process SSH metadata */
+                            else if (flow->protocol_id == NDPI_PROTOCOL_SSH) {
+                                if (flow->meta_type == 0) {
+                                    /* Initialize SSH metadata on first packet */
+                                    memset(&flow->meta.ssh, 0, sizeof(flow->meta.ssh));
+                                    flow->meta_type = 3; /* SSH */
+                                }
+                                meta_ssh_process_packet(pkt_info.payload, pkt_info.payload_len,
+                                                         is_from_client, &flow->meta.ssh);
                             }
 
                             /* Check for file transfer if detector is enabled */

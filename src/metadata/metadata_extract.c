@@ -17,6 +17,7 @@
 #include "meta_dns.h"
 #include "meta_smtp.h"
 #include "meta_ftp.h"
+#include "meta_ssh.h"
 #include "../common/log.h"
 #include "../common/utils.h"
 
@@ -30,6 +31,7 @@ static const char *meta_type_names[] = {
     [DPI_META_DNS]  = "DNS",
     [DPI_META_SMTP] = "SMTP",
     [DPI_META_FTP]  = "FTP",
+    [DPI_META_SSH]  = "SSH",
 };
 
 /* ============================================================================
@@ -73,6 +75,9 @@ int metadata_extract(dpi_engine_ctx_t *dpi_ctx,
     case DPI_META_FTP:
         ret = meta_ftp_extract(ndpi_flow, &result->data.ftp);
         break;
+    case DPI_META_SSH:
+        ret = meta_ssh_extract(ndpi_flow, &result->data.ssh);
+        break;
     default:
         return -DPI_E_META_TYPE;
     }
@@ -108,6 +113,9 @@ int metadata_to_json(const metadata_result_t *result, char *buf, size_t size)
     case DPI_META_FTP:
         return meta_ftp_to_json(&result->data.ftp, buf, size);
 
+    case DPI_META_SSH:
+        return meta_ssh_to_json(&result->data.ssh, buf, size);
+
     default:
         return snprintf(buf, size, "{\"type\":\"UNKNOWN\"}");
     }
@@ -135,6 +143,9 @@ int metadata_to_log(const metadata_result_t *result, char *buf, size_t size)
     case DPI_META_FTP:
         return meta_ftp_to_log(&result->data.ftp, buf, size);
 
+    case DPI_META_SSH:
+        return meta_ssh_to_log(&result->data.ssh, buf, size);
+
     default: {
         char ts_buf[32];
         dpi_time_format(result->data.http.hdr.timestamp, ts_buf, sizeof(ts_buf));
@@ -151,6 +162,7 @@ bool metadata_has_extractable(uint16_t protocol_id)
     case NDPI_PROTOCOL_DNS:
     case NDPI_PROTOCOL_MAIL_SMTP:    /* SMTP in nDPI 5.0 */
     case NDPI_PROTOCOL_FTP_CONTROL:  /* FTP control channel */
+    case NDPI_PROTOCOL_SSH:          /* SSH protocol */
         return true;
     default:
         return false;
@@ -170,6 +182,8 @@ enum dpi_meta_type metadata_type_for_protocol(uint16_t protocol_id)
         return DPI_META_SMTP;
     case NDPI_PROTOCOL_FTP_CONTROL:  /* FTP control channel */
         return DPI_META_FTP;
+    case NDPI_PROTOCOL_SSH:          /* SSH protocol */
+        return DPI_META_SSH;
     default:
         return 0;
     }
@@ -177,7 +191,7 @@ enum dpi_meta_type metadata_type_for_protocol(uint16_t protocol_id)
 
 const char *metadata_type_name(enum dpi_meta_type type)
 {
-    if (type > 0 && type <= DPI_META_FTP) {
+    if (type > 0 && type <= DPI_META_SSH) {
         return meta_type_names[type];
     }
 
@@ -236,4 +250,14 @@ int metadata_extract_ftp(struct ndpi_flow_struct *ndpi_flow,
     }
 
     return meta_ftp_extract(ndpi_flow, ftp);
+}
+
+int metadata_extract_ssh(struct ndpi_flow_struct *ndpi_flow,
+                          struct dpi_meta_ssh *ssh)
+{
+    if (ndpi_flow == NULL || ssh == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    return meta_ssh_extract(ndpi_flow, ssh);
 }

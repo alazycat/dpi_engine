@@ -29,6 +29,7 @@ dpdk_test_sources = [
   'unit/test_meta_dns.c',
   'unit/test_meta_smtp.c',
   'unit/test_meta_ftp.c',
+  'unit/test_meta_ssh.c',
   'unit/test_proto_parser.c',
   'unit/test_fr_stream.c',
   'unit/test_file_magic.c',

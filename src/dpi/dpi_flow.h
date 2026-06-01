@@ -94,9 +94,10 @@ struct dpi_flow_entry {
     union {
         struct dpi_meta_smtp smtp;   /**< SMTP metadata state */
         struct dpi_meta_ftp ftp;    /**< FTP metadata state */
+        struct dpi_meta_ssh ssh;    /**< SSH metadata state */
     } meta;
 
-    uint8_t meta_type;              /**< Active metadata type (0=none, SMTP=1, FTP=2) */
+    uint8_t meta_type;              /**< Active metadata type (0=none, SMTP=1, FTP=2, SSH=3) */
     uint8_t meta_complete;          /**< Metadata extraction complete flag */
 
     /* Hash entry */

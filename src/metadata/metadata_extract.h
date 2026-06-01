@@ -33,6 +33,7 @@ typedef struct metadata_result {
         struct dpi_meta_dns dns;
         struct dpi_meta_smtp smtp;
         struct dpi_meta_ftp ftp;
+        struct dpi_meta_ssh ssh;
     } data;
 } metadata_result_t;
 
@@ -82,6 +83,12 @@ int metadata_extract_smtp(struct ndpi_flow_struct *ndpi_flow,
  */
 int metadata_extract_ftp(struct ndpi_flow_struct *ndpi_flow,
                           struct dpi_meta_ftp *ftp);
+
+/**
+ * @brief Extract SSH metadata
+ */
+int metadata_extract_ssh(struct ndpi_flow_struct *ndpi_flow,
+                          struct dpi_meta_ssh *ssh);
 
 /* ============================================================================
  * Metadata Output

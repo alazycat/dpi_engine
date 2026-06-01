@@ -371,6 +371,45 @@ struct dpi_meta_ftp {
 };
 
 /* ============================================================================
+ * SSH Metadata Types
+ * ============================================================================ */
+
+/**
+ * @brief SSH authentication method
+ */
+enum dpi_ssh_auth_method {
+    DPI_SSH_AUTH_UNKNOWN = 0,
+    DPI_SSH_AUTH_NONE,           /**< No authentication */
+    DPI_SSH_AUTH_PASSWORD,       /**< Password authentication */
+    DPI_SSH_AUTH_PUBLICKEY,     /**< Public key authentication */
+    DPI_SSH_AUTH_KEYBOARD,      /**< Keyboard-interactive */
+    DPI_SSH_AUTH_HOSTBASED,     /**< Host-based authentication */
+    DPI_SSH_AUTH_GSSAPI,        /**< GSSAPI authentication */
+};
+
+/**
+ * @brief SSH metadata
+ */
+struct dpi_meta_ssh {
+    struct dpi_metadata_hdr hdr;
+    char client_version[64];       /**< Client version string (SSH-2.0-OpenSSH_8.4) */
+    char server_version[64];       /**< Server version string (SSH-2.0-OpenSSH_8.4p1) */
+    char hassh_client[33];        /**< HASSH client fingerprint (MD5) */
+    char hassh_server[33];        /**< HASSH server fingerprint (MD5) */
+    char kex_algorithms[256];      /**< Key exchange algorithms */
+    char encryption_client[128];   /**< Client-to-server encryption */
+    char encryption_server[128];   /**< Server-to-client encryption */
+    char mac_client[64];           /**< Client-to-server MAC */
+    char mac_server[64];           /**< Server-to-client MAC */
+    char host_key_type[32];        /**< Host key type (rsa-sha2-256, ecdsa, etc.) */
+    uint8_t  auth_method;         /**< Authentication method enum */
+    uint8_t  auth_success;        /**< Authentication success flag */
+    uint8_t  protocol_version;    /**< SSH protocol version (1 or 2) */
+    uint8_t  handshake_complete;  /**< Handshake completion flag */
+    uint8_t  obsolete_cipher;     /**< Obsolete cipher detected flag */
+};
+
+/* ============================================================================
  * File Detection Types
  * ============================================================================ */
 
