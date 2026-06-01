@@ -600,23 +600,100 @@ uint32_t dpi_crc32(const void *data, size_t len, uint32_t init)
     return crc;
 }
 
+/**
+ * @brief SipHash-2-4 implementation for IPv6 (simplified)
+ * This is a reduced version for performance
+ */
+static uint64_t siphash24(const uint8_t *in, size_t inlen, uint64_t k0, uint64_t k1)
+{
+    uint64_t v0 = k0 ^ 0x736f6d6570736575ULL;
+    uint64_t v1 = k1 ^ 0x646f72616e646f6dULL;
+    uint64_t v2 = k0 ^ 0x6c7967656e657261ULL;
+    uint64_t v3 = k1 ^ 0x7465646279746573ULL;
+    uint64_t b;
+    const uint8_t *end = in + inlen - (inlen % 8);
+
+    for (; in != end; in += 8) {
+        b = *(const uint64_t *)in;
+        v3 ^= b;
+        v0 += v1; v1 = (v1 << 13) | (v1 >> 51); v1 ^= v0;
+        v0 = (v0 << 32) | (v0 >> 32);
+        v2 += v3; v3 = (v3 << 16) | (v3 >> 48); v3 ^= v2;
+        v0 += v3; v3 = (v3 << 21) | (v3 >> 43); v3 ^= v0;
+        v2 += v1; v1 = (v1 << 17) | (v1 >> 47); v1 ^= v2;
+        v2 = (v2 << 32) | (v2 >> 32);
+        v0 ^= b;
+    }
+
+    b = ((uint64_t)inlen) << 56;
+    switch (inlen & 7) {
+    case 7: b |= ((uint64_t)in[6]) << 48;
+    case 6: b |= ((uint64_t)in[5]) << 40;
+    case 5: b |= ((uint64_t)in[4]) << 32;
+    case 4: b |= ((uint64_t)in[3]) << 24;
+    case 3: b |= ((uint64_t)in[2]) << 16;
+    case 2: b |= ((uint64_t)in[1]) << 8;
+    case 1: b |= ((uint64_t)in[0]); break;
+    case 0: break;
+    }
+
+    v3 ^= b;
+    v0 += v1; v1 = (v1 << 13) | (v1 >> 51); v1 ^= v0;
+    v0 = (v0 << 32) | (v0 >> 32);
+    v2 += v3; v3 = (v3 << 16) | (v3 >> 48); v3 ^= v2;
+    v0 += v3; v3 = (v3 << 21) | (v3 >> 43); v3 ^= v0;
+    v2 += v1; v1 = (v1 << 17) | (v1 >> 47); v1 ^= v2;
+    v2 = (v2 << 32) | (v2 >> 32);
+    v0 ^= b;
+
+    v2 ^= 0xff;
+    v0 += v1; v1 = (v1 << 13) | (v1 >> 51); v1 ^= v0;
+    v2 += v3; v3 = (v3 << 16) | (v3 >> 48); v3 ^= v2;
+    v0 += v3; v3 = (v3 << 21) | (v3 >> 43); v3 ^= v0;
+    v2 += v1; v1 = (v1 << 17) | (v1 >> 47); v1 ^= v2;
+    v0 += v1; v1 = (v1 << 13) | (v1 >> 51); v1 ^= v0;
+    v2 += v3; v3 = (v3 << 16) | (v3 >> 48); v3 ^= v2;
+    v0 += v3; v3 = (v3 << 21) | (v3 >> 43); v3 ^= v0;
+    v2 += v1; v1 = (v1 << 17) | (v1 >> 47); v1 ^= v2;
+
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
 uint32_t dpi_flow_key_hash(const struct flow_key *key)
 {
     uint32_t hash;
-    const uint32_t *ptr;
-    size_t i;
 
     if (key == NULL) {
         return 0;
     }
 
-    hash = 0;
-    ptr = (const uint32_t *)key;
+    if (key->src_ip.family == DPI_IP_FAMILY_IPV4) {
+        /* IPv4 fast path: mix IP, ports, protocol and VLAN */
+        hash = key->src_ip.v4;
+        hash ^= key->dst_ip.v4;
+        hash ^= ((uint32_t)key->src_port << 16) | key->dst_port;
+        hash ^= ((uint32_t)key->protocol << 24) | key->vlan_id;
 
-    /* Flow key is 16 bytes (after packing), so 4 uint32_t */
-    for (i = 0; i < 4; i++) {
-        hash ^= ptr[i];
-        hash = (hash << 13) | (hash >> 19);
+        /* Better mixing using multiply-shift */
+        hash ^= hash >> 16;
+        hash *= 0x85ebca6b;
+        hash ^= hash >> 13;
+        hash *= 0xc2b2ae35;
+        hash ^= hash >> 16;
+    } else {
+        /* IPv6: SipHash for collision resistance */
+        uint64_t hash64;
+        uint32_t port_hash;
+
+        /* Hash source and destination addresses */
+        hash64 = siphash24(key->src_ip.v6, 16, 0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL);
+        hash64 ^= siphash24(key->dst_ip.v6, 16, 0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL);
+
+        /* Include ports, protocol, vlan - keep in lower 32 bits */
+        port_hash = ((uint32_t)key->src_port << 16) | key->dst_port;
+        port_hash ^= ((uint32_t)key->protocol << 8) | (key->vlan_id & 0xFF);
+
+        hash = (uint32_t)(hash64 ^ port_hash);
     }
 
     return hash;
@@ -625,4 +702,370 @@ uint32_t dpi_flow_key_hash(const struct flow_key *key)
 int dpi_flow_key_cmp(const struct flow_key *k1, const struct flow_key *k2)
 {
     return memcmp(k1, k2, sizeof(struct flow_key));
+}
+
+/* ============================================================================
+ * MD5 Implementation (RFC 1321)
+ * ============================================================================ */
+
+#define MD5_F(x, y, z) (((x) & (y)) | ((~x) & (z)))
+#define MD5_G(x, y, z) (((x) & (z)) | ((y) & (~z)))
+#define MD5_H(x, y, z) ((x) ^ (y) ^ (z))
+#define MD5_I(x, y, z) ((y) ^ ((x) | (~z)))
+
+#define MD5_ROTATE_LEFT(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
+
+#define MD5_FF(a, b, c, d, x, s, ac) { \
+    (a) += MD5_F((b), (c), (d)) + (x) + (ac); \
+    (a) = MD5_ROTATE_LEFT((a), (s)); \
+    (a) += (b); \
+}
+
+#define MD5_GG(a, b, c, d, x, s, ac) { \
+    (a) += MD5_G((b), (c), (d)) + (x) + (ac); \
+    (a) = MD5_ROTATE_LEFT((a), (s)); \
+    (a) += (b); \
+}
+
+#define MD5_HH(a, b, c, d, x, s, ac) { \
+    (a) += MD5_H((b), (c), (d)) + (x) + (ac); \
+    (a) = MD5_ROTATE_LEFT((a), (s)); \
+    (a) += (b); \
+}
+
+#define MD5_II(a, b, c, d, x, s, ac) { \
+    (a) += MD5_I((b), (c), (d)) + (x) + (ac); \
+    (a) = MD5_ROTATE_LEFT((a), (s)); \
+    (a) += (b); \
+}
+
+static const uint8_t md5_padding[64] = {
+    0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
+static void md5_transform(uint32_t state[4], const uint8_t block[64])
+{
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t x[16];
+    int i;
+
+    /* Decode block into x */
+    for (i = 0; i < 16; i++) {
+        x[i] = ((uint32_t)block[i * 4]) |
+               ((uint32_t)block[i * 4 + 1] << 8) |
+               ((uint32_t)block[i * 4 + 2] << 16) |
+               ((uint32_t)block[i * 4 + 3] << 24);
+    }
+
+    /* Round 1 */
+    MD5_FF(a, b, c, d, x[0], 7, 0xd76aa478);
+    MD5_FF(d, a, b, c, x[1], 12, 0xe8c7b756);
+    MD5_FF(c, d, a, b, x[2], 17, 0x242070db);
+    MD5_FF(b, c, d, a, x[3], 22, 0xc1bdceee);
+    MD5_FF(a, b, c, d, x[4], 7, 0xf57c0faf);
+    MD5_FF(d, a, b, c, x[5], 12, 0x4787c62a);
+    MD5_FF(c, d, a, b, x[6], 17, 0xa8304613);
+    MD5_FF(b, c, d, a, x[7], 22, 0xfd469501);
+    MD5_FF(a, b, c, d, x[8], 7, 0x698098d8);
+    MD5_FF(d, a, b, c, x[9], 12, 0x8b44f7af);
+    MD5_FF(c, d, a, b, x[10], 17, 0xffff5bb1);
+    MD5_FF(b, c, d, a, x[11], 22, 0x895cd7be);
+    MD5_FF(a, b, c, d, x[12], 7, 0x6b901122);
+    MD5_FF(d, a, b, c, x[13], 12, 0xfd987193);
+    MD5_FF(c, d, a, b, x[14], 17, 0xa679438e);
+    MD5_FF(b, c, d, a, x[15], 22, 0x49b40821);
+
+    /* Round 2 */
+    MD5_GG(a, b, c, d, x[1], 5, 0xf61e2562);
+    MD5_GG(d, a, b, c, x[6], 9, 0xc040b340);
+    MD5_GG(c, d, a, b, x[11], 14, 0x265e5a51);
+    MD5_GG(b, c, d, a, x[0], 20, 0xe9b6c7aa);
+    MD5_GG(a, b, c, d, x[5], 5, 0xd62f105d);
+    MD5_GG(d, a, b, c, x[10], 9, 0x02441453);
+    MD5_GG(c, d, a, b, x[15], 14, 0xd8a1e681);
+    MD5_GG(b, c, d, a, x[4], 20, 0xe7d3fbc8);
+    MD5_GG(a, b, c, d, x[9], 5, 0x21e1cde6);
+    MD5_GG(d, a, b, c, x[14], 9, 0xc33707d6);
+    MD5_GG(c, d, a, b, x[3], 14, 0xf4d50d87);
+    MD5_GG(b, c, d, a, x[8], 20, 0x455a14ed);
+    MD5_GG(a, b, c, d, x[13], 5, 0xa9e3e905);
+    MD5_GG(d, a, b, c, x[2], 9, 0xfcefa3f8);
+    MD5_GG(c, d, a, b, x[7], 14, 0x676f02d9);
+    MD5_GG(b, c, d, a, x[12], 20, 0x8d2a4c8a);
+
+    /* Round 3 */
+    MD5_HH(a, b, c, d, x[5], 4, 0xfffa3942);
+    MD5_HH(d, a, b, c, x[8], 11, 0x8771f681);
+    MD5_HH(c, d, a, b, x[11], 16, 0x6d9d6122);
+    MD5_HH(b, c, d, a, x[14], 23, 0xfde5380c);
+    MD5_HH(a, b, c, d, x[1], 4, 0xa4beea44);
+    MD5_HH(d, a, b, c, x[4], 11, 0x4bdecfa9);
+    MD5_HH(c, d, a, b, x[7], 16, 0xf6bb4b60);
+    MD5_HH(b, c, d, a, x[10], 23, 0xbebfbc70);
+    MD5_HH(a, b, c, d, x[13], 4, 0x289b7ec6);
+    MD5_HH(d, a, b, c, x[0], 11, 0xeaa127fa);
+    MD5_HH(c, d, a, b, x[3], 16, 0xd4ef3085);
+    MD5_HH(b, c, d, a, x[6], 23, 0x04881d05);
+    MD5_HH(a, b, c, d, x[9], 4, 0xd9d4d039);
+    MD5_HH(d, a, b, c, x[12], 11, 0xe6db99e5);
+    MD5_HH(c, d, a, b, x[15], 16, 0x1fa27cf8);
+    MD5_HH(b, c, d, a, x[2], 23, 0xc4ac5665);
+
+    /* Round 4 */
+    MD5_II(a, b, c, d, x[0], 6, 0xf4292244);
+    MD5_II(d, a, b, c, x[7], 10, 0x432aff97);
+    MD5_II(c, d, a, b, x[14], 15, 0xab9423a7);
+    MD5_II(b, c, d, a, x[5], 21, 0xfc93a039);
+    MD5_II(a, b, c, d, x[12], 6, 0x655b59c3);
+    MD5_II(d, a, b, c, x[3], 10, 0x8f0ccc92);
+    MD5_II(c, d, a, b, x[10], 15, 0xffeff47d);
+    MD5_II(b, c, d, a, x[1], 21, 0x85845dd1);
+    MD5_II(a, b, c, d, x[8], 6, 0x6fa87e4f);
+    MD5_II(d, a, b, c, x[15], 10, 0xfe2ce6e0);
+    MD5_II(c, d, a, b, x[6], 15, 0xa3014314);
+    MD5_II(b, c, d, a, x[13], 21, 0x4e0811a1);
+    MD5_II(a, b, c, d, x[4], 6, 0xf7537e82);
+    MD5_II(d, a, b, c, x[11], 10, 0xbd3af235);
+    MD5_II(c, d, a, b, x[2], 15, 0x2ad7d2bb);
+    MD5_II(b, c, d, a, x[9], 21, 0xeb86d391);
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+
+    /* Clear sensitive data */
+    memset(x, 0, sizeof(x));
+}
+
+void dpi_md5_init(struct dpi_md5_ctx *ctx)
+{
+    ctx->state[0] = 0x67452301;
+    ctx->state[1] = 0xefcdab89;
+    ctx->state[2] = 0x98badcfe;
+    ctx->state[3] = 0x10325476;
+    ctx->count[0] = ctx->count[1] = 0;
+}
+
+void dpi_md5_update(struct dpi_md5_ctx *ctx, const void *data, size_t len)
+{
+    const uint8_t *ptr = data;
+    size_t index = (ctx->count[0] >> 3) & 0x3F;
+    size_t part_len;
+
+    ctx->count[0] += (uint32_t)len << 3;
+    if (ctx->count[0] < ((uint32_t)len << 3)) {
+        ctx->count[1]++;
+    }
+    ctx->count[1] += (uint32_t)len >> 29;
+
+    part_len = 64 - index;
+
+    if (len >= part_len) {
+        memcpy(&ctx->buffer[index], ptr, part_len);
+        md5_transform(ctx->state, ctx->buffer);
+
+        for (len -= part_len, ptr += part_len; len >= 64; ptr += 64, len -= 64) {
+            md5_transform(ctx->state, ptr);
+        }
+
+        index = 0;
+    }
+
+    if (len > 0) {
+        memcpy(&ctx->buffer[index], ptr, len);
+    }
+}
+
+void dpi_md5_final(struct dpi_md5_ctx *ctx, uint8_t digest[DPI_MD5_DIGEST_SIZE])
+{
+    uint8_t bits[8];
+    size_t index, pad_len;
+    uint32_t i;
+
+    /* Save bits count */
+    for (i = 0; i < 4; i++) {
+        bits[i] = (uint8_t)(ctx->count[0] >> (i * 8));
+        bits[i + 4] = (uint8_t)(ctx->count[1] >> (i * 8));
+    }
+
+    /* Pad to 56 mod 64 */
+    index = (ctx->count[0] >> 3) & 0x3F;
+    pad_len = (index < 56) ? (56 - index) : (120 - index);
+    dpi_md5_update(ctx, md5_padding, pad_len);
+
+    /* Append length */
+    dpi_md5_update(ctx, bits, 8);
+
+    /* Output digest */
+    for (i = 0; i < 4; i++) {
+        digest[i] = (uint8_t)(ctx->state[i] & 0xFF);
+        digest[i + 4] = (uint8_t)((ctx->state[i] >> 8) & 0xFF);
+        digest[i + 8] = (uint8_t)((ctx->state[i] >> 16) & 0xFF);
+        digest[i + 12] = (uint8_t)((ctx->state[i] >> 24) & 0xFF);
+    }
+
+    /* Clear sensitive data */
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+void dpi_md5(const void *data, size_t len, uint8_t digest[DPI_MD5_DIGEST_SIZE])
+{
+    struct dpi_md5_ctx ctx;
+    dpi_md5_init(&ctx);
+    dpi_md5_update(&ctx, data, len);
+    dpi_md5_final(&ctx, digest);
+}
+
+/* ============================================================================
+ * SHA256 Implementation (FIPS 180-2)
+ * ============================================================================ */
+
+#define SHA256_ROTATE_RIGHT(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+#define SHA256_CH(x, y, z) (((x) & (y)) ^ ((~x) & (z)))
+#define SHA256_MAJ(x, y, z) (((x) & (y)) ^ ((x) & (z)) ^ ((y) & (z)))
+#define SHA256_SIGMA0(x) (SHA256_ROTATE_RIGHT(x, 2) ^ SHA256_ROTATE_RIGHT(x, 13) ^ SHA256_ROTATE_RIGHT(x, 22))
+#define SHA256_SIGMA1(x) (SHA256_ROTATE_RIGHT(x, 6) ^ SHA256_ROTATE_RIGHT(x, 11) ^ SHA256_ROTATE_RIGHT(x, 25))
+#define SHA256_sigma0(x) (SHA256_ROTATE_RIGHT(x, 7) ^ SHA256_ROTATE_RIGHT(x, 18) ^ ((x) >> 3))
+#define SHA256_sigma1(x) (SHA256_ROTATE_RIGHT(x, 17) ^ SHA256_ROTATE_RIGHT(x, 19) ^ ((x) >> 10))
+
+static const uint32_t sha256_k[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+};
+
+static void sha256_transform(uint32_t state[8], const uint8_t block[64])
+{
+    uint32_t W[64];
+    uint32_t a, b, c, d, e, f, g, h;
+    uint32_t T1, T2;
+    int i;
+
+    /* Prepare message schedule */
+    for (i = 0; i < 16; i++) {
+        W[i] = ((uint32_t)block[i * 4] << 24) |
+               ((uint32_t)block[i * 4 + 1] << 16) |
+               ((uint32_t)block[i * 4 + 2] << 8) |
+               ((uint32_t)block[i * 4 + 3]);
+    }
+    for (i = 16; i < 64; i++) {
+        W[i] = SHA256_sigma1(W[i - 2]) + W[i - 7] + SHA256_sigma0(W[i - 15]) + W[i - 16];
+    }
+
+    a = state[0]; b = state[1]; c = state[2]; d = state[3];
+    e = state[4]; f = state[5]; g = state[6]; h = state[7];
+
+    for (i = 0; i < 64; i++) {
+        T1 = h + SHA256_SIGMA1(e) + SHA256_CH(e, f, g) + sha256_k[i] + W[i];
+        T2 = SHA256_SIGMA0(a) + SHA256_MAJ(a, b, c);
+        h = g; g = f; f = e; e = d + T1;
+        d = c; c = b; b = a; a = T1 + T2;
+    }
+
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+
+    /* Clear sensitive data */
+    memset(W, 0, sizeof(W));
+}
+
+void dpi_sha256_init(struct dpi_sha256_ctx *ctx)
+{
+    ctx->state[0] = 0x6a09e667;
+    ctx->state[1] = 0xbb67ae85;
+    ctx->state[2] = 0x3c6ef372;
+    ctx->state[3] = 0xa54ff53a;
+    ctx->state[4] = 0x510e527f;
+    ctx->state[5] = 0x9b05688c;
+    ctx->state[6] = 0x1f83d9ab;
+    ctx->state[7] = 0x5be0cd19;
+    ctx->count = 0;
+}
+
+void dpi_sha256_update(struct dpi_sha256_ctx *ctx, const void *data, size_t len)
+{
+    const uint8_t *ptr = data;
+    size_t index = ctx->count & 0x3F;
+    size_t part_len;
+
+    ctx->count += len;
+
+    part_len = 64 - index;
+
+    if (len >= part_len) {
+        memcpy(&ctx->buffer[index], ptr, part_len);
+        sha256_transform(ctx->state, ctx->buffer);
+
+        for (len -= part_len, ptr += part_len; len >= 64; ptr += 64, len -= 64) {
+            sha256_transform(ctx->state, ptr);
+        }
+
+        index = 0;
+    }
+
+    if (len > 0) {
+        memcpy(&ctx->buffer[index], ptr, len);
+    }
+}
+
+void dpi_sha256_final(struct dpi_sha256_ctx *ctx, uint8_t digest[DPI_SHA256_DIGEST_SIZE])
+{
+    uint8_t bits[8];
+    size_t index, pad_len;
+    uint32_t i;
+
+    /* Save bits count */
+    for (i = 0; i < 8; i++) {
+        bits[i] = (uint8_t)(ctx->count >> (56 - i * 8));
+    }
+
+    /* Pad to 56 mod 64 */
+    index = ctx->count & 0x3F;
+    pad_len = (index < 56) ? (56 - index) : (120 - index);
+    dpi_sha256_update(ctx, md5_padding, pad_len);
+
+    /* Append length */
+    dpi_sha256_update(ctx, bits, 8);
+
+    /* Output digest */
+    for (i = 0; i < 8; i++) {
+        digest[i * 4] = (uint8_t)((ctx->state[i] >> 24) & 0xFF);
+        digest[i * 4 + 1] = (uint8_t)((ctx->state[i] >> 16) & 0xFF);
+        digest[i * 4 + 2] = (uint8_t)((ctx->state[i] >> 8) & 0xFF);
+        digest[i * 4 + 3] = (uint8_t)(ctx->state[i] & 0xFF);
+    }
+
+    /* Clear sensitive data */
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+void dpi_sha256(const void *data, size_t len, uint8_t digest[DPI_SHA256_DIGEST_SIZE])
+{
+    struct dpi_sha256_ctx ctx;
+    dpi_sha256_init(&ctx);
+    dpi_sha256_update(&ctx, data, len);
+    dpi_sha256_final(&ctx, digest);
+}
+
+char *dpi_digest_to_hex(const uint8_t *digest, size_t digest_len, char *buf)
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t i;
+
+    for (i = 0; i < digest_len; i++) {
+        buf[i * 2] = hex[(digest[i] >> 4) & 0x0F];
+        buf[i * 2 + 1] = hex[digest[i] & 0x0F];
+    }
+    buf[digest_len * 2] = '\0';
+
+    return buf;
 }

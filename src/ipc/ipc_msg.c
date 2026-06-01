@@ -117,7 +117,8 @@ void ipc_msg_file_end_init(struct ipc_msg_file_end *msg,
 void ipc_msg_file_complete_init(struct ipc_msg_file_complete *msg,
                                  uint64_t msg_id, uint64_t flow_id,
                                  uint64_t file_id, const char *filepath,
-                                 uint32_t file_size, uint8_t success)
+                                 uint32_t file_size, uint8_t success,
+                                 uint8_t integrity_ok)
 {
     if (msg == NULL) {
         return;
@@ -134,7 +135,7 @@ void ipc_msg_file_complete_init(struct ipc_msg_file_complete *msg,
     msg->file_id = file_id;
     msg->file_size = file_size;
     msg->success = success;
-    msg->integrity_ok = 1; /* TODO: actual integrity check */
+    msg->integrity_ok = integrity_ok;
 
     if (filepath != NULL) {
         dpi_strlcpy(msg->filepath, filepath, sizeof(msg->filepath));

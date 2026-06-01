@@ -66,6 +66,10 @@ struct dpi_flow_entry {
     flow_state_t state;             /**< Flow state */
     flow_dir_t direction;           /**< Flow direction */
 
+    /* Initial packet info for direction detection */
+    struct dpi_ip_addr init_src_ip; /**< Initial packet source IP */
+    uint16_t init_src_port;         /**< Initial packet source port */
+
     /* Statistics */
     uint64_t bytes_in;              /**< Bytes from client */
     uint64_t bytes_out;             /**< Bytes from server */
@@ -85,6 +89,15 @@ struct dpi_flow_entry {
     uint64_t file_id;               /**< Current file ID */
     uint8_t file_direction;         /**< File transfer direction */
     uint8_t file_detected;          /**< File transfer detected flag */
+
+    /* Protocol-specific metadata state */
+    union {
+        struct dpi_meta_smtp smtp;   /**< SMTP metadata state */
+        struct dpi_meta_ftp ftp;    /**< FTP metadata state */
+    } meta;
+
+    uint8_t meta_type;              /**< Active metadata type (0=none, SMTP=1, FTP=2) */
+    uint8_t meta_complete;          /**< Metadata extraction complete flag */
 
     /* Hash entry */
     struct dpi_flow_entry *next;    /**< Collision chain */

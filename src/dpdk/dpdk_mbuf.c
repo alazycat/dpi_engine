@@ -110,8 +110,10 @@ static int parse_ipv4(const struct rte_mbuf *mbuf, uint16_t l3_offset,
     info->l3_len = ip_hdr_len;
     info->l3_total_len = rte_be_to_cpu_16(ip_hdr->total_length);
 
-    info->src_ip = ip_hdr->src_addr;
-    info->dst_ip = ip_hdr->dst_addr;
+    /* Use unified address structure */
+    dpi_ip_addr_set_v4(&info->src_ip, ip_hdr->src_addr);
+    dpi_ip_addr_set_v4(&info->dst_ip, ip_hdr->dst_addr);
+
     info->ip_id = rte_be_to_cpu_16(ip_hdr->packet_id);
     info->ip_ttl = ip_hdr->time_to_live;
     info->ip_tos = ip_hdr->type_of_service;
@@ -218,9 +220,14 @@ static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
     info->l3_len = IPV6_HEADER_LEN;
     info->l3_total_len = rte_be_to_cpu_16(ip6_hdr->payload_len) + IPV6_HEADER_LEN;
 
-    info->src_ip6 = ip6_hdr->src_addr.a;
-    info->dst_ip6 = ip6_hdr->dst_addr.a;
+    /* Use unified address structure */
+    dpi_ip_addr_set_v6(&info->src_ip, ip6_hdr->src_addr.a);
+    dpi_ip_addr_set_v6(&info->dst_ip, ip6_hdr->dst_addr.a);
+
     info->ip_proto = ip6_hdr->proto;
+    info->ip_ttl = ip6_hdr->hop_limits;
+    info->ip_tos = (ip6_hdr->vtc_flow >> 20) & 0xFF;  /* Traffic class */
+    info->ip_id = 0;  /* IPv6 doesn't have IP ID */
 
     /* IPv6 doesn't have fragmentation in base header (extension headers handle it) */
     info->is_fragment = false;
@@ -364,8 +371,9 @@ int dpi_mbuf_parse(const struct rte_mbuf *mbuf, struct dpi_pkt_info *info)
 
     /* Fill flow key */
     if (ret == DPI_SUCCESS && info->l3_proto > 0) {
-        info->key.src_ip = info->src_ip;
-        info->key.dst_ip = info->dst_ip;
+        /* Copy unified address structure */
+        memcpy(&info->key.src_ip, &info->src_ip, sizeof(struct dpi_ip_addr));
+        memcpy(&info->key.dst_ip, &info->dst_ip, sizeof(struct dpi_ip_addr));
         info->key.src_port = info->src_port;
         info->key.dst_port = info->dst_port;
         info->key.protocol = info->ip_proto;
@@ -378,12 +386,12 @@ int dpi_mbuf_parse(const struct rte_mbuf *mbuf, struct dpi_pkt_info *info)
 int dpi_mbuf_get_flow_key(const struct rte_mbuf *mbuf, struct flow_key *key)
 {
     const struct rte_ether_hdr *eth_hdr;
-    const struct rte_ipv4_hdr *ip_hdr;
     const void *l4_hdr;
     uint16_t l3_offset;
     uint16_t eth_type;
     uint16_t vlan_id;
     uint8_t vlan_count;
+    uint8_t l3_proto;
 
     if (mbuf == NULL || key == NULL) {
         return -DPI_EINVAL;
@@ -416,30 +424,57 @@ int dpi_mbuf_get_flow_key(const struct rte_mbuf *mbuf, struct flow_key *key)
         }
     }
 
-    /* Only handle IPv4 for fast path */
-    if (eth_type != RTE_ETHER_TYPE_IPV4) {
-        return -DPI_E_DPDK_MBUF;
-    }
+    /* Handle IPv4 */
+    if (eth_type == RTE_ETHER_TYPE_IPV4) {
+        const struct rte_ipv4_hdr *ip_hdr;
 
-    /* Get IPv4 header */
-    ip_hdr = rte_pktmbuf_mtod_offset(mbuf, const struct rte_ipv4_hdr *, l3_offset);
-    if (ip_hdr == NULL) {
-        return -DPI_E_DPDK_MBUF;
-    }
-
-    key->src_ip = ip_hdr->src_addr;
-    key->dst_ip = ip_hdr->dst_addr;
-    key->protocol = ip_hdr->next_proto_id;
-
-    /* Get L4 ports */
-    if (ip_hdr->next_proto_id == IPPROTO_TCP ||
-        ip_hdr->next_proto_id == IPPROTO_UDP) {
-        uint16_t ip_hdr_len = (ip_hdr->version_ihl & 0x0F) * 4;
-        l4_hdr = rte_pktmbuf_mtod_offset(mbuf, const void *, l3_offset + ip_hdr_len);
-        if (l4_hdr != NULL) {
-            key->src_port = *(const uint16_t *)l4_hdr;
-            key->dst_port = *(const uint16_t *)((const uint16_t *)l4_hdr + 1);
+        ip_hdr = rte_pktmbuf_mtod_offset(mbuf, const struct rte_ipv4_hdr *, l3_offset);
+        if (ip_hdr == NULL) {
+            return -DPI_E_DPDK_MBUF;
         }
+
+        dpi_ip_addr_set_v4(&key->src_ip, ip_hdr->src_addr);
+        dpi_ip_addr_set_v4(&key->dst_ip, ip_hdr->dst_addr);
+        key->protocol = ip_hdr->next_proto_id;
+        l3_proto = 4;
+
+        /* Get L4 ports */
+        if (ip_hdr->next_proto_id == IPPROTO_TCP ||
+            ip_hdr->next_proto_id == IPPROTO_UDP) {
+            uint16_t ip_hdr_len = (ip_hdr->version_ihl & 0x0F) * 4;
+            l4_hdr = rte_pktmbuf_mtod_offset(mbuf, const void *, l3_offset + ip_hdr_len);
+            if (l4_hdr != NULL) {
+                key->src_port = *(const uint16_t *)l4_hdr;
+                key->dst_port = *(const uint16_t *)((const uint16_t *)l4_hdr + 1);
+            }
+        }
+    }
+    /* Handle IPv6 */
+    else if (eth_type == RTE_ETHER_TYPE_IPV6) {
+        const struct rte_ipv6_hdr *ip6_hdr;
+
+        ip6_hdr = rte_pktmbuf_mtod_offset(mbuf, const struct rte_ipv6_hdr *, l3_offset);
+        if (ip6_hdr == NULL) {
+            return -DPI_E_DPDK_MBUF;
+        }
+
+        dpi_ip_addr_set_v6(&key->src_ip, ip6_hdr->src_addr.a);
+        dpi_ip_addr_set_v6(&key->dst_ip, ip6_hdr->dst_addr.a);
+        key->protocol = ip6_hdr->proto;
+        l3_proto = 6;
+
+        /* Get L4 ports */
+        if (ip6_hdr->proto == IPPROTO_TCP ||
+            ip6_hdr->proto == IPPROTO_UDP) {
+            l4_hdr = rte_pktmbuf_mtod_offset(mbuf, const void *, l3_offset + IPV6_HEADER_LEN);
+            if (l4_hdr != NULL) {
+                key->src_port = *(const uint16_t *)l4_hdr;
+                key->dst_port = *(const uint16_t *)((const uint16_t *)l4_hdr + 1);
+            }
+        }
+    }
+    else {
+        return -DPI_E_DPDK_MBUF;
     }
 
     return DPI_SUCCESS;
@@ -1015,11 +1050,9 @@ void dpi_mbuf_dump(const struct rte_mbuf *mbuf, const char *prefix)
                   info.vlan_id);
 
         if (info.l3_proto == 4) {
-            char src_ip[INET_ADDRSTRLEN], dst_ip[INET_ADDRSTRLEN];
-            struct in_addr src_addr = { .s_addr = info.src_ip };
-            struct in_addr dst_addr = { .s_addr = info.dst_ip };
-            inet_ntop(AF_INET, &src_addr, src_ip, sizeof(src_ip));
-            inet_ntop(AF_INET, &dst_addr, dst_ip, sizeof(dst_ip));
+            char src_ip[INET6_ADDRSTRLEN], dst_ip[INET6_ADDRSTRLEN];
+            dpi_ip_addr_str(&info.src_ip, src_ip, sizeof(src_ip));
+            dpi_ip_addr_str(&info.dst_ip, dst_ip, sizeof(dst_ip));
             LOG_DEBUG("%s: %s:%u -> %s:%u (proto=%u)",
                       p,
                       src_ip,

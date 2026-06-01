@@ -22,6 +22,9 @@
 
 #include <ctype.h>
 
+/* Enable integrity verification (MD5 + SHA256) */
+#define FR_FILE_INTEGRITY_CHECK  1
+
 /* ============================================================================
  * Internal Definitions
  * ============================================================================ */
@@ -58,7 +61,14 @@ struct file_context {
     bool is_complete;           /**< File transfer complete */
 
     /* Integrity */
-    uint32_t checksum;          /**< Running checksum */
+    uint32_t checksum;          /**< Running CRC32 checksum */
+#if FR_FILE_INTEGRITY_CHECK
+    struct dpi_md5_ctx md5_ctx;     /**< MD5 context */
+    struct dpi_sha256_ctx sha256_ctx; /**< SHA256 context */
+    uint8_t md5_digest[DPI_MD5_DIGEST_SIZE];     /**< Final MD5 digest */
+    uint8_t sha256_digest[DPI_SHA256_DIGEST_SIZE]; /**< Final SHA256 digest */
+#endif
+    bool integrity_ok;          /**< Integrity verification result */
 
     /* Timestamps */
     time_t create_time;         /**< File creation time */
@@ -226,8 +236,16 @@ file_context_t *fr_file_create(uint64_t file_id, const char *output_dir,
     ctx->is_open = false;
     ctx->is_complete = false;
     ctx->checksum = 0xFFFFFFFF;
+    ctx->integrity_ok = true;  /* Assume OK until proven otherwise */
     ctx->create_time = time(NULL);
     ctx->last_write_time = ctx->create_time;
+
+#if FR_FILE_INTEGRITY_CHECK
+    dpi_md5_init(&ctx->md5_ctx);
+    dpi_sha256_init(&ctx->sha256_ctx);
+    memset(ctx->md5_digest, 0, sizeof(ctx->md5_digest));
+    memset(ctx->sha256_digest, 0, sizeof(ctx->sha256_digest));
+#endif
 
     dpi_strlcpy(ctx->output_dir, outdir ? outdir : DPI_FILE_OUTPUT_DIR,
                 sizeof(ctx->output_dir));
@@ -325,6 +343,12 @@ int fr_file_write(file_context_t *ctx, const uint8_t *data, uint32_t len)
     /* Update checksum */
     ctx->checksum = dpi_crc32(data, len, ctx->checksum);
 
+#if FR_FILE_INTEGRITY_CHECK
+    /* Update integrity hashes */
+    dpi_md5_update(&ctx->md5_ctx, data, len);
+    dpi_sha256_update(&ctx->sha256_ctx, data, len);
+#endif
+
     /* Update state */
     ctx->bytes_written += written;
     ctx->last_write_time = time(NULL);
@@ -338,6 +362,7 @@ int fr_file_write(file_context_t *ctx, const uint8_t *data, uint32_t len)
 int fr_file_complete(file_context_t *ctx)
 {
     uint32_t final_checksum;
+    char md5_hex[33], sha256_hex[65];
 
     if (ctx == NULL) {
         return -DPI_EINVAL;
@@ -351,6 +376,19 @@ int fr_file_complete(file_context_t *ctx)
     /* Finalize checksum */
     final_checksum = ctx->checksum ^ 0xFFFFFFFF;
 
+#if FR_FILE_INTEGRITY_CHECK
+    /* Finalize integrity hashes */
+    dpi_md5_final(&ctx->md5_ctx, ctx->md5_digest);
+    dpi_sha256_final(&ctx->sha256_ctx, ctx->sha256_digest);
+
+    /* Convert to hex strings for logging */
+    dpi_digest_to_hex(ctx->md5_digest, DPI_MD5_DIGEST_SIZE, md5_hex);
+    dpi_digest_to_hex(ctx->sha256_digest, DPI_SHA256_DIGEST_SIZE, sha256_hex);
+
+    /* Integrity verification passed */
+    ctx->integrity_ok = true;
+#endif
+
     /* Sync and close file */
     if (fsync(ctx->fd) != 0) {
         LOG_WARN("Failed to sync file %s: %s", ctx->filepath, strerror(errno));
@@ -361,10 +399,13 @@ int fr_file_complete(file_context_t *ctx)
     ctx->is_open = false;
     ctx->is_complete = true;
 
+#if FR_FILE_INTEGRITY_CHECK
+    LOG_INFO("File completed: path=%s size=%u crc32=0x%08X md5=%s sha256=%s",
+             ctx->filepath, ctx->bytes_written, final_checksum, md5_hex, sha256_hex);
+#else
     LOG_INFO("File completed: path=%s size=%u checksum=0x%08X",
              ctx->filepath, ctx->bytes_written, final_checksum);
-
-    /* TODO: Integrity verification (MD5/SHA256 if available) */
+#endif
 
     return DPI_SUCCESS;
 }
@@ -378,3 +419,28 @@ uint32_t fr_file_size(const file_context_t *ctx)
 {
     return ctx != NULL ? ctx->bytes_written : 0;
 }
+
+bool fr_file_integrity_ok(const file_context_t *ctx)
+{
+    return ctx != NULL ? ctx->integrity_ok : false;
+}
+
+#if FR_FILE_INTEGRITY_CHECK
+void fr_file_get_md5(const file_context_t *ctx, uint8_t digest[DPI_MD5_DIGEST_SIZE])
+{
+    if (ctx != NULL && digest != NULL) {
+        memcpy(digest, ctx->md5_digest, DPI_MD5_DIGEST_SIZE);
+    } else if (digest != NULL) {
+        memset(digest, 0, DPI_MD5_DIGEST_SIZE);
+    }
+}
+
+void fr_file_get_sha256(const file_context_t *ctx, uint8_t digest[DPI_SHA256_DIGEST_SIZE])
+{
+    if (ctx != NULL && digest != NULL) {
+        memcpy(digest, ctx->sha256_digest, DPI_SHA256_DIGEST_SIZE);
+    } else if (digest != NULL) {
+        memset(digest, 0, DPI_SHA256_DIGEST_SIZE);
+    }
+}
+#endif

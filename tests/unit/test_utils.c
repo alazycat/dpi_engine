@@ -8,8 +8,14 @@
 #include <stddef.h>
 #include <setjmp.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#endif
 
 #include <cmocka.h>
 
@@ -158,14 +164,15 @@ static void test_time_format_null_buf(void **state)
 
 static void test_flow_key_hash_consistency(void **state)
 {
-    struct flow_key key = {
-        .src_ip = htonl(0x0a000001),
-        .dst_ip = htonl(0x0a000002),
-        .src_port = htons(12345),
-        .dst_port = htons(80),
-        .protocol = IPPROTO_TCP,
-        .vlan_id = 0,
-    };
+    struct flow_key key;
+
+    memset(&key, 0, sizeof(key));
+    dpi_ip_addr_set_v4(&key.src_ip, htonl(0x0a000001));
+    dpi_ip_addr_set_v4(&key.dst_ip, htonl(0x0a000002));
+    key.src_port = htons(12345);
+    key.dst_port = htons(80);
+    key.protocol = IPPROTO_TCP;
+    key.vlan_id = 0;
 
     uint32_t hash1 = dpi_flow_key_hash(&key);
     uint32_t hash2 = dpi_flow_key_hash(&key);
@@ -175,23 +182,23 @@ static void test_flow_key_hash_consistency(void **state)
 
 static void test_flow_key_hash_different_keys(void **state)
 {
-    struct flow_key key1 = {
-        .src_ip = htonl(0x0a000001),
-        .dst_ip = htonl(0x0a000002),
-        .src_port = htons(12345),
-        .dst_port = htons(80),
-        .protocol = IPPROTO_TCP,
-        .vlan_id = 0,
-    };
+    struct flow_key key1, key2;
 
-    struct flow_key key2 = {
-        .src_ip = htonl(0x0a000001),
-        .dst_ip = htonl(0x0a000002),
-        .src_port = htons(12346),  /* Different port */
-        .dst_port = htons(80),
-        .protocol = IPPROTO_TCP,
-        .vlan_id = 0,
-    };
+    memset(&key1, 0, sizeof(key1));
+    dpi_ip_addr_set_v4(&key1.src_ip, htonl(0x0a000001));
+    dpi_ip_addr_set_v4(&key1.dst_ip, htonl(0x0a000002));
+    key1.src_port = htons(12345);
+    key1.dst_port = htons(80);
+    key1.protocol = IPPROTO_TCP;
+    key1.vlan_id = 0;
+
+    memset(&key2, 0, sizeof(key2));
+    dpi_ip_addr_set_v4(&key2.src_ip, htonl(0x0a000001));
+    dpi_ip_addr_set_v4(&key2.dst_ip, htonl(0x0a000002));
+    key2.src_port = htons(12346);  /* Different port */
+    key2.dst_port = htons(80);
+    key2.protocol = IPPROTO_TCP;
+    key2.vlan_id = 0;
 
     uint32_t hash1 = dpi_flow_key_hash(&key1);
     uint32_t hash2 = dpi_flow_key_hash(&key2);

@@ -284,6 +284,7 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
     const char *filepath;
     uint32_t file_size;
     uint8_t success;
+    uint8_t integrity_ok;
 
     LOG_INFO("File end: file_id=%lu success=%u",
              msg->file_id, msg->success);
@@ -296,6 +297,7 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
     }
 
     success = msg->success;
+    integrity_ok = 0;
 
     /* Complete file */
     if (success) {
@@ -303,6 +305,9 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
         if (ret != DPI_SUCCESS) {
             LOG_ERROR("Failed to complete file: %s", dpi_strerror(ret));
             success = 0;
+        } else {
+            /* Get integrity verification result */
+            integrity_ok = fr_file_integrity_ok(entry->file_ctx) ? 1 : 0;
         }
     }
 
@@ -317,7 +322,8 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
                                 msg->file_id,
                                 filepath ? filepath : "",
                                 file_size,
-                                success);
+                                success,
+                                integrity_ok);
 
     ret = ipc_ring_send_response(ctx->ipc, &response.hdr, 1000);
     if (ret != DPI_SUCCESS) {
@@ -405,7 +411,8 @@ static void check_timeouts(struct fr_internal_ctx *ctx)
                                         entry->file_id,
                                         "",
                                         fr_file_size(entry->file_ctx),
-                                        0);  /* success=0 */
+                                        0,  /* success=0 */
+                                        0); /* integrity_ok=0 */
 
             ipc_ring_send_response(ctx->ipc, &response.hdr, 1000);
 

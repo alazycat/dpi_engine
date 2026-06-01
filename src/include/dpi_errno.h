@@ -42,6 +42,7 @@ extern "C" {
 #define DPI_EBUSY           (DPI_ERR_COMMON_BASE - 8)    /* Resource busy */
 #define DPI_ENOTSUP         (DPI_ERR_COMMON_BASE - 9)    /* Not supported */
 #define DPI_EIO             (DPI_ERR_COMMON_BASE - 10)   /* I/O error */
+#define DPI_EACCES          (DPI_ERR_COMMON_BASE - 11)   /* Permission denied */
 
 /* ============================================================================
  * DPDK Errors (1100-1199)

@@ -49,12 +49,12 @@ run_benchmark() {
 # Hash performance (no DPDK required for custom hash)
 echo ""
 echo "=== Hash Performance ==="
-run_benchmark "Hash Benchmark" "$BUILD_DIR/tests/perf/test_perf_hash"
+run_benchmark "Hash Benchmark" "$BUILD_DIR/tests/test_perf_hash"
 
 # IPC performance (requires DPDK)
 echo ""
 echo "=== IPC Ring Performance ==="
-run_benchmark "IPC Benchmark" "$BUILD_DIR/tests/perf/test_perf_ipc" "--no-pci"
+run_benchmark "IPC Benchmark" "$BUILD_DIR/tests/test_perf_ipc" "--no-pci"
 
 echo ""
 echo "==================================="

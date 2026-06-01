@@ -11,6 +11,7 @@
 #include <rte_malloc.h>
 #include <rte_pause.h>
 #include <rte_cycles.h>
+#include <rte_mempool.h>
 
 #include "ipc_ring.h"
 #include "../dpdk/dpdk_ring.h"
@@ -24,6 +25,7 @@
 struct ipc_ctx {
     dpdk_ring_t *request_ring;  /**< Request ring (primary->secondary) */
     dpdk_ring_t *response_ring; /**< Response ring (secondary->primary) */
+    struct rte_mempool *msg_pool; /**< Message pool for zero-copy allocation */
     bool is_primary;            /**< Primary process flag */
     uint64_t msg_id_counter;    /**< Message ID counter */
 };
@@ -39,6 +41,10 @@ static const ipc_ring_config_t default_config = {
     .response_ring_size = DPI_IPC_RING_SIZE,
     .socket_id = -1,
 };
+
+/* Message pool configuration */
+#define MSG_POOL_CACHE_SIZE     256
+#define MSG_POOL_DEFAULT_SIZE   DPI_IPC_MEMPOOL_SIZE
 
 /* ============================================================================
  * Internal Functions
@@ -98,6 +104,7 @@ int ipc_ring_init_primary(const ipc_ring_config_t *config, ipc_ctx_t **ctx)
     ipc_ctx_t *ipc;
     dpdk_ring_config_t ring_config;
     int ret;
+    int socket_id;
 
     if (ctx == NULL) {
         return -DPI_EINVAL;
@@ -107,6 +114,8 @@ int ipc_ring_init_primary(const ipc_ring_config_t *config, ipc_ctx_t **ctx)
         config = &default_config;
     }
 
+    socket_id = (config->socket_id < 0) ? rte_socket_id() : config->socket_id;
+
     ipc = rte_zmalloc("ipc_ctx", sizeof(ipc_ctx_t), RTE_CACHE_LINE_SIZE);
     if (ipc == NULL) {
         LOG_ERROR("Failed to allocate IPC context");
@@ -115,6 +124,24 @@ int ipc_ring_init_primary(const ipc_ring_config_t *config, ipc_ctx_t **ctx)
 
     ipc->is_primary = true;
     ipc->msg_id_counter = 1;
+
+    /* Create message pool for zero-copy allocation */
+    ipc->msg_pool = rte_mempool_create("dpi_ipc_msg_pool",
+                                        MSG_POOL_DEFAULT_SIZE,
+                                        DPI_IPC_MAX_MSG_SIZE,
+                                        MSG_POOL_CACHE_SIZE,
+                                        0,
+                                        NULL,
+                                        NULL,
+                                        NULL,
+                                        NULL,
+                                        socket_id,
+                                        MEMPOOL_F_SP_PUT | MEMPOOL_F_SC_GET);
+    if (ipc->msg_pool == NULL) {
+        LOG_ERROR("Failed to create IPC message pool");
+        rte_free(ipc);
+        return -DPI_ENOMEM;
+    }
 
     /* Create request ring */
     memset(&ring_config, 0, sizeof(ring_config));
@@ -126,6 +153,7 @@ int ipc_ring_init_primary(const ipc_ring_config_t *config, ipc_ctx_t **ctx)
     ipc->request_ring = dpdk_ring_create(&ring_config);
     if (ipc->request_ring == NULL) {
         LOG_ERROR("Failed to create request ring '%s'", config->request_ring_name);
+        rte_mempool_free(ipc->msg_pool);
         rte_free(ipc);
         return -DPI_E_IPC_RING;
     }
@@ -137,15 +165,17 @@ int ipc_ring_init_primary(const ipc_ring_config_t *config, ipc_ctx_t **ctx)
     ipc->response_ring = dpdk_ring_create(&ring_config);
     if (ipc->response_ring == NULL) {
         LOG_ERROR("Failed to create response ring '%s'", config->response_ring_name);
-        /* Note: DPDK ring is freed by rte_ring_free */
+        dpdk_ring_destroy(ipc->request_ring);
+        rte_mempool_free(ipc->msg_pool);
         rte_free(ipc);
         return -DPI_E_IPC_RING;
     }
 
     *ctx = ipc;
 
-    LOG_INFO("IPC initialized as PRIMARY: request=%s, response=%s",
-             config->request_ring_name, config->response_ring_name);
+    LOG_INFO("IPC initialized as PRIMARY: request=%s, response=%s, pool_size=%u",
+             config->request_ring_name, config->response_ring_name,
+             MSG_POOL_DEFAULT_SIZE);
 
     return DPI_SUCCESS;
 }
@@ -170,6 +200,14 @@ int ipc_ring_init_secondary(const ipc_ring_config_t *config, ipc_ctx_t **ctx)
 
     ipc->is_primary = false;
     ipc->msg_id_counter = 1;
+
+    /* Lookup message pool created by primary */
+    ipc->msg_pool = rte_mempool_lookup("dpi_ipc_msg_pool");
+    if (ipc->msg_pool == NULL) {
+        LOG_ERROR("Failed to lookup IPC message pool");
+        rte_free(ipc);
+        return -DPI_E_IPC_RING;
+    }
 
     /* Lookup request ring */
     ipc->request_ring = dpdk_ring_lookup(config->request_ring_name);
@@ -203,9 +241,14 @@ void ipc_ring_cleanup(ipc_ctx_t *ctx)
 
     LOG_DEBUG("IPC cleanup");
 
-    /* Note: Primary process should free rings, secondary just releases context */
-    dpdk_ring_destroy(ctx->request_ring);
-    dpdk_ring_destroy(ctx->response_ring);
+    /* Primary process should free rings and pool */
+    if (ctx->is_primary) {
+        dpdk_ring_destroy(ctx->request_ring);
+        dpdk_ring_destroy(ctx->response_ring);
+        if (ctx->msg_pool != NULL) {
+            rte_mempool_free(ctx->msg_pool);
+        }
+    }
 
     rte_free(ctx);
 }
@@ -375,4 +418,40 @@ uint64_t ipc_ring_next_msg_id(ipc_ctx_t *ctx)
     }
 
     return ctx->msg_id_counter++;
+}
+
+/* ============================================================================
+ * Message Pool Functions
+ * ============================================================================ */
+
+int ipc_ring_msg_alloc(ipc_ctx_t *ctx, struct ipc_msg_header **msg)
+{
+    if (ctx == NULL || msg == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    if (ctx->msg_pool == NULL) {
+        return -DPI_ENOMEM;
+    }
+
+    if (rte_mempool_get(ctx->msg_pool, (void **)msg) != 0) {
+        LOG_WARN("IPC message pool exhausted");
+        return -DPI_ENOMEM;
+    }
+
+    /* Zero the message */
+    memset(*msg, 0, DPI_IPC_MAX_MSG_SIZE);
+
+    return DPI_SUCCESS;
+}
+
+void ipc_ring_msg_free(ipc_ctx_t *ctx, struct ipc_msg_header *msg)
+{
+    if (ctx == NULL || msg == NULL) {
+        return;
+    }
+
+    if (ctx->msg_pool != NULL) {
+        rte_mempool_put(ctx->msg_pool, msg);
+    }
 }

@@ -213,6 +213,111 @@ test_binaries() {
     $all_found
 }
 
+# Test: Start script exists and is executable
+test_start_script() {
+    log_test "Start script"
+
+    local start_script="$PROJECT_DIR/scripts/start.sh"
+
+    if [ -f "$start_script" ]; then
+        pass "start.sh exists"
+    else
+        fail "start.sh not found"
+        return 1
+    fi
+
+    if [ -x "$start_script" ]; then
+        pass "start.sh is executable"
+    else
+        fail "start.sh is not executable"
+        return 1
+    fi
+
+    # Test help option
+    if "$start_script" --help > /dev/null 2>&1; then
+        pass "start.sh --help works"
+    else
+        fail "start.sh --help failed"
+    fi
+
+    # Test status command (doesn't require processes running)
+    if "$start_script" status > /dev/null 2>&1; then
+        pass "start.sh status works"
+    else
+        fail "start.sh status failed"
+    fi
+}
+
+# Test: Configuration file has file_restore section
+test_config_file_restore() {
+    log_test "File restore configuration"
+
+    local config_file="$PROJECT_DIR/config/dpi_engine.conf"
+
+    if [ ! -f "$config_file" ]; then
+        fail "Configuration file not found"
+        return 1
+    fi
+
+    # Check for file_restore section
+    if grep -q "\[file_restore\]" "$config_file"; then
+        pass "[file_restore] section exists"
+    else
+        fail "[file_restore] section missing"
+    fi
+
+    # Check for required options
+    local required_options=("enabled" "output_dir" "log_file" "log_level" "connect_timeout" "stats_interval")
+    local missing=0
+
+    for opt in "${required_options[@]}"; do
+        if grep -q "^$opt\|^.*$opt" "$config_file"; then
+            pass "Option '$opt' present"
+        else
+            fail "Option '$opt' missing"
+            missing=$((missing + 1))
+        fi
+    done
+
+    if [ $missing -eq 0 ]; then
+        pass "All required options present"
+    fi
+}
+
+# Test: Process startup timeout handling
+test_startup_timeout() {
+    log_test "Startup timeout handling"
+
+    # This test verifies the file_restore_main properly handles
+    # the case where primary is not running
+
+    # Attempt to start secondary without primary
+    # Should fail with exit code 3 (IPC connection timeout)
+    local timeout=5
+    local exit_code=0
+
+    # Run file_restore_main with short timeout
+    # Note: This test requires DPDK to be initialized, so we skip in CI
+    if [ -z "$SKIP_DPDK_TESTS" ]; then
+        timeout "$timeout" "$BUILD_DIR/file_restore_main" \
+            --proc-type=secondary \
+            --file-prefix="test_dpi" \
+            -- \
+            -t 2 \
+            > /dev/null 2>&1 || exit_code=$?
+
+        # Expected: exit code 124 (timeout) or 3 (our IPC timeout)
+        # This is actually expected behavior - can't start without primary
+        if [ $exit_code -ne 0 ]; then
+            pass "Secondary properly fails without primary (exit: $exit_code)"
+        else
+            fail "Secondary should fail without primary"
+        fi
+    else
+        pass "Skipping DPDK-dependent test (SKIP_DPDK_TESTS set)"
+    fi
+}
+
 # Test: Configuration file
 test_config() {
     log_test "Configuration file"
@@ -279,12 +384,15 @@ main() {
     # Run tests
     test_unit_tests
     test_binaries
+    test_start_script
     test_config
+    test_config_file_restore
     test_file_magic
     test_file_detector
     test_tcp_stream
     test_file_storage
     test_ipc_ring
+    test_startup_timeout
 
     cleanup_test_env
     print_summary

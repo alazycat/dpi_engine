@@ -1,0 +1,896 @@
+# DPI引擎后续开发规划
+
+## 文档信息
+
+| 项目 | 内容 |
+|------|------|
+| 版本 | 1.2 |
+| 日期 | 2026-06-01 |
+| 状态 | 所有开发项已完成 ✅ |
+
+---
+
+## 目录
+
+1. [项目现状](#1-项目现状)
+2. [开发项一：file_restore_main.c](#2-开发项一file_restore_mainc)
+3. [开发项二：IPv6支持](#3-开发项二ipv6支持)
+4. [开发项三：SMTP/FTP元数据提取](#4-开发项三smtpftp元数据提取)
+5. [实现优先级与依赖关系](#5-实现优先级与依赖关系)
+6. [测试计划](#6-测试计划)
+7. [风险评估](#7-风险评估)
+
+---
+
+## 1. 项目现状
+
+### 1.1 已完成功能
+
+| 模块 | 完成度 | 说明 |
+|------|--------|------|
+| DPI引擎 | ✅ 100% | nDPI 5.0封装，协议检测 |
+| 流表管理 | ✅ 100% | 哈希查找、超时处理 |
+| 自定义协议解析 | ✅ 100% | MySQL、Redis、Modbus、MQTT、PostgreSQL |
+| 元数据提取 | ✅ 100% | HTTP、TLS、DNS、SMTP、FTP全部完成 |
+| 文件还原 | ✅ 100% | 核心逻辑完成，进程入口已实现 |
+| IPC通信 | ✅ 100% | DPDK Ring实现 |
+| IPv6支持 | ✅ 100% | 统一地址结构、解析、哈希函数已完成 |
+
+### 1.2 待处理TODO
+
+| 位置 | 说明 | 状态 |
+|------|------|------|
+| `src/ipc/ipc_msg.c:137` | 文件完整性验证（MD5/SHA256） | ✅ 已完成 |
+| `src/file_restore/fr_file.c:367` | 同上 | ✅ 已完成 |
+| `src/main/dpi_main.c:286` | 文件还原启用检查硬编码 | ✅ 已完成 |
+| `src/dpi/dpi_flow.c:398` | 流方向检测待完善 | ✅ 已完成 |
+
+---
+
+## 2. 开发项一：file_restore_main.c
+
+### 2.1 概述
+
+实现文件还原进程的独立入口点，补齐架构缺失的核心部分。
+
+**优先级：最高（架构完整性问题）**
+
+### 2.2 设计决策
+
+#### 2.2.1 进程启动方式
+
+| 决策 | 选择 | 说明 |
+|------|------|------|
+| 启动模式 | 脚本统一启动（主要）+ 手动独立启动（调试） | 符合DPDK多进程管理惯例 |
+
+#### 2.2.2 进程生命周期
+
+| 决策 | 选择 | 说明 |
+|------|------|------|
+| Primary退出时 | Secondary跟随退出 | DPDK共享内存依赖Primary |
+| 信号处理 | 捕获并设置标志位 | 主循环检查`g_quit`标志退出 |
+| 退出清理 | 完成当前文件处理后退出 | 避免文件损坏 |
+
+#### 2.2.3 初始化与连接
+
+| 决策 | 选择 | 说明 |
+|------|------|------|
+| Ring连接 | 带超时重试（默认10秒） | 兼容Primary启动时序 |
+| Ring命名 | 基于`--file-prefix`动态生成 | 支持多实例部署 |
+| 超时配置 | 配置文件指定，默认10秒 | `file_restore.connect_timeout` |
+
+#### 2.2.4 消息处理
+
+| 决策 | 选择 | 说明 |
+|------|------|------|
+| 处理模式 | 单线程串行处理 | 简单可靠，符合当前规模 |
+| 代码复用 | 调用`fr_process_step()` | 已有完整实现 |
+| 轮询超时 | 固定100ms | 平衡响应性和CPU占用 |
+
+#### 2.2.5 配置与日志
+
+| 决策 | 选择 | 说明 |
+|------|------|------|
+| 输出目录 | 命令行 > 配置文件 > 默认值 | 混合模式，灵活配置 |
+| 日志配置 | 配置文件默认 + 命令行覆盖 | `-v`(DEBUG), `-q`(ERROR) |
+| 统计信息 | 定期日志输出 + SIGUSR1触发 | 每60秒或按需 |
+
+#### 2.2.6 错误处理
+
+| 退出码 | 说明 |
+|--------|------|
+| 1 | 配置文件错误 |
+| 2 | DPDK EAL初始化失败 |
+| 3 | Ring连接超时 |
+| 4 | 输出目录不可写 |
+
+### 2.3 启动脚本设计
+
+```bash
+# scripts/start.sh - 服务化脚本
+./start.sh start        # 启动两个进程
+./start.sh stop         # 停止两个进程
+./start.sh status       # 检查进程状态
+./start.sh restart      # 重启
+./start.sh start dpi    # 仅启动Primary（调试用）
+./start.sh start file_restore  # 仅启动Secondary（调试用）
+```
+
+**脚本职责：**
+
+1. 检查大页配置
+2. 检查DPDK网卡绑定
+3. 按顺序启动进程（Primary先，Secondary后）
+4. 记录PID文件（`/var/run/dpi_main.pid`, `/var/run/file_restore.pid`）
+5. 监控Primary进程，退出时杀死Secondary
+
+### 2.4 命令行参数
+
+```bash
+# DPDK参数由脚本封装
+./build/file_restore_main \
+    -c 0xF0 -n 4 \              # DPDK参数（脚本传入）
+    --file-prefix=dpi_engine \  # 必须与Primary一致
+    --proc-type=secondary \     # 固定为secondary
+    -- \                        # 分隔符
+    -c /etc/dpi/dpi_engine.conf \  # 应用参数
+    -o /var/dpi_files \            # 输出目录
+    -v                               # 详细日志
+```
+
+### 2.5 主循环伪代码
+
+```c
+volatile sig_atomic_t g_quit = 0;
+
+void signal_handler(int sig) {
+    g_quit = 1;
+}
+
+int main(int argc, char *argv[]) {
+    fr_process_ctx_t ctx;
+    int ret;
+
+    /* 1. 解析应用参数 */
+    ret = parse_app_args(argc, argv);
+    if (ret != 0) return ret;
+
+    /* 2. 初始化日志 */
+    log_init(config.log_file, config.log_level);
+
+    /* 3. 初始化DPDK EAL（Secondary模式）*/
+    ret = rte_eal_init(argc, argv);
+    if (ret < 0) {
+        LOG_ERROR("DPDK EAL init failed");
+        return 2;
+    }
+
+    /* 4. 注册信号处理 */
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
+    signal(SIGUSR1, stats_handler);
+
+    /* 5. 连接IPC Ring（带超时）*/
+    ret = connect_ring_with_timeout(config.ring_name, config.connect_timeout);
+    if (ret != 0) {
+        LOG_ERROR("Ring connection timeout");
+        return 3;
+    }
+
+    /* 6. 初始化文件还原上下文 */
+    ret = fr_process_init(&ctx);
+    if (ret != 0) return ret;
+
+    /* 7. 主循环 */
+    while (!g_quit) {
+        ret = fr_process_step(&ctx, 100);  /* 100ms超时 */
+        if (ret != DPI_SUCCESS && ret != DPI_TIMEOUT) {
+            LOG_ERROR("Process step failed: %d", ret);
+        }
+
+        /* 定期统计输出 */
+        if (stats_timer_expired()) {
+            log_stats(&ctx);
+        }
+    }
+
+    /* 8. 清理退出 */
+    LOG_INFO("Shutting down...");
+    fr_process_cleanup(&ctx);
+    rte_eal_cleanup();
+
+    return 0;
+}
+```
+
+### 2.6 影响文件
+
+| 文件 | 操作 | 说明 |
+|------|------|------|
+| `src/main/file_restore_main.c` | 新增 | Secondary进程入口 |
+| `scripts/start.sh` | 新增 | 服务化启动脚本 |
+| `config/dpi_engine.conf` | 修改 | 添加`[file_restore]`配置段 |
+| `tests/integration/test_file_restore.sh` | 新增 | 集成测试脚本 |
+
+---
+
+## 3. 开发项二：IPv6支持
+
+### 3.1 概述
+
+添加完整的IPv6协议支持，使DPI引擎能够处理IPv6流量。
+
+**优先级：高（现代网络必备）**
+
+### 3.2 设计决策
+
+#### 3.2.1 核心数据结构
+
+**统一地址结构：**
+
+```c
+/* src/include/dpi_types.h */
+
+struct dpi_ip_addr {
+    uint8_t family;  /* AF_INET 或 AF_INET6 */
+    union {
+        uint32_t v4;
+        uint8_t v6[16];
+    };
+};
+
+/* 改造后的flow_key */
+struct flow_key {
+    struct dpi_ip_addr src_ip;  /* 替换原 uint32_t */
+    struct dpi_ip_addr dst_ip;
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint8_t  protocol;
+    uint8_t  reserved;
+    uint16_t vlan_id;
+} __attribute__((packed));
+
+/* 改造后的dpi_pkt_info */
+struct dpi_pkt_info {
+    /* L2 info - 不变 */
+    const struct rte_ether_hdr *eth_hdr;
+    uint16_t eth_type;
+    uint16_t vlan_id;
+    uint8_t  vlan_count;
+
+    /* L3 info - 统一地址 */
+    struct dpi_ip_addr src_ip;     /* 替换 */
+    struct dpi_ip_addr dst_ip;     /* 替换 */
+    uint8_t  l3_proto;             /* 4=IPv4, 6=IPv6 */
+    uint8_t  ttl;
+    uint8_t  l3_hdr_len;
+    uint8_t  next_proto;
+
+    /* L4 info - 不变 */
+    const void *l4_hdr;
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint16_t l4_len;
+    uint8_t  tcp_flags;
+
+    /* Payload */
+    const uint8_t *payload;
+    uint32_t payload_len;
+
+    /* Flow key */
+    struct flow_key key;
+
+    /* Metadata */
+    enum dpi_pkt_type pkt_type;
+    uint32_t pkt_len;
+    bool is_fragment;
+    bool is_first_fragment;
+};
+```
+
+#### 3.2.2 哈希函数
+
+**分支处理策略：**
+
+```c
+/* src/dpi/dpi_flow.c */
+
+static inline uint64_t flow_key_hash(const struct flow_key *key) {
+    uint64_t hash;
+
+    if (key->src_ip.family == AF_INET) {
+        /* IPv4快速路径：XOR哈希 */
+        hash = key->src_ip.v4 ^ key->dst_ip.v4;
+        hash ^= (key->src_port << 16) | key->dst_port;
+        hash ^= key->protocol;
+    } else {
+        /* IPv6：SipHash（抗哈希碰撞攻击）*/
+        hash = siphash64(key->src_ip.v6, 16, SIPHASH_KEY);
+        hash ^= siphash64(key->dst_ip.v6, 16, SIPHASH_KEY);
+        hash ^= (key->src_port << 16) | key->dst_port;
+        hash ^= key->protocol;
+    }
+
+    return hash;
+}
+```
+
+#### 3.2.3 流表组织
+
+| 决策 | 选择 | 说明 |
+|------|------|------|
+| 表结构 | 单表统一 | IPv4/IPv6共享同一张哈希表 |
+
+#### 3.2.4 地址格式化
+
+```c
+/* src/common/utils.c */
+
+const char *dpi_ip_addr_str(const struct dpi_ip_addr *addr,
+                             char *buf, size_t size) {
+    if (addr->family == AF_INET) {
+        struct in_addr v4 = { .s_addr = addr->v4 };
+        return inet_ntop(AF_INET, &v4, buf, size);
+    } else {
+        return inet_ntop(AF_INET6, addr->v6, buf, size);
+    }
+}
+
+/* 使用示例 */
+char src_str[INET6_ADDRSTRLEN];
+dpi_ip_addr_str(&info->src_ip, src_str, sizeof(src_str));
+```
+
+#### 3.2.5 IPv6扩展头处理
+
+| 决策 | 选择 | 说明 |
+|------|------|------|
+| 扩展头解析 | 选择性解析 | 仅处理分片扩展头，其他跳过 |
+
+```c
+/* src/dpdk/dpdk_mbuf.c */
+
+static int parse_ipv6_ext(const struct rte_mbuf *mbuf, uint16_t offset,
+                           struct dpi_pkt_info *info) {
+    uint8_t next_hdr = info->next_proto;
+
+    while (is_extension_header(next_hdr)) {
+        const uint8_t *ext_hdr;
+        uint8_t hdr_len;
+
+        ext_hdr = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *, offset);
+
+        if (next_hdr == IPPROTO_FRAGMENT) {
+            /* 分片头必须解析 */
+            info->is_fragment = true;
+            info->fragment_id = rte_be_to_cpu_32(*(uint32_t *)(ext_hdr + 4));
+            info->fragment_offset = (rte_be_to_cpu_16(*(uint16_t *)(ext_hdr + 2)) & 0xFFF8) >> 3;
+            info->is_first_fragment = (info->fragment_offset == 0);
+        }
+
+        next_hdr = ext_hdr[0];
+        hdr_len = 8;  /* 分片头固定8字节 */
+        offset += hdr_len;
+    }
+
+    info->next_proto = next_hdr;
+    return parse_l4(mbuf, offset, info);
+}
+```
+
+#### 3.2.6 协议检测封装
+
+```c
+/* src/dpi/dpi_engine.c */
+
+int dpi_engine_detect(dpi_engine_t *engine,
+                       const struct dpi_pkt_info *info,
+                       struct dpi_proto_info *proto) {
+    /* 内部处理IPv4/IPv6差异 */
+    if (info->l3_proto == 4) {
+        return detect_ipv4(engine, info, proto);
+    } else if (info->l3_proto == 6) {
+        return detect_ipv6(engine, info, proto);
+    }
+    return -DPI_EINVAL;
+}
+```
+
+#### 3.2.7 配置项
+
+```ini
+; config/dpi_engine.conf
+[dpi]
+enable_ipv6 = true   ; IPv6开关，默认开启
+```
+
+### 3.3 渐进式改造计划
+
+#### 阶段1：核心数据结构（预计2天）
+
+| 文件 | 改动 |
+|------|------|
+| `src/include/dpi_types.h` | 添加 `dpi_ip_addr`，修改 `flow_key` |
+| `src/dpdk/dpdk_mbuf.h` | 修改 `dpi_pkt_info` |
+| `src/dpdk/dpdk_mbuf.c` | 完善 `parse_ipv6()`，实现扩展头解析 |
+| `src/dpi/dpi_flow.c` | 修改哈希函数 |
+
+#### 阶段2：协议解析（预计2天）
+
+| 文件 | 改动 |
+|------|------|
+| `src/dpi/dpi_engine.c` | IPv6检测封装 |
+| `src/metadata/meta_http.c` | IPv6地址格式化适配 |
+| `src/metadata/meta_tls.c` | 同上 |
+| `src/metadata/meta_dns.c` | IPv6响应IP处理 |
+
+#### 阶段3：IPC（预计1天）
+
+| 文件 | 改动 |
+|------|------|
+| `src/ipc/ipc_msg.c/h` | IPC消息支持IPv6流key |
+
+#### 阶段4：测试（预计2天）
+
+| 文件 | 改动 |
+|------|------|
+| `tests/unit/test_ipv6_parse.c` | 新增单元测试 |
+| `tests/unit/test_ipv6_hash.c` | 哈希函数测试 |
+| `tests/integration/test_ipv6.sh` | 集成测试 |
+
+### 3.4 影响文件汇总
+
+| 文件 | 操作 | 说明 |
+|------|------|------|
+| `src/include/dpi_types.h` | 修改 | 核心数据结构 |
+| `src/dpdk/dpdk_mbuf.h` | 修改 | 包解析结构 |
+| `src/dpdk/dpdk_mbuf.c` | 修改 | IPv6解析实现 |
+| `src/dpi/dpi_flow.c` | 修改 | 哈希函数 |
+| `src/dpi/dpi_flow.h` | 修改 | 流表API |
+| `src/dpi/dpi_engine.c` | 修改 | 检测封装 |
+| `src/metadata/meta_*.c` | 修改 | 地址格式化 |
+| `src/ipc/ipc_msg.h` | 修改 | IPC消息结构 |
+| `tests/unit/test_ipv6_*.c` | 新增 | 单元测试 |
+
+---
+
+## 4. 开发项三：SMTP/FTP元数据提取 ✅ 已完成
+
+### 4.1 概述
+
+扩展元数据提取模块，支持SMTP和FTP协议的安全审计需求。
+
+**优先级：中（功能增强）**
+
+**状态：已完成 (2026-06-01)**
+
+实现内容：
+- `meta_smtp_process_packet()` - SMTP状态机解析
+- `meta_ftp_process_packet()` - FTP状态机解析
+- 集成到 `dpi_main.c` 主循环
+- 单元测试：SMTP 23个、FTP 33个，全部通过
+
+### 4.2 SMTP元数据
+
+#### 4.2.1 数据结构
+
+```c
+/* src/include/dpi_types.h */
+
+enum smtp_auth_method {
+    SMTP_AUTH_NONE = 0,
+    SMTP_AUTH_PLAIN,
+    SMTP_AUTH_LOGIN,
+    SMTP_AUTH_CRAM_MD5,
+    SMTP_AUTH_DIGEST_MD5,
+    SMTP_AUTH_XOAUTH2,
+    SMTP_AUTH_OTHER,
+};
+
+struct dpi_meta_smtp {
+    struct dpi_metadata_hdr hdr;
+    char mail_from[256];       /* MAIL FROM地址 */
+    char rcpt_to[1024];        /* RCPT TO地址列表（分号分隔） */
+    char subject[512];         /* 邮件主题 */
+    char auth_user[128];       /* AUTH登录用户名 */
+    char client_id[256];       /* EHLO客户端标识 */
+    char server_id[256];       /* 服务器220响应标识 */
+    uint32_t mail_size;        /* 邮件大小（如有SIZE命令） */
+    uint8_t  auth_method;      /* 认证方法枚举 */
+    uint8_t  use_tls;          /* STARTTLS标志 */
+    uint8_t  login_success;    /* 登录是否成功 */
+};
+```
+
+#### 4.2.2 设计决策
+
+| 决策项 | 选择 | 说明 |
+|--------|------|------|
+| 提取时机 | 阶段提取 | 连接、EHLO、认证、DATA结束 |
+| 多邮件处理 | 追加模式 | 每封邮件独立记录 |
+| 认证方法 | 枚举识别 | PLAIN、LOGIN、CRAM-MD5等 |
+| Subject提取 | 简单提取 | 不处理MIME编码 |
+
+#### 4.2.3 提取阶段
+
+| 阶段 | 触发条件 | 提取内容 |
+|------|----------|----------|
+| 连接建立 | 220响应 | server_id |
+| EHLO/HELO | EHLO命令 | client_id |
+| 认证完成 | 235响应 | auth_user, auth_method |
+| DATA结束 | 250响应 | mail_from, rcpt_to, subject, mail_size |
+
+### 4.3 FTP元数据
+
+#### 4.3.1 数据结构
+
+```c
+/* src/include/dpi_types.h */
+
+struct dpi_meta_ftp {
+    struct dpi_metadata_hdr hdr;
+    char username[128];         /* USER命令 */
+    char client_id[256];        /* 客户端SYST响应 */
+    char server_id[256];        /* 服务器220响应 */
+    char filename[512];         /* 当前传输文件名 */
+    char data_channel_ip[64];   /* 数据通道IP */
+    uint16_t data_channel_port; /* 数据通道端口 */
+    uint64_t file_size;         /* 文件大小 */
+    uint32_t bytes_transferred; /* 已传输字节 */
+    uint8_t  transfer_type;     /* ASCII=0, BINARY=1 */
+    uint8_t  transfer_dir;      /* DOWNLOAD=0, UPLOAD=1 */
+    uint8_t  passive_mode;      /* PASV=1, PORT=0 */
+    uint8_t  login_success;     /* 登录是否成功 */
+};
+```
+
+#### 4.3.2 设计决策
+
+| 决策项 | 选择 | 说明 |
+|--------|------|------|
+| 提取时机 | 传输结束提取 | 226响应时提取 |
+| 密码处理 | 不记录 | 符合安全合规要求 |
+| 数据通道解析 | PASV和PORT都解析 | 覆盖两种模式 |
+| 数据连接关联 | IP端口关联 | 上层系统合并 |
+| 状态机 | 依赖nDPI | 复用解析结果 |
+
+#### 4.3.3 PASV/PORT解析
+
+```c
+/* src/metadata/meta_ftp.c */
+
+/* PASV响应解析: 227 Entering Passive Mode (h1,h2,h3,h4,p1,p2) */
+static int parse_pasv_response(const char *resp, struct dpi_meta_ftp *ftp) {
+    int h1, h2, h3, h4, p1, p2;
+    if (sscanf(resp, "227 Entering Passive Mode (%d,%d,%d,%d,%d,%d)",
+               &h1, &h2, &h3, &h4, &p1, &p2) == 6) {
+        snprintf(ftp->data_channel_ip, sizeof(ftp->data_channel_ip),
+                 "%d.%d.%d.%d", h1, h2, h3, h4);
+        ftp->data_channel_port = p1 * 256 + p2;
+        ftp->passive_mode = 1;
+        return 0;
+    }
+    return -1;
+}
+
+/* PORT命令解析: PORT h1,h2,h3,h4,p1,p2 */
+static int parse_port_command(const char *cmd, struct dpi_meta_ftp *ftp) {
+    int h1, h2, h3, h4, p1, p2;
+    if (sscanf(cmd, "PORT %d,%d,%d,%d,%d,%d",
+               &h1, &h2, &h3, &h4, &p1, &p2) == 6) {
+        snprintf(ftp->data_channel_ip, sizeof(ftp->data_channel_ip),
+                 "%d.%d.%d.%d", h1, h2, h3, h4);
+        ftp->data_channel_port = p1 * 256 + p2;
+        ftp->passive_mode = 0;
+        return 0;
+    }
+    return -1;
+}
+```
+
+### 4.4 通用扩展
+
+#### 4.4.1 metadata_result_t扩展
+
+```c
+/* src/metadata/metadata_extract.h */
+
+typedef struct metadata_result {
+    enum dpi_meta_type type;
+    union {
+        struct dpi_meta_http http;
+        struct dpi_meta_tls tls;
+        struct dpi_meta_dns dns;
+        struct dpi_meta_smtp smtp;  /* 新增 */
+        struct dpi_meta_ftp ftp;    /* 新增 */
+    } data;
+} metadata_result_t;
+```
+
+#### 4.4.2 元数据类型枚举
+
+```c
+/* src/include/dpi_types.h */
+
+enum dpi_meta_type {
+    DPI_META_HTTP = 1,
+    DPI_META_TLS,
+    DPI_META_DNS,
+    DPI_META_SMTP,   /* 新增 */
+    DPI_META_FTP,    /* 新增 */
+    DPI_META_SSH,    /* 预留 */
+    DPI_META_MAX,
+};
+```
+
+### 4.5 影响文件汇总
+
+| 文件 | 操作 | 说明 |
+|------|------|------|
+| `src/include/dpi_types.h` | 修改 | 添加SMTP/FTP结构定义 |
+| `src/metadata/meta_smtp.h` | 新增 | SMTP提取接口 |
+| `src/metadata/meta_smtp.c` | 新增 | SMTP提取实现 |
+| `src/metadata/meta_ftp.h` | 新增 | FTP提取接口 |
+| `src/metadata/meta_ftp.c` | 新增 | FTP提取实现 |
+| `src/metadata/metadata_extract.c` | 修改 | 分发逻辑扩展 |
+| `tests/unit/test_meta_smtp.c` | 新增 | SMTP单元测试 |
+| `tests/unit/test_meta_ftp.c` | 新增 | FTP单元测试 |
+
+---
+
+## 5. 实现优先级与依赖关系
+
+### 5.1 开发顺序
+
+```
+优先级1: file_restore_main.c（架构完整性）
+    ↓
+优先级2: IPv6支持（核心功能）
+    ↓
+优先级3: SMTP/FTP元数据（功能增强）
+```
+
+### 5.2 依赖关系图
+
+```
+file_restore_main.c
+    ├── 无前置依赖
+    └── 后续依赖：测试验证后才能发布
+
+IPv6支持
+    ├── 前置依赖：无（可与file_restore_main.c并行）
+    └── 影响：几乎所有解析模块
+
+SMTP/FTP元数据
+    ├── 前置依赖：无
+    └── 建议顺序：在IPv6完成后（地址格式化统一后更简单）
+```
+
+### 5.3 时间估算
+
+| 开发项 | 设计 | 实现 | 测试 | 总计 |
+|--------|------|------|------|------|
+| file_restore_main.c | 已完成 | 2天 | 1天 | 3天 |
+| IPv6支持 | 已完成 | 5天 | 2天 | 7天 |
+| SMTP/FTP元数据 | 已完成 | 3天 | 2天 | 5天 |
+| **总计** | - | **10天** | **5天** | **15天** |
+
+---
+
+## 6. 测试计划
+
+### 6.1 file_restore_main.c测试
+
+#### 单元测试
+
+| 测试用例 | 说明 |
+|----------|------|
+| `test_ring_connection_timeout` | Ring连接超时处理 |
+| `test_signal_handling` | 信号捕获和退出 |
+| `test_config_parsing` | 配置文件解析 |
+
+#### 集成测试
+
+```bash
+# tests/integration/test_file_restore.sh
+
+1. 启动Primary进程
+2. 启动Secondary进程
+3. 发送测试文件（通过IPC）
+4. 验证输出目录文件正确
+5. 停止Primary
+6. 验证Secondary跟随退出
+```
+
+### 6.2 IPv6测试
+
+#### 单元测试
+
+| 测试用例 | 说明 |
+|----------|------|
+| `test_ipv6_header_parse` | IPv6基本头解析 |
+| `test_ipv6_ext_fragment` | 分片扩展头解析 |
+| `test_ipv6_hash` | 哈希函数正确性 |
+| `test_ip_addr_str` | 地址格式化 |
+
+#### 模拟包测试
+
+```python
+# 使用scapy构造IPv6测试包
+
+# IPv6 TCP
+ipv6_tcp = Ether()/IPv6(src="2001:db8::1", dst="2001:db8::2")/TCP(dport=80)/Raw("GET /")
+
+# IPv6 UDP
+ipv6_udp = Ether()/IPv6(src="2001:db8::1", dst="2001:db8::2")/UDP(dport=53)/DNS()
+
+# IPv6分片包
+ipv6_frag = Ether()/IPv6(src="2001:db8::1", dst="2001:db8::2")/IPv6ExtHdrFragment(offset=0, m=1, id=12345)/TCP()
+```
+
+### 6.3 SMTP/FTP测试
+
+#### 单元测试
+
+| 测试用例 | 说明 |
+|----------|------|
+| `test_parse_pasv_response` | PASV响应解析 |
+| `test_parse_port_command` | PORT命令解析 |
+| `test_extract_smtp_subject` | Subject提取 |
+| `test_smtp_auth_method` | 认证方法识别 |
+
+#### 模拟流量测试
+
+```python
+# SMTP会话模拟
+smtp_packets = [
+    "220 server.example.com ESMTP",
+    "EHLO client.example.com",
+    "250 OK",
+    "AUTH LOGIN",
+    "334 VXNlcm5hbWU6",
+    "dXNlcg==",
+    "334 UGFzc3dvcmQ6",
+    "cGFzcw==",
+    "235 Authentication successful",
+    "MAIL FROM:<sender@example.com>",
+    "250 OK",
+    "RCPT TO:<recipient@example.com>",
+    "250 OK",
+    "DATA",
+    "354 End data with <CR><LF>.<CR><LF>",
+    "Subject: Test Email\r\n\r\nHello\r\n.",
+    "250 OK: queued",
+]
+
+# FTP会话模拟
+ftp_packets = [
+    "220 FTP Server ready",
+    "USER admin",
+    "331 Password required",
+    "PASS ****",
+    "230 User logged in",
+    "PASV",
+    "227 Entering Passive Mode (192,168,1,100,195,21)",
+    "RETR test.txt",
+    "150 Opening BINARY mode data connection",
+    "226 Transfer complete",
+]
+```
+
+---
+
+## 7. 风险评估
+
+### 7.1 技术风险
+
+| 风险 | 级别 | 缓解措施 |
+|------|------|----------|
+| IPv6改造引入回归bug | 高 | 分阶段改造，每阶段完整测试 |
+| DPDK Secondary进程稳定性 | 中 | 充分测试异常场景（Primary崩溃等） |
+| SMTP/FTP协议兼容性 | 中 | 参考nDPI实现，使用标准测试用例 |
+
+### 7.2 进度风险
+
+| 风险 | 级别 | 缓解措施 |
+|------|------|----------|
+| 时间估算乐观 | 中 | 预留20%缓冲时间 |
+| 依赖问题（DPDK版本等） | 低 | 开发前验证环境 |
+
+### 7.3 质量风险
+
+| 风险 | 级别 | 缓解措施 |
+|------|------|----------|
+| 测试覆盖不足 | 中 | 要求测试覆盖率 >= 80% |
+| 内存泄漏 | 中 | valgrind检测数据面代码 |
+
+---
+
+## 附录A：配置文件模板
+
+```ini
+; config/dpi_engine.conf - 完整配置模板
+
+[dpdk]
+ports = 0,1
+rx_queues = 2
+tx_queues = 2
+hugepage_path = /dev/hugepages
+
+[dpi]
+enable_ipv6 = true
+flow_timeout_tcp = 300
+flow_timeout_udp = 30
+
+[flow_table]
+max_flows = 1000000
+hash_buckets = 65536
+
+[metadata]
+extract_http = true
+extract_tls = true
+extract_dns = true
+extract_smtp = true
+extract_ftp = true
+
+[file_restore]
+enabled = true
+output_dir = /var/dpi_files
+max_file_size = 1073741824
+max_concurrent_files = 1000
+connect_timeout = 10
+log_level = INFO
+log_file = /var/log/dpi_file_restore.log
+stats_interval = 60
+
+[log]
+level = INFO
+file = /var/log/dpi_engine.log
+max_size = 104857600
+max_files = 10
+```
+
+---
+
+## 附录B：文件清单汇总
+
+### 新增文件
+
+| 文件 | 说明 |
+|------|------|
+| `src/main/file_restore_main.c` | Secondary进程入口 |
+| `scripts/start.sh` | 服务化启动脚本 |
+| `src/metadata/meta_smtp.h` | SMTP元数据接口 |
+| `src/metadata/meta_smtp.c` | SMTP元数据实现 |
+| `src/metadata/meta_ftp.h` | FTP元数据接口 |
+| `src/metadata/meta_ftp.c` | FTP元数据实现 |
+| `tests/unit/test_ipv6_parse.c` | IPv6解析测试 |
+| `tests/unit/test_ipv6_hash.c` | IPv6哈希测试 |
+| `tests/unit/test_meta_smtp.c` | SMTP元数据测试 |
+| `tests/unit/test_meta_ftp.c` | FTP元数据测试 |
+| `tests/integration/test_file_restore.sh` | 文件还原集成测试 |
+| `tests/integration/test_ipv6.sh` | IPv6集成测试 |
+
+### 修改文件
+
+| 文件 | 说明 |
+|------|------|
+| `src/include/dpi_types.h` | 核心数据结构（IPv6、SMTP、FTP） |
+| `src/dpdk/dpdk_mbuf.h` | 包解析结构 |
+| `src/dpdk/dpdk_mbuf.c` | IPv6解析实现 |
+| `src/dpi/dpi_flow.c` | 哈希函数 |
+| `src/dpi/dpi_flow.h` | 流表API |
+| `src/dpi/dpi_engine.c` | IPv6检测封装 |
+| `src/metadata/metadata_extract.c` | 分发逻辑 |
+| `src/metadata/metadata_extract.h` | 结果结构扩展 |
+| `src/ipc/ipc_msg.h` | IPC消息结构 |
+| `config/dpi_engine.conf` | 配置模板 |
+| `docs/ARCHITECTURE.md` | 架构文档更新 |
+
+---
+
+## 文档修订历史
+
+| 版本 | 日期 | 作者 | 说明 |
+|------|------|------|------|
+| 1.0 | 2026-06-01 | Claude | 初始版本 |

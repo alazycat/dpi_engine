@@ -104,7 +104,9 @@ extern "C" {
  * IPC Constants
  * ============================================================================ */
 
-#define DPI_IPC_RING_SIZE           4096        /**< Default IPC ring size */
+#define DPI_IPC_RING_SIZE           16384       /**< IPC ring size (optimized for high throughput) */
+#define DPI_IPC_MEMPOOL_SIZE        65536       /**< IPC message mempool size (4x ring size) */
+#define DPI_IPC_BULK_SIZE           64          /**< Optimal bulk operation size */
 #define DPI_IPC_MAX_MSG_SIZE        65536       /**< Maximum message size (64KB) */
 #define DPI_IPC_MSG_TIMEOUT         1000        /**< Message timeout (ms) */
 #define DPI_IPC_MAX_RETRIES         3           /**< Maximum send retries */

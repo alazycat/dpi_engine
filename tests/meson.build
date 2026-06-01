@@ -14,6 +14,8 @@ simple_test_sources = [
   'unit/test_config.c',
   'unit/test_fr_file.c',
   'unit/test_fr_main.c',
+  'unit/test_ipv6_parse.c',
+  'unit/test_ipv6_hash.c',
 ]
 
 # Unit test sources that use DPDK (avoid UNIT_TESTING macro conflict)
@@ -25,6 +27,8 @@ dpdk_test_sources = [
   'unit/test_meta_http.c',
   'unit/test_meta_tls.c',
   'unit/test_meta_dns.c',
+  'unit/test_meta_smtp.c',
+  'unit/test_meta_ftp.c',
   'unit/test_proto_parser.c',
   'unit/test_fr_stream.c',
   'unit/test_file_magic.c',

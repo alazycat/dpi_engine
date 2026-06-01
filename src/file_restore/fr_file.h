@@ -8,9 +8,11 @@
 #define FR_FILE_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "dpi_types.h"
 #include "dpi_errno.h"
+#include "../common/utils.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +42,15 @@ const char *fr_file_path(const file_context_t *ctx);
 
 /* Get file size */
 uint32_t fr_file_size(const file_context_t *ctx);
+
+/* Check if file integrity verification passed */
+bool fr_file_integrity_ok(const file_context_t *ctx);
+
+/* Get MD5 digest (16 bytes) */
+void fr_file_get_md5(const file_context_t *ctx, uint8_t digest[DPI_MD5_DIGEST_SIZE]);
+
+/* Get SHA256 digest (32 bytes) */
+void fr_file_get_sha256(const file_context_t *ctx, uint8_t digest[DPI_SHA256_DIGEST_SIZE]);
 
 #ifdef __cplusplus
 }

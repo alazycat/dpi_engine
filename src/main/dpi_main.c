@@ -13,6 +13,8 @@
 
 #include <rte_eal.h>
 
+#include <ndpi/ndpi_protocol_ids.h>
+
 #include "dpi_types.h"
 #include "dpi_const.h"
 #include "dpi_errno.h"
@@ -27,6 +29,8 @@
 #include "../dpi/file_detector.h"
 #include "../ipc/ipc_ring.h"
 #include "../metadata/metadata_extract.h"
+#include "../metadata/meta_smtp.h"
+#include "../metadata/meta_ftp.h"
 
 /* Global state */
 static volatile int g_running = 1;
@@ -145,11 +149,39 @@ static void packet_processing_loop(struct dpdk_port_ctx *port_ctx,
                 if (flow->protocol_detected) {
                     /* Extract metadata if needed */
                     if (metadata_has_extractable(flow->protocol_id)) {
-                        /* Check for file transfer if detector is enabled */
-                        if (file_detector != NULL) {
-                            struct dpi_pkt_info pkt_info;
-                            ret = dpi_mbuf_parse(mbufs[i], &pkt_info);
-                            if (ret == DPI_SUCCESS && pkt_info.payload_len > 0) {
+                        struct dpi_pkt_info pkt_info;
+                        ret = dpi_mbuf_parse(mbufs[i], &pkt_info);
+
+                        if (ret == DPI_SUCCESS && pkt_info.payload_len > 0) {
+                            /* Determine packet direction:
+                             * Compare with initial packet's source to determine
+                             * if this packet is from the client (initiator) */
+                            bool is_from_client = (dpi_ip_addr_cmp(&pkt_info.src_ip, &flow->init_src_ip) == 0) &&
+                                                   (pkt_info.src_port == flow->init_src_port);
+
+                            /* Process SMTP metadata */
+                            if (flow->protocol_id == NDPI_PROTOCOL_MAIL_SMTP) {
+                                if (flow->meta_type == 0) {
+                                    /* Initialize SMTP metadata on first packet */
+                                    memset(&flow->meta.smtp, 0, sizeof(flow->meta.smtp));
+                                    flow->meta_type = 1; /* SMTP */
+                                }
+                                meta_smtp_process_packet(pkt_info.payload, pkt_info.payload_len,
+                                                          is_from_client, &flow->meta.smtp);
+                            }
+                            /* Process FTP metadata */
+                            else if (flow->protocol_id == NDPI_PROTOCOL_FTP_CONTROL) {
+                                if (flow->meta_type == 0) {
+                                    /* Initialize FTP metadata on first packet */
+                                    memset(&flow->meta.ftp, 0, sizeof(flow->meta.ftp));
+                                    flow->meta_type = 2; /* FTP */
+                                }
+                                meta_ftp_process_packet(pkt_info.payload, pkt_info.payload_len,
+                                                         is_from_client, &flow->meta.ftp);
+                            }
+
+                            /* Check for file transfer if detector is enabled */
+                            if (file_detector != NULL) {
                                 file_detector_check(file_detector, flow,
                                                      pkt_info.payload,
                                                      pkt_info.payload_len);
@@ -282,8 +314,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* Initialize IPC (primary) */
-    if (1) { /* TODO: Check if file restore is enabled */
+    /* Initialize IPC (primary) - check if file restore is enabled */
+    if (config_get_bool("file_restore", "enabled", true)) {
         ipc_ring_config_t ipc_config = {
             .request_ring_name = "dpi_file_request",
             .response_ring_name = "dpi_file_response",

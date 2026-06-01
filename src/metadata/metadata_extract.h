@@ -31,6 +31,8 @@ typedef struct metadata_result {
         struct dpi_meta_http http;
         struct dpi_meta_tls tls;
         struct dpi_meta_dns dns;
+        struct dpi_meta_smtp smtp;
+        struct dpi_meta_ftp ftp;
     } data;
 } metadata_result_t;
 
@@ -68,6 +70,18 @@ int metadata_extract_tls(struct ndpi_flow_struct *ndpi_flow,
  */
 int metadata_extract_dns(struct ndpi_flow_struct *ndpi_flow,
                           struct dpi_meta_dns *dns);
+
+/**
+ * @brief Extract SMTP metadata
+ */
+int metadata_extract_smtp(struct ndpi_flow_struct *ndpi_flow,
+                           struct dpi_meta_smtp *smtp);
+
+/**
+ * @brief Extract FTP metadata
+ */
+int metadata_extract_ftp(struct ndpi_flow_struct *ndpi_flow,
+                          struct dpi_meta_ftp *ftp);
 
 /* ============================================================================
  * Metadata Output

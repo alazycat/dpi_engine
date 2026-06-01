@@ -97,12 +97,11 @@ static int json_escape(const char *src, char *dest, size_t dest_size)
 }
 
 /**
- * @brief Format IPv4 address as string
+ * @brief Format IP address as string (supports IPv4 and IPv6)
  */
-static void format_ipv4(uint32_t ip, char *buf, size_t size)
+static void format_ip_addr(const struct dpi_ip_addr *addr, char *buf, size_t size)
 {
-    struct in_addr addr = { .s_addr = ip };
-    inet_ntop(AF_INET, &addr, buf, size);
+    dpi_ip_addr_str(addr, buf, size);
 }
 
 /* ============================================================================
@@ -140,9 +139,15 @@ int meta_dns_extract(struct ndpi_flow_struct *ndpi_flow,
         }
 
         for (i = 0; i < dns->response_ip_count; i++) {
-            /* rsp_addr is ndpi_ip_addr_t union, use ipv4 field for IPv4 */
+            /* rsp_addr is ndpi_ip_addr_t union */
             if (!ndpi_flow->protos.dns.is_rsp_addr_ipv6[i]) {
-                dns->response_ips[i] = ndpi_flow->protos.dns.rsp_addr[i].ipv4;
+                /* IPv4 address */
+                dpi_ip_addr_set_v4(&dns->response_ips[i],
+                                    ndpi_flow->protos.dns.rsp_addr[i].ipv4);
+            } else {
+                /* IPv6 address */
+                dpi_ip_addr_set_v6(&dns->response_ips[i],
+                                    ndpi_flow->protos.dns.rsp_addr[i].ipv6.u6_addr.u6_addr8);
             }
         }
     }
@@ -208,8 +213,8 @@ int meta_dns_to_json(const struct dpi_meta_dns *dns, char *buf, size_t size)
         offset += snprintf(ips_json + offset, sizeof(ips_json) - offset, "[");
 
         for (i = 0; i < dns->response_ip_count && offset < (int)sizeof(ips_json) - 20; i++) {
-            char ip_str[INET_ADDRSTRLEN];
-            format_ipv4(dns->response_ips[i], ip_str, sizeof(ip_str));
+            char ip_str[INET6_ADDRSTRLEN];
+            format_ip_addr(&dns->response_ips[i], ip_str, sizeof(ip_str));
 
             if (i > 0) {
                 offset += snprintf(ips_json + offset, sizeof(ips_json) - offset, ",");
@@ -254,9 +259,9 @@ int meta_dns_to_log(const struct dpi_meta_dns *dns, char *buf, size_t size)
     ips_buf[0] = '\0';
     if (dns->response_ip_count > 0) {
         offset = 0;
-        for (i = 0; i < dns->response_ip_count && i < 4 && offset < (int)sizeof(ips_buf) - 20; i++) {
-            char ip_str[INET_ADDRSTRLEN];
-            format_ipv4(dns->response_ips[i], ip_str, sizeof(ip_str));
+        for (i = 0; i < dns->response_ip_count && i < 4 && offset < (int)sizeof(ips_buf) - 50; i++) {
+            char ip_str[INET6_ADDRSTRLEN];
+            format_ip_addr(&dns->response_ips[i], ip_str, sizeof(ip_str));
 
             if (i > 0) {
                 offset += snprintf(ips_buf + offset, sizeof(ips_buf) - offset, ",");

@@ -34,8 +34,8 @@ static int test_setup(void **state)
     ret = fr_stream_init();
     assert_int_equal(ret, DPI_SUCCESS);
 
-    key.src_ip = 0x0A000001;  /* 10.0.0.1 */
-    key.dst_ip = 0x0A000002;  /* 10.0.0.2 */
+    dpi_ip_addr_set_v4(&key.src_ip, 0x0A000001);  /* 10.0.0.1 */
+    dpi_ip_addr_set_v4(&key.dst_ip, 0x0A000002);  /* 10.0.0.2 */
     key.src_port = 12345;
     key.dst_port = 80;
     key.protocol = 6;  /* TCP */

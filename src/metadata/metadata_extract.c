@@ -15,6 +15,8 @@
 #include "meta_http.h"
 #include "meta_tls.h"
 #include "meta_dns.h"
+#include "meta_smtp.h"
+#include "meta_ftp.h"
 #include "../common/log.h"
 #include "../common/utils.h"
 
@@ -65,6 +67,12 @@ int metadata_extract(dpi_engine_ctx_t *dpi_ctx,
     case DPI_META_DNS:
         ret = meta_dns_extract(ndpi_flow, &result->data.dns);
         break;
+    case DPI_META_SMTP:
+        ret = meta_smtp_extract(ndpi_flow, &result->data.smtp);
+        break;
+    case DPI_META_FTP:
+        ret = meta_ftp_extract(ndpi_flow, &result->data.ftp);
+        break;
     default:
         return -DPI_E_META_TYPE;
     }
@@ -94,6 +102,12 @@ int metadata_to_json(const metadata_result_t *result, char *buf, size_t size)
     case DPI_META_DNS:
         return meta_dns_to_json(&result->data.dns, buf, size);
 
+    case DPI_META_SMTP:
+        return meta_smtp_to_json(&result->data.smtp, buf, size);
+
+    case DPI_META_FTP:
+        return meta_ftp_to_json(&result->data.ftp, buf, size);
+
     default:
         return snprintf(buf, size, "{\"type\":\"UNKNOWN\"}");
     }
@@ -114,6 +128,12 @@ int metadata_to_log(const metadata_result_t *result, char *buf, size_t size)
 
     case DPI_META_DNS:
         return meta_dns_to_log(&result->data.dns, buf, size);
+
+    case DPI_META_SMTP:
+        return meta_smtp_to_log(&result->data.smtp, buf, size);
+
+    case DPI_META_FTP:
+        return meta_ftp_to_log(&result->data.ftp, buf, size);
 
     default: {
         char ts_buf[32];
@@ -196,4 +216,24 @@ int metadata_extract_dns(struct ndpi_flow_struct *ndpi_flow,
     }
 
     return meta_dns_extract(ndpi_flow, dns);
+}
+
+int metadata_extract_smtp(struct ndpi_flow_struct *ndpi_flow,
+                           struct dpi_meta_smtp *smtp)
+{
+    if (ndpi_flow == NULL || smtp == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    return meta_smtp_extract(ndpi_flow, smtp);
+}
+
+int metadata_extract_ftp(struct ndpi_flow_struct *ndpi_flow,
+                          struct dpi_meta_ftp *ftp)
+{
+    if (ndpi_flow == NULL || ftp == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    return meta_ftp_extract(ndpi_flow, ftp);
 }

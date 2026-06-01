@@ -384,6 +384,12 @@ int flow_table_process_packet(flow_table_t *table, struct rte_mbuf *mbuf,
         return -DPI_ENOMEM;
     }
 
+    /* For new flows, save initial packet source for direction detection */
+    if (is_new) {
+        memcpy(&entry->init_src_ip, &key.src_ip, sizeof(struct dpi_ip_addr));
+        entry->init_src_port = key.src_port;
+    }
+
     /* Process with DPI engine */
     if (!entry->protocol_detected) {
         ret = dpi_process_packet(table->dpi_ctx, entry->ndpi_flow, mbuf, &result);
@@ -394,10 +400,18 @@ int flow_table_process_packet(flow_table_t *table, struct rte_mbuf *mbuf,
         }
     }
 
-    /* Update statistics */
-    /* TODO: Determine direction based on comparing with initial packet */
-    entry->packets_in++;
-    entry->bytes_in += mbuf->pkt_len;
+    /* Determine direction based on comparing with initial packet */
+    bool is_from_initiator = (dpi_ip_addr_cmp(&key.src_ip, &entry->init_src_ip) == 0) &&
+                              (key.src_port == entry->init_src_port);
+
+    /* Update statistics - in = from client/initiator, out = from server/responder */
+    if (is_from_initiator) {
+        entry->packets_in++;
+        entry->bytes_in += mbuf->pkt_len;
+    } else {
+        entry->packets_out++;
+        entry->bytes_out += mbuf->pkt_len;
+    }
     entry->last_seen = time(NULL);
 
     *flow = entry;
@@ -550,8 +564,8 @@ int flow_key_from_packet(struct rte_mbuf *mbuf, struct flow_key *key)
         return -DPI_EINVAL;
     }
 
-    key->src_ip = ip_hdr->src_addr;
-    key->dst_ip = ip_hdr->dst_addr;
+    dpi_ip_addr_set_v4(&key->src_ip, ip_hdr->src_addr);
+    dpi_ip_addr_set_v4(&key->dst_ip, ip_hdr->dst_addr);
     key->protocol = ip_hdr->next_proto_id;
 
     /* Parse transport header */
@@ -581,14 +595,14 @@ int flow_key_from_packet(struct rte_mbuf *mbuf, struct flow_key *key)
 
 char *flow_key_to_string(const struct flow_key *key, char *buf, size_t size)
 {
-    char src_ip[32], dst_ip[32];
+    char src_ip[INET6_ADDRSTRLEN], dst_ip[INET6_ADDRSTRLEN];
 
     if (key == NULL || buf == NULL || size == 0) {
         return NULL;
     }
 
-    dpi_ip_to_str(key->src_ip, src_ip, sizeof(src_ip));
-    dpi_ip_to_str(key->dst_ip, dst_ip, sizeof(dst_ip));
+    dpi_ip_addr_str(&key->src_ip, src_ip, sizeof(src_ip));
+    dpi_ip_addr_str(&key->dst_ip, dst_ip, sizeof(dst_ip));
 
     snprintf(buf, size, "%s:%u -> %s:%u (proto=%u, vlan=%u)",
              src_ip, rte_be_to_cpu_16(key->src_port),

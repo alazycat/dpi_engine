@@ -20,8 +20,8 @@
 
 static void init_test_flow_key(struct flow_key *key)
 {
-    key->src_ip = inet_addr("10.0.0.1");
-    key->dst_ip = inet_addr("10.0.0.2");
+    dpi_ip_addr_set_v4(&key->src_ip, inet_addr("10.0.0.1"));
+    dpi_ip_addr_set_v4(&key->dst_ip, inet_addr("10.0.0.2"));
     key->src_port = htons(12345);
     key->dst_port = htons(80);
     key->protocol = IPPROTO_TCP;

@@ -10,11 +10,108 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 #include <time.h>
+#include <arpa/inet.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ============================================================================
+ * IP Address Types (Unified IPv4/IPv6)
+ * ============================================================================ */
+
+/**
+ * @brief IP address family
+ */
+#define DPI_IP_FAMILY_IPV4  4
+#define DPI_IP_FAMILY_IPV6  6
+
+/**
+ * @brief Unified IP address structure supporting IPv4 and IPv6
+ */
+struct dpi_ip_addr {
+    uint8_t family;                 /**< Address family: DPI_IP_FAMILY_IPV4 or DPI_IP_FAMILY_IPV6 */
+    union {
+        uint32_t v4;                /**< IPv4 address (network byte order) */
+        uint8_t v6[16];             /**< IPv6 address (network byte order) */
+    };
+} __attribute__((packed));
+
+/**
+ * @brief Initialize IPv4 address
+ */
+static inline void dpi_ip_addr_set_v4(struct dpi_ip_addr *addr, uint32_t ip)
+{
+    addr->family = DPI_IP_FAMILY_IPV4;
+    addr->v4 = ip;
+    memset(addr->v6 + 4, 0, 12);  /* Clear unused bytes */
+}
+
+/**
+ * @brief Initialize IPv6 address
+ */
+static inline void dpi_ip_addr_set_v6(struct dpi_ip_addr *addr, const uint8_t *ip6)
+{
+    addr->family = DPI_IP_FAMILY_IPV6;
+    memcpy(addr->v6, ip6, 16);
+}
+
+/**
+ * @brief Check if address is IPv4
+ */
+static inline bool dpi_ip_addr_is_v4(const struct dpi_ip_addr *addr)
+{
+    return addr->family == DPI_IP_FAMILY_IPV4;
+}
+
+/**
+ * @brief Check if address is IPv6
+ */
+static inline bool dpi_ip_addr_is_v6(const struct dpi_ip_addr *addr)
+{
+    return addr->family == DPI_IP_FAMILY_IPV6;
+}
+
+/**
+ * @brief Compare two IP addresses
+ * @return 0 if equal, -1 if a < b, 1 if a > b
+ */
+static inline int dpi_ip_addr_cmp(const struct dpi_ip_addr *a, const struct dpi_ip_addr *b)
+{
+    if (a->family != b->family) {
+        return (int)a->family - (int)b->family;
+    }
+
+    if (a->family == DPI_IP_FAMILY_IPV4) {
+        if (a->v4 < b->v4) return -1;
+        if (a->v4 > b->v4) return 1;
+        return 0;
+    }
+
+    /* IPv6 comparison */
+    return memcmp(a->v6, b->v6, 16);
+}
+
+/**
+ * @brief Format IP address to string
+ * @param addr IP address
+ * @param buf Output buffer (should be at least INET6_ADDRSTRLEN bytes)
+ * @param size Buffer size
+ * @return Pointer to buf on success, NULL on failure
+ */
+static inline const char *dpi_ip_addr_str(const struct dpi_ip_addr *addr,
+                                           char *buf, size_t size)
+{
+    if (addr->family == DPI_IP_FAMILY_IPV4) {
+        struct in_addr v4_addr = { .s_addr = addr->v4 };
+        return inet_ntop(AF_INET, &v4_addr, buf, size);
+    } else if (addr->family == DPI_IP_FAMILY_IPV6) {
+        return inet_ntop(AF_INET6, addr->v6, buf, size);
+    }
+    return NULL;
+}
 
 /* ============================================================================
  * Basic Types
@@ -23,30 +120,25 @@ extern "C" {
 /**
  * @brief Flow identifier (5-tuple + VLAN)
  * Used for flow table lookup and identification
+ * Supports both IPv4 and IPv6 addresses
  */
 struct flow_key {
-    uint32_t src_ip;       /**< Source IP address (network order) */
-    uint32_t dst_ip;       /**< Destination IP address (network order) */
-    uint16_t src_port;     /**< Source port (network order) */
-    uint16_t dst_port;     /**< Destination port (network order) */
-    uint8_t  protocol;     /**< IP protocol (TCP=6, UDP=17) */
-    uint8_t  reserved;     /**< Reserved for alignment */
-    uint16_t vlan_id;      /**< VLAN ID (0 if no VLAN) */
+    struct dpi_ip_addr src_ip;       /**< Source IP address */
+    struct dpi_ip_addr dst_ip;       /**< Destination IP address */
+    uint16_t src_port;               /**< Source port (network order) */
+    uint16_t dst_port;               /**< Destination port (network order) */
+    uint8_t  protocol;               /**< IP protocol (TCP=6, UDP=17) */
+    uint8_t  reserved;               /**< Reserved for alignment */
+    uint16_t vlan_id;                /**< VLAN ID (0 if no VLAN) */
 } __attribute__((packed));
 
 /**
- * @brief IPv6 address
- */
-struct dpi_ipv6_addr {
-    uint8_t addr[16];
-};
-
-/**
- * @brief Flow key for IPv6
+ * @brief Legacy IPv6 flow key (deprecated, use struct flow_key)
+ * @deprecated Use struct flow_key instead
  */
 struct flow_key_v6 {
-    struct dpi_ipv6_addr src_ip;
-    struct dpi_ipv6_addr dst_ip;
+    struct dpi_ip_addr src_ip;
+    struct dpi_ip_addr dst_ip;
     uint16_t src_port;
     uint16_t dst_port;
     uint8_t  protocol;
@@ -194,12 +286,88 @@ struct dpi_meta_tls {
  */
 struct dpi_meta_dns {
     struct dpi_metadata_hdr hdr;
-    char query_name[256];       /**< Query domain name */
-    uint16_t query_type;        /**< Query type: A=1, AAAA=28, etc. */
-    uint16_t query_class;       /**< Query class: IN=1 */
-    uint32_t response_ips[16];  /**< Response IP addresses */
-    uint16_t response_ip_count; /**< Number of response IPs */
-    uint8_t  response_code;     /**< DNS response code */
+    char query_name[256];           /**< Query domain name */
+    uint16_t query_type;           /**< Query type: A=1, AAAA=28, etc. */
+    uint16_t query_class;          /**< Query class: IN=1 */
+    struct dpi_ip_addr response_ips[16];  /**< Response IP addresses (IPv4 or IPv6) */
+    uint16_t response_ip_count;    /**< Number of response IPs */
+    uint8_t  response_code;        /**< DNS response code */
+    uint8_t  reserved[7];          /**< Reserved for alignment */
+};
+
+/* ============================================================================
+ * SMTP Metadata Types
+ * ============================================================================ */
+
+/**
+ * @brief SMTP authentication method
+ */
+enum dpi_smtp_auth_method {
+    DPI_SMTP_AUTH_NONE = 0,
+    DPI_SMTP_AUTH_PLAIN,
+    DPI_SMTP_AUTH_LOGIN,
+    DPI_SMTP_AUTH_CRAM_MD5,
+    DPI_SMTP_AUTH_DIGEST_MD5,
+    DPI_SMTP_AUTH_XOAUTH2,
+    DPI_SMTP_AUTH_OTHER,
+};
+
+/**
+ * @brief SMTP metadata
+ */
+struct dpi_meta_smtp {
+    struct dpi_metadata_hdr hdr;
+    char mail_from[256];           /**< MAIL FROM address */
+    char rcpt_to[1024];            /**< RCPT TO addresses (semicolon separated) */
+    char subject[512];            /**< Email subject (raw, not MIME decoded) */
+    char auth_user[128];           /**< AUTH username */
+    char client_id[256];           /**< EHLO client identifier */
+    char server_id[256];           /**< Server 220 response identifier */
+    uint32_t mail_size;           /**< Email size from SIZE command */
+    uint8_t  auth_method;         /**< Authentication method enum */
+    uint8_t  use_tls;              /**< STARTTLS flag */
+    uint8_t  login_success;        /**< Authentication success flag */
+    uint8_t  reserved[5];          /**< Reserved for alignment */
+};
+
+/* ============================================================================
+ * FTP Metadata Types
+ * ============================================================================ */
+
+/**
+ * @brief FTP transfer type
+ */
+enum dpi_ftp_transfer_type {
+    DPI_FTP_TYPE_ASCII = 0,
+    DPI_FTP_TYPE_BINARY = 1,
+};
+
+/**
+ * @brief FTP transfer direction
+ */
+enum dpi_ftp_transfer_dir {
+    DPI_FTP_DIR_DOWNLOAD = 0,      /**< RETR - download from server */
+    DPI_FTP_DIR_UPLOAD = 1,       /**< STOR - upload to server */
+};
+
+/**
+ * @brief FTP metadata
+ */
+struct dpi_meta_ftp {
+    struct dpi_metadata_hdr hdr;
+    char username[128];           /**< USER command value */
+    char client_id[256];          /**< Client SYST response */
+    char server_id[256];          /**< Server 220 response */
+    char filename[512];          /**< Current transfer filename */
+    char data_channel_ip[64];    /**< Data channel IP (from PASV/PORT) */
+    uint16_t data_channel_port; /**< Data channel port */
+    uint64_t file_size;          /**< File size (from SIZE command or transfer) */
+    uint32_t bytes_transferred;  /**< Bytes transferred so far */
+    uint8_t  transfer_type;      /**< ASCII or BINARY */
+    uint8_t  transfer_dir;       /**< Upload or download */
+    uint8_t  passive_mode;       /**< PASV (1) or PORT (0) */
+    uint8_t  login_success;      /**< Login success flag */
+    uint8_t  reserved[7];        /**< Reserved for alignment */
 };
 
 /* ============================================================================

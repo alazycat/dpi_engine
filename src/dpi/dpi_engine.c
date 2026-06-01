@@ -170,6 +170,7 @@ int dpi_process_packet(dpi_engine_ctx_t *ctx, struct ndpi_flow_struct *flow,
     ndpi_protocol proto;
     struct ndpi_flow_input_info input_info = {0};
     uint8_t protocol;
+    uint8_t ip_version;
     uint32_t src_ip, dst_ip;
     uint16_t src_port, dst_port;
 
@@ -191,26 +192,54 @@ int dpi_process_packet(dpi_engine_ctx_t *ctx, struct ndpi_flow_struct *flow,
     l3_len = mbuf->data_len - sizeof(struct rte_ether_hdr);
 
     /* Check IP version */
-    if ((l3_data[0] >> 4) != 4) {
-        /* Only IPv4 for now */
+    ip_version = l3_data[0] >> 4;
+
+    if (ip_version == 4) {
+        /* IPv4 */
+        ip_hdr = (struct rte_ipv4_hdr *)l3_data;
+        if (l3_len < sizeof(struct rte_ipv4_hdr)) {
+            ctx->stats.detection_failures++;
+            return -DPI_E_DPI_DETECT;
+        }
+
+        src_ip = ip_hdr->src_addr;
+        dst_ip = ip_hdr->dst_addr;
+        protocol = ip_hdr->next_proto_id;
+
+        /* Get L4 data */
+        l4_data = l3_data + (ip_hdr->version_ihl & 0x0F) * 4;
+        l4_len = rte_be_to_cpu_16(ip_hdr->total_length) -
+                 ((ip_hdr->version_ihl & 0x0F) * 4);
+
+        /* Set flow addresses (IPv4) */
+        flow->c_address.v4 = src_ip;
+        flow->s_address.v4 = dst_ip;
+        flow->l4_proto = protocol;
+    } else if (ip_version == 6) {
+        /* IPv6 */
+        const struct rte_ipv6_hdr *ip6_hdr;
+
+        ip6_hdr = (const struct rte_ipv6_hdr *)l3_data;
+        if (l3_len < sizeof(struct rte_ipv6_hdr)) {
+            ctx->stats.detection_failures++;
+            return -DPI_E_DPI_DETECT;
+        }
+
+        protocol = ip6_hdr->proto;
+
+        /* Get L4 data (IPv6 header is fixed 40 bytes) */
+        l4_data = l3_data + sizeof(struct rte_ipv6_hdr);
+        l4_len = rte_be_to_cpu_16(ip6_hdr->payload_len);
+
+        /* Set flow addresses (IPv6) - copy 16 bytes */
+        memcpy(flow->c_address.v6, ip6_hdr->src_addr.a, 16);
+        memcpy(flow->s_address.v6, ip6_hdr->dst_addr.a, 16);
+        flow->l4_proto = protocol;
+    } else {
+        /* Unsupported IP version */
         ctx->stats.detection_failures++;
         return -DPI_E_DPI_DETECT;
     }
-
-    ip_hdr = (struct rte_ipv4_hdr *)l3_data;
-    if (l3_len < sizeof(struct rte_ipv4_hdr)) {
-        ctx->stats.detection_failures++;
-        return -DPI_E_DPI_DETECT;
-    }
-
-    src_ip = ip_hdr->src_addr;
-    dst_ip = ip_hdr->dst_addr;
-    protocol = ip_hdr->next_proto_id;
-
-    /* Get L4 data */
-    l4_data = l3_data + (ip_hdr->version_ihl & 0x0F) * 4;
-    l4_len = rte_be_to_cpu_16(ip_hdr->total_length) -
-             ((ip_hdr->version_ihl & 0x0F) * 4);
 
     /* Extract ports based on protocol */
     if (protocol == IPPROTO_TCP) {
@@ -245,12 +274,10 @@ int dpi_process_packet(dpi_engine_ctx_t *ctx, struct ndpi_flow_struct *flow,
     input_info.in_pkt_dir = 0; /* unknown direction */
     input_info.seen_flow_beginning = 0;
 
-    /* Set flow addresses in nDPI 5.0 format (client/server model) */
-    flow->c_address.v4 = src_ip;
-    flow->s_address.v4 = dst_ip;
+    /* Set flow ports in nDPI 5.0 format (client/server model) */
+    /* Note: flow addresses already set in IPv4/IPv6 specific block above */
     flow->c_port = src_port;
     flow->s_port = dst_port;
-    flow->l4_proto = protocol;
 
     /* Process with nDPI - new API in 5.0 */
     proto = ndpi_detection_process_packet(ctx->ndpi, flow,

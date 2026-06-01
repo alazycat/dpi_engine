@@ -63,16 +63,14 @@ struct dpi_pkt_info {
     uint16_t l3_len;                        /**< L3 header length */
     uint16_t l3_total_len;                  /**< L3 total length */
 
-    /* IPv4 specific */
-    uint32_t src_ip;                        /**< Source IP (network order) */
-    uint32_t dst_ip;                        /**< Destination IP (network order) */
-    uint16_t ip_id;                         /**< IP identification */
-    uint8_t  ip_ttl;                        /**< TTL */
-    uint8_t  ip_tos;                        /**< TOS/DSCP */
+    /* Unified IP addresses (supports IPv4 and IPv6) */
+    struct dpi_ip_addr src_ip;              /**< Source IP address */
+    struct dpi_ip_addr dst_ip;              /**< Destination IP address */
 
-    /* IPv6 specific */
-    const uint8_t *src_ip6;                 /**< Source IPv6 (16 bytes) */
-    const uint8_t *dst_ip6;                 /**< Destination IPv6 (16 bytes) */
+    /* IP specific fields */
+    uint16_t ip_id;                         /**< IP identification (IPv4 only) */
+    uint8_t  ip_ttl;                        /**< TTL/HopLimit */
+    uint8_t  ip_tos;                        /**< TOS/DSCP (IPv4) / Traffic class (IPv6) */
 
     /* L4 info */
     const void *l4_hdr;                     /**< L4 header pointer */

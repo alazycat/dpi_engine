@@ -230,6 +230,80 @@ uint32_t dpi_next_pow2(uint32_t x);
  */
 uint32_t dpi_crc32(const void *data, size_t len, uint32_t init);
 
+/* ============================================================================
+ * MD5/SHA256 Hash Context
+ * ============================================================================ */
+
+/** MD5 digest size */
+#define DPI_MD5_DIGEST_SIZE    16
+/** SHA256 digest size */
+#define DPI_SHA256_DIGEST_SIZE 32
+
+/** MD5 context structure */
+struct dpi_md5_ctx {
+    uint32_t state[4];
+    uint32_t count[2];
+    uint8_t buffer[64];
+};
+
+/** SHA256 context structure */
+struct dpi_sha256_ctx {
+    uint32_t state[8];
+    uint64_t count;
+    uint8_t buffer[64];
+};
+
+/**
+ * @brief Initialize MD5 context
+ */
+void dpi_md5_init(struct dpi_md5_ctx *ctx);
+
+/**
+ * @brief Update MD5 with data
+ */
+void dpi_md5_update(struct dpi_md5_ctx *ctx, const void *data, size_t len);
+
+/**
+ * @brief Finalize MD5 and get digest
+ * @param digest Output buffer (16 bytes)
+ */
+void dpi_md5_final(struct dpi_md5_ctx *ctx, uint8_t digest[DPI_MD5_DIGEST_SIZE]);
+
+/**
+ * @brief Calculate MD5 in one call
+ */
+void dpi_md5(const void *data, size_t len, uint8_t digest[DPI_MD5_DIGEST_SIZE]);
+
+/**
+ * @brief Initialize SHA256 context
+ */
+void dpi_sha256_init(struct dpi_sha256_ctx *ctx);
+
+/**
+ * @brief Update SHA256 with data
+ */
+void dpi_sha256_update(struct dpi_sha256_ctx *ctx, const void *data, size_t len);
+
+/**
+ * @brief Finalize SHA256 and get digest
+ * @param digest Output buffer (32 bytes)
+ */
+void dpi_sha256_final(struct dpi_sha256_ctx *ctx, uint8_t digest[DPI_SHA256_DIGEST_SIZE]);
+
+/**
+ * @brief Calculate SHA256 in one call
+ */
+void dpi_sha256(const void *data, size_t len, uint8_t digest[DPI_SHA256_DIGEST_SIZE]);
+
+/**
+ * @brief Convert digest to hex string
+ * @param digest Digest buffer
+ * @param digest_len Digest length
+ * @param buf Output buffer (must be at least digest_len*2+1 bytes)
+ * @return Pointer to buf
+ */
+char *dpi_digest_to_hex(const uint8_t *digest, size_t digest_len, char *buf);
+
 /**
  * @brief Calculate hash of flow key
  * @param key Flow key

@@ -81,6 +81,8 @@ metadata_sources = files(
   'src/metadata/meta_http.c',
   'src/metadata/meta_tls.c',
   'src/metadata/meta_dns.c',
+  'src/metadata/meta_smtp.c',
+  'src/metadata/meta_ftp.c',
 )
 
 # File restore module sources

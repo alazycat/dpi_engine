@@ -170,6 +170,25 @@ bool ipc_ring_response_empty(ipc_ctx_t *ctx);
  */
 uint64_t ipc_ring_next_msg_id(ipc_ctx_t *ctx);
 
+/* ============================================================================
+ * Message Pool (Performance Optimization)
+ * ============================================================================ */
+
+/**
+ * @brief Allocate message from IPC message pool
+ * @param ctx IPC context
+ * @param msg Output message pointer
+ * @return DPI_SUCCESS on success, -DPI_ENOMEM on failure
+ */
+int ipc_ring_msg_alloc(ipc_ctx_t *ctx, struct ipc_msg_header **msg);
+
+/**
+ * @brief Free message back to IPC message pool
+ * @param ctx IPC context
+ * @param msg Message to free
+ */
+void ipc_ring_msg_free(ipc_ctx_t *ctx, struct ipc_msg_header *msg);
+
 #ifdef __cplusplus
 }
 #endif
