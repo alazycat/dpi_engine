@@ -109,6 +109,8 @@ void file_detector_cleanup(file_detector_ctx_t *ctx);
 /**
  * @brief Check flow for file transfer
  * @param ctx File detector context
+ * @param worker_id Calling worker ID (selects its IPC ring; the detector
+ *                 context is shared by all workers)
  * @param flow DPI flow entry
  * @param payload Packet payload
  * @param payload_len Payload length
@@ -119,6 +121,7 @@ void file_detector_cleanup(file_detector_ctx_t *ctx);
  * file restore process.
  */
 int file_detector_check(file_detector_ctx_t *ctx,
+                         uint32_t worker_id,
                          struct dpi_flow_entry *flow,
                          const uint8_t *payload,
                          uint32_t payload_len);
@@ -126,12 +129,14 @@ int file_detector_check(file_detector_ctx_t *ctx,
 /**
  * @brief Notify flow termination
  * @param ctx File detector context
+ * @param worker_id Calling worker ID (selects its IPC ring)
  * @param flow Flow being terminated
  *
  * Called when a flow expires or is terminated to cleanup
  * any pending file transfers.
  */
 int file_detector_flow_end(file_detector_ctx_t *ctx,
+                            uint32_t worker_id,
                             struct dpi_flow_entry *flow);
 
 /* ============================================================================

@@ -218,6 +218,7 @@ int flow_table_delete(flow_table_t *table,
  * ============================================================================ */
 
 int flow_table_process_packet(flow_table_t *table,
+                               uint32_t shard_id,
                                struct rte_mbuf *mbuf,
                                struct dpi_flow_entry **flow)
 {
@@ -233,8 +234,10 @@ int flow_table_process_packet(flow_table_t *table,
         return -DPI_EINVAL;
     }
 
-    /* Get local shard */
-    shard = flow_table_get_local_shard(table);
+    /* Shard is selected by worker ID (RX queue owner), not by lcore ID:
+     * lcores can be numbered above num_shards, which made the previous
+     * rte_lcore_id() indexing drop every packet. */
+    shard = flow_table_get_shard(table, shard_id);
     if (shard == NULL) {
         return -DPI_EINVAL;
     }
@@ -294,11 +297,12 @@ int flow_table_process_packet(flow_table_t *table,
  * Timeout Management
  * ============================================================================ */
 
-uint32_t flow_table_check_timeouts(flow_table_t *table, time_t now)
+uint32_t flow_table_check_timeouts(flow_table_t *table,
+                                    uint32_t shard_id, time_t now)
 {
     struct flow_table_shard *shard;
 
-    shard = flow_table_get_local_shard(table);
+    shard = flow_table_get_shard(table, shard_id);
     if (shard == NULL) {
         return 0;
     }

@@ -121,28 +121,34 @@ int flow_table_delete(flow_table_t *table,
  * @brief Process packet and update flow
  *
  * Extracts flow key, RSS hash, and performs DPI processing.
- * Operates on local shard only.
+ * Operates on the shard owned by the calling worker: one RX queue is
+ * always drained by one worker, so shard selection must use the
+ * worker ID, not the raw lcore ID (lcores may be numbered >= num_shards).
  *
  * @param table Flow table handle
+ * @param shard_id Shard index (worker ID == RX queue ID)
  * @param mbuf Packet mbuf (contains RSS hash)
  * @param flow Output flow entry
  * @return DPI_SUCCESS on success, negative error code on failure
  */
 int flow_table_process_packet(flow_table_t *table,
+                               uint32_t shard_id,
                                struct rte_mbuf *mbuf,
                                struct dpi_flow_entry **flow);
 
 /* ============================================================================
- * Flow Timeout Management (Per-Core)
+ * Flow Timeout Management (Per-Shard)
  * ============================================================================ */
 
 /**
- * @brief Check flow timeouts in local shard
+ * @brief Check flow timeouts in the given shard
  * @param table Flow table handle
+ * @param shard_id Shard index (worker ID == RX queue ID)
  * @param now Current time
  * @return Number of timed out flows
  */
-uint32_t flow_table_check_timeouts(flow_table_t *table, time_t now);
+uint32_t flow_table_check_timeouts(flow_table_t *table,
+                                    uint32_t shard_id, time_t now);
 
 /**
  * @brief Set flow timeout

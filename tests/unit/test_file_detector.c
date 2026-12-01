@@ -134,7 +134,7 @@ static void test_detect_pdf_download(void **state)
     flow.protocol_id = NDPI_PROTOCOL_HTTP;
     flow.flow_id = 12345;
 
-    ret = file_detector_check(g_detector, &flow,
+    ret = file_detector_check(g_detector, 0, &flow,
                                (const uint8_t *)http_pdf_response,
                                strlen(http_pdf_response));
 
@@ -151,7 +151,7 @@ static void test_detect_png_download(void **state)
     flow.protocol_id = NDPI_PROTOCOL_HTTP;
     flow.flow_id = 12346;
 
-    ret = file_detector_check(g_detector, &flow,
+    ret = file_detector_check(g_detector, 0, &flow,
                                (const uint8_t *)http_png_response,
                                strlen(http_png_response));
 
@@ -168,7 +168,7 @@ static void test_detect_chunked_transfer(void **state)
     flow.protocol_id = NDPI_PROTOCOL_HTTP;
     flow.flow_id = 12347;
 
-    ret = file_detector_check(g_detector, &flow,
+    ret = file_detector_check(g_detector, 0, &flow,
                                (const uint8_t *)http_chunked_response,
                                strlen(http_chunked_response));
 
@@ -183,7 +183,7 @@ static void test_no_file_html(void **state)
     flow.protocol_id = NDPI_PROTOCOL_HTTP;
     flow.flow_id = 12348;
 
-    ret = file_detector_check(g_detector, &flow,
+    ret = file_detector_check(g_detector, 0, &flow,
                                (const uint8_t *)http_html_response,
                                strlen(http_html_response));
 
@@ -200,7 +200,7 @@ static void test_large_file_no_content_type(void **state)
     flow.protocol_id = NDPI_PROTOCOL_HTTP;
     flow.flow_id = 12349;
 
-    ret = file_detector_check(g_detector, &flow,
+    ret = file_detector_check(g_detector, 0, &flow,
                                (const uint8_t *)http_no_ct_response,
                                strlen(http_no_ct_response));
 
@@ -217,7 +217,7 @@ static void test_small_file_no_detect(void **state)
     flow.protocol_id = NDPI_PROTOCOL_HTTP;
     flow.flow_id = 12350;
 
-    ret = file_detector_check(g_detector, &flow,
+    ret = file_detector_check(g_detector, 0, &flow,
                                (const uint8_t *)http_small_response,
                                strlen(http_small_response));
 
@@ -235,14 +235,14 @@ static void test_flow_end_cleanup(void **state)
     flow.flow_id = 12351;
 
     /* Start a file transfer */
-    ret = file_detector_check(g_detector, &flow,
+    ret = file_detector_check(g_detector, 0, &flow,
                                (const uint8_t *)http_pdf_response,
                                strlen(http_pdf_response));
     assert_int_equal(ret, DPI_SUCCESS);
     assert_int_equal(file_detector_active_count(g_detector), 1);
 
     /* End the flow */
-    ret = file_detector_flow_end(g_detector, &flow);
+    ret = file_detector_flow_end(g_detector, 0, &flow);
     assert_int_equal(ret, DPI_SUCCESS);
     assert_int_equal(file_detector_active_count(g_detector), 0);
 }
@@ -314,7 +314,7 @@ static void test_stats_after_detection(void **state)
     flow.protocol_id = NDPI_PROTOCOL_HTTP;
     flow.flow_id = 12352;
 
-    file_detector_check(g_detector, &flow,
+    file_detector_check(g_detector, 0, &flow,
                          (const uint8_t *)http_pdf_response,
                          strlen(http_pdf_response));
 
@@ -347,7 +347,7 @@ static void test_disabled_detector(void **state)
     flow.protocol_id = NDPI_PROTOCOL_HTTP;
     flow.flow_id = 12353;
 
-    ret = file_detector_check(detector, &flow,
+    ret = file_detector_check(detector, 0, &flow,
                                (const uint8_t *)http_pdf_response,
                                strlen(http_pdf_response));
 
@@ -367,17 +367,17 @@ static void test_null_inputs(void **state)
     struct dpi_flow_entry flow = {0};
     int ret;
 
-    ret = file_detector_check(NULL, &flow,
+    ret = file_detector_check(NULL, 0, &flow,
                                (const uint8_t *)http_pdf_response,
                                strlen(http_pdf_response));
     assert_int_equal(ret, -DPI_EINVAL);
 
-    ret = file_detector_check(g_detector, NULL,
+    ret = file_detector_check(g_detector, 0, NULL,
                                (const uint8_t *)http_pdf_response,
                                strlen(http_pdf_response));
     assert_int_equal(ret, -DPI_EINVAL);
 
-    ret = file_detector_check(g_detector, &flow, NULL, 0);
+    ret = file_detector_check(g_detector, 0, &flow, NULL, 0);
     assert_int_equal(ret, -DPI_EINVAL);
 }
 
@@ -389,7 +389,7 @@ static void test_non_http_protocol(void **state)
     flow.protocol_id = NDPI_PROTOCOL_DNS;  /* Not HTTP */
     flow.flow_id = 12354;
 
-    ret = file_detector_check(g_detector, &flow,
+    ret = file_detector_check(g_detector, 0, &flow,
                                (const uint8_t *)http_pdf_response,
                                strlen(http_pdf_response));
 

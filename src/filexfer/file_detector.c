@@ -112,6 +112,7 @@ struct file_detector_ctx {
 
     /* Callback state (for protocol handler callbacks) */
     struct active_transfer *callback_transfer;  /**< Current transfer for callback */
+    uint32_t callback_worker_id;                /**< Worker ring for callbacks */
 };
 
 /* ============================================================================
@@ -364,12 +365,14 @@ static void free_transfer(struct file_detector_ctx *ctx,
 
 /**
  * @brief Send file start message
+ * @param worker_id Ring of the calling worker (per-worker SPSC rings)
  */
 static int send_file_start(struct file_detector_ctx *ctx,
+                            uint32_t worker_id,
                             struct active_transfer *transfer)
 {
     struct ipc_msg_file_start msg;
-    struct flow_key key = {0};  /* TODO: Get from flow */
+    struct flow_key key = {0};  /* TODO: filled by caller (phase 1 step 7) */
     ipc_ctx_t *local_ring;
 
     /* Skip if no IPC context (unit testing mode) */
@@ -378,9 +381,9 @@ static int send_file_start(struct file_detector_ctx *ctx,
         return DPI_SUCCESS;
     }
 
-    local_ring = ipc_multi_ring_get_local(ctx->ipc);
+    local_ring = ipc_multi_ring_get(ctx->ipc, worker_id);
     if (local_ring == NULL) {
-        LOG_ERROR("%s", "Failed to get local IPC ring");
+        LOG_ERROR("Invalid worker ring: %u", worker_id);
         return -DPI_EINVAL;
     }
 
@@ -406,6 +409,7 @@ static int send_file_start(struct file_detector_ctx *ctx,
  * @brief Send file data message
  */
 static int send_file_data(struct file_detector_ctx *ctx,
+                           uint32_t worker_id,
                            struct active_transfer *transfer,
                            const uint8_t *data, uint32_t len)
 {
@@ -421,9 +425,9 @@ static int send_file_data(struct file_detector_ctx *ctx,
         return DPI_SUCCESS;
     }
 
-    local_ring = ipc_multi_ring_get_local(ctx->ipc);
+    local_ring = ipc_multi_ring_get(ctx->ipc, worker_id);
     if (local_ring == NULL) {
-        LOG_ERROR("%s", "Failed to get local IPC ring");
+        LOG_ERROR("Invalid worker ring: %u", worker_id);
         return -DPI_EINVAL;
     }
 
@@ -452,6 +456,7 @@ static int send_file_data(struct file_detector_ctx *ctx,
  * @brief Send file end message
  */
 static int send_file_end(struct file_detector_ctx *ctx,
+                          uint32_t worker_id,
                           struct active_transfer *transfer,
                           uint8_t success)
 {
@@ -464,9 +469,9 @@ static int send_file_end(struct file_detector_ctx *ctx,
         return DPI_SUCCESS;
     }
 
-    local_ring = ipc_multi_ring_get_local(ctx->ipc);
+    local_ring = ipc_multi_ring_get(ctx->ipc, worker_id);
     if (local_ring == NULL) {
-        LOG_ERROR("%s", "Failed to get local IPC ring");
+        LOG_ERROR("Invalid worker ring: %u", worker_id);
         return -DPI_EINVAL;
     }
 
@@ -579,9 +584,10 @@ void file_detector_cleanup(file_detector_ctx_t *ctx)
     /* Cleanup any active transfers */
     for (i = 0; i < MAX_ACTIVE_TRANSFERS; i++) {
         if (ctx->transfers[i].in_use) {
-            /* Send failure notification */
+            /* Send failure notification. Workers are already stopped at
+             * cleanup time, so sending on ring 0 is safe. */
             if (ctx->ipc != NULL) {
-                send_file_end(ctx, &ctx->transfers[i], 0);
+                send_file_end(ctx, 0, &ctx->transfers[i], 0);
             }
             free_transfer(ctx, &ctx->transfers[i]);
         }
@@ -624,13 +630,14 @@ static int process_file_data_callback(const uint8_t *data, uint32_t len, void *u
         return -DPI_EINVAL;
     }
 
-    return send_file_data(ctx, transfer, data, len);
+    return send_file_data(ctx, ctx->callback_worker_id, transfer, data, len);
 }
 
 /**
  * @brief Process file data with magic detection
  */
 static int process_file_data(struct file_detector_ctx *ctx,
+                              uint32_t worker_id,
                               struct active_transfer *transfer,
                               const uint8_t *data, uint32_t len)
 {
@@ -673,7 +680,7 @@ static int process_file_data(struct file_detector_ctx *ctx,
 
             /* Send buffered data */
             if (transfer->magic_buffer_len > 0) {
-                ret = send_file_data(ctx, transfer,
+                ret = send_file_data(ctx, worker_id, transfer,
                                       transfer->magic_buffer,
                                       transfer->magic_buffer_len);
                 if (ret != DPI_SUCCESS) {
@@ -685,10 +692,11 @@ static int process_file_data(struct file_detector_ctx *ctx,
     }
 
     /* Send data to file restore process */
-    return send_file_data(ctx, transfer, data, len);
+    return send_file_data(ctx, worker_id, transfer, data, len);
 }
 
 int file_detector_check(file_detector_ctx_t *ctx,
+                         uint32_t worker_id,
                          struct dpi_flow_entry *flow,
                          const uint8_t *payload,
                          uint32_t payload_len)
@@ -756,7 +764,7 @@ int file_detector_check(file_detector_ctx_t *ctx,
                                 sizeof(transfer->info.content_type));
 
                     /* Send file start message */
-                    ret = send_file_start(ctx, transfer);
+                    ret = send_file_start(ctx, worker_id, transfer);
                     if (ret != DPI_SUCCESS) {
                         LOG_ERROR("Failed to send file start: %s", dpi_strerror(ret));
                         free_transfer(ctx, transfer);
@@ -775,6 +783,7 @@ int file_detector_check(file_detector_ctx_t *ctx,
                     if (body_len > 0) {
                         if (resp_info.is_chunked && handler->process_data != NULL) {
                             ctx->callback_transfer = transfer;
+                            ctx->callback_worker_id = worker_id;
                             process_ret = handler->process_data(transfer->protocol_state,
                                                                  body_data, body_len,
                                                                  process_file_data_callback, ctx);
@@ -784,7 +793,8 @@ int file_detector_check(file_detector_ctx_t *ctx,
                                 LOG_ERROR("%s", "Failed to process chunked data");
                             }
                         } else {
-                            ret = process_file_data(ctx, transfer, body_data, body_len);
+                            ret = process_file_data(ctx, worker_id, transfer,
+                                                    body_data, body_len);
                             if (ret != DPI_SUCCESS) {
                                 LOG_ERROR("Failed to process file data: %s",
                                           dpi_strerror(ret));
@@ -802,6 +812,7 @@ int file_detector_check(file_detector_ctx_t *ctx,
             /* Process data using handler */
             if (transfer->is_chunked && handler->process_data != NULL) {
                 ctx->callback_transfer = transfer;
+                ctx->callback_worker_id = worker_id;
                 process_ret = handler->process_data(transfer->protocol_state,
                                                      payload, payload_len,
                                                      process_file_data_callback, ctx);
@@ -811,7 +822,7 @@ int file_detector_check(file_detector_ctx_t *ctx,
                     LOG_ERROR("%s", "Failed to process chunked data");
                 } else if (process_ret == FILE_PROCESS_COMPLETE) {
                     /* Transfer complete */
-                    send_file_end(ctx, transfer, 1);
+                    send_file_end(ctx, worker_id, transfer, 1);
                     ctx->files_completed++;
                     ctx->bytes_transferred += transfer->info.bytes_received;
                     free_transfer(ctx, transfer);
@@ -819,7 +830,7 @@ int file_detector_check(file_detector_ctx_t *ctx,
                 }
             } else {
                 /* Non-chunked: direct processing */
-                ret = process_file_data(ctx, transfer, payload, payload_len);
+                ret = process_file_data(ctx, worker_id, transfer, payload, payload_len);
                 if (ret != DPI_SUCCESS) {
                     LOG_ERROR("Failed to process file data: %s", dpi_strerror(ret));
                 }
@@ -838,7 +849,7 @@ int file_detector_check(file_detector_ctx_t *ctx,
             transfer->info.expected_size > 0 &&
             transfer->info.bytes_received >= transfer->info.expected_size) {
             /* Send file end */
-            send_file_end(ctx, transfer, 1);
+            send_file_end(ctx, worker_id, transfer, 1);
             ctx->files_completed++;
             ctx->bytes_transferred += transfer->info.bytes_received;
             free_transfer(ctx, transfer);
@@ -849,6 +860,7 @@ int file_detector_check(file_detector_ctx_t *ctx,
 }
 
 int file_detector_flow_end(file_detector_ctx_t *ctx,
+                            uint32_t worker_id,
                             struct dpi_flow_entry *flow)
 {
     struct active_transfer *transfer;
@@ -863,7 +875,7 @@ int file_detector_flow_end(file_detector_ctx_t *ctx,
         LOG_WARN("File transfer interrupted: file_id=%lu flow_id=%lu",
                  transfer->file_id, flow->flow_id);
 
-        send_file_end(ctx, transfer, 0);
+        send_file_end(ctx, worker_id, transfer, 0);
         ctx->files_failed++;
         free_transfer(ctx, transfer);
     }

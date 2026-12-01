@@ -171,7 +171,8 @@ static int worker_loop(void *arg)
         /* Process each packet */
         for (i = 0; i < nb_rx; i++) {
             /* Process packet through sharded flow table */
-            ret = flow_table_process_packet(ctx->flow_table, mbufs[i], &flow);
+            ret = flow_table_process_packet(ctx->flow_table, ctx->worker_id,
+                                            mbufs[i], &flow);
 
             if (ret == DPI_SUCCESS) {
                 packets_processed++;
@@ -185,7 +186,8 @@ static int worker_loop(void *arg)
                         struct dpi_pkt_info pkt_info;
                         ret = dpi_mbuf_parse(mbufs[i], &pkt_info);
                         if (ret == DPI_SUCCESS && pkt_info.payload_len > 0) {
-                            file_detector_check(ctx->file_detector, flow,
+                            file_detector_check(ctx->file_detector, ctx->worker_id,
+                                                flow,
                                                 pkt_info.payload, pkt_info.payload_len);
                         }
                     }
@@ -199,7 +201,9 @@ static int worker_loop(void *arg)
         /* Periodic cleanup */
         now = dpi_mono_ms();
         if (now - last_cleanup > DPI_CLEANUP_INTERVAL * 1000) {
-            uint32_t timed_out = flow_table_check_timeouts(ctx->flow_table, time(NULL));
+            uint32_t timed_out = flow_table_check_timeouts(ctx->flow_table,
+                                                            ctx->worker_id,
+                                                            time(NULL));
             if (timed_out > 0) {
                 LOG_DEBUG("Worker %u: timed out %u flows",
                           ctx->worker_id, timed_out);

@@ -795,8 +795,8 @@ file_detector_config_t config = {
 };
 file_detector_init(&config, ipc_ctx, &detector);
 
-/* 处理数据包 */
-file_detector_check(detector, flow, payload, payload_len);
+/* 处理数据包（worker_id 指定该 worker 的 IPC ring） */
+file_detector_check(detector, worker_id, flow, payload, payload_len);
 ```
 
 ### 10.4 TCP窗口管理

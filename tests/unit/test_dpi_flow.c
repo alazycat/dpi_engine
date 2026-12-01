@@ -221,6 +221,44 @@ static void test_flow_table_destroy_null(void **state)
 }
 
 /* ============================================================================
+ * Shard Selection Tests (worker_id, not lcore_id)
+ * ============================================================================ */
+
+static void test_process_packet_invalid_shard(void **state)
+{
+    flow_table_t *table = (flow_table_t *)*state;
+    struct dpi_flow_entry *flow = NULL;
+    struct rte_mbuf mbuf = {0};
+    int ret;
+
+    if (table == NULL) {
+        skip();
+        return;
+    }
+
+    /* Out-of-range shard (as happens when lcores >= num_shards) must be
+     * rejected explicitly instead of silently dropping packets. */
+    ret = flow_table_process_packet(table, 99, &mbuf, &flow);
+
+    assert_int_equal(ret, -DPI_EINVAL);
+}
+
+static void test_check_timeouts_invalid_shard(void **state)
+{
+    flow_table_t *table = (flow_table_t *)*state;
+    uint32_t timed_out;
+
+    if (table == NULL) {
+        skip();
+        return;
+    }
+
+    timed_out = flow_table_check_timeouts(table, 99, time(NULL));
+
+    assert_int_equal(timed_out, 0);
+}
+
+/* ============================================================================
  * flow_table_clear Tests
  * ============================================================================ */
 
@@ -301,6 +339,10 @@ int main(void)
 
         /* flow_table_destroy tests */
         cmocka_unit_test(test_flow_table_destroy_null),
+
+        /* shard selection tests */
+        cmocka_unit_test_setup_teardown(test_process_packet_invalid_shard, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_check_timeouts_invalid_shard, test_setup, test_teardown),
 
         /* flow_table_clear tests */
         cmocka_unit_test(test_flow_table_clear_null),
