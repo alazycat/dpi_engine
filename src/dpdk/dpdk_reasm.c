@@ -300,11 +300,15 @@ static int task_assemble(const struct reasm_task *task, uint8_t *out_buf,
  * Submission
  * ============================================================================ */
 
-static int reasm_submit_ipv4(struct dpdk_reasm_table *t,
-                             const struct dpi_pkt_info *info,
-                             const struct rte_mbuf *mbuf,
-                             uint8_t *out_buf, uint32_t out_cap,
-                             struct dpdk_reasm_result *out)
+/* Common fragment submission for both families. IPv4 (discard_on_overlap
+ * = false) trims the newcomer and keeps first-arrival data; IPv6 (true)
+ * applies RFC 5722: any overlap discards the whole reassembly task. */
+static int reasm_submit_common(struct dpdk_reasm_table *t,
+                               const struct dpi_pkt_info *info,
+                               const struct rte_mbuf *mbuf,
+                               uint8_t *out_buf, uint32_t out_cap,
+                               struct dpdk_reasm_result *out,
+                               bool discard_on_overlap)
 {
     struct dpdk_reasm_key key;
     struct reasm_task *task;
@@ -425,6 +429,15 @@ static int reasm_submit_ipv4(struct dpdk_reasm_table *t,
 
         npieces = task_trim_pieces(task, off, (uint16_t)frag_len, pieces,
                                    t->cfg.max_fragments + 1, &overlap_hits);
+
+        if (discard_on_overlap && overlap_hits > 0) {
+            /* RFC 5722: overlapping fragments poison the whole datagram;
+             * task_destroy rolls back the bytes committed above. */
+            t->stats.dropped_overlap++;
+            task_destroy(t, task, false);
+            return DPDK_REASM_REJECTED;
+        }
+
         t->stats.dropped_overlap += overlap_hits;
 
         for (i = 0; i < npieces; i++) {
@@ -502,11 +515,11 @@ int dpdk_reasm_submit(struct dpdk_reasm_table *table,
     table->stats.fragments_recv++;
 
     if (info->l3_proto == 4) {
-        return reasm_submit_ipv4(table, info, mbuf, out_buf, out_cap, out);
+        return reasm_submit_common(table, info, mbuf, out_buf, out_cap, out,
+                                   false);
     }
 
-    /* IPv6 reassembly is implemented in a follow-up step (design 8.2) */
-    return -DPI_ENOTSUP;
+    return reasm_submit_common(table, info, mbuf, out_buf, out_cap, out, true);
 }
 
 /* ============================================================================

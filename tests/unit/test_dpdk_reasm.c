@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-3.0
  * Copyright (C) 2026 DPI Engine Authors
  *
- * test_dpdk_reasm.c - Unit tests for IP fragment reassembly (IPv4)
+ * test_dpdk_reasm.c - Unit tests for IP fragment reassembly (IPv4 / IPv6)
  *
  * Packet construction follows the test_dpdk_mbuf synthetic-mbuf pattern
  * (no EAL needed for parsing); the reassembly table itself uses DPDK
@@ -104,6 +104,86 @@ static uint16_t build_udp(uint8_t *p, uint16_t sport, uint16_t dport,
     udp->dgram_len = rte_cpu_to_be_16(dgram_len);
 
     return (uint16_t)sizeof(struct rte_udp_hdr);
+}
+
+static uint16_t build_tcp(uint8_t *p, uint16_t sport, uint16_t dport)
+{
+    struct rte_tcp_hdr *tcp = (struct rte_tcp_hdr *)p;
+
+    memset(p, 0, 20);
+    tcp->src_port = rte_cpu_to_be_16(sport);
+    tcp->dst_port = rte_cpu_to_be_16(dport);
+    tcp->data_off = (5 << 4);
+
+    return 20;
+}
+
+static uint16_t build_ipv6(uint8_t *p, uint8_t proto, uint16_t payload_len)
+{
+    struct rte_ipv6_hdr *ip6 = (struct rte_ipv6_hdr *)p;
+
+    memset(p, 0, sizeof(struct rte_ipv6_hdr));
+    ip6->vtc_flow = rte_cpu_to_be_32(0x60000000);
+    ip6->payload_len = rte_cpu_to_be_16(payload_len);
+    ip6->proto = proto;
+    ip6->hop_limits = 64;
+    ip6->src_addr.a[15] = 1;
+    ip6->dst_addr.a[15] = 2;
+
+    return (uint16_t)sizeof(struct rte_ipv6_hdr);
+}
+
+/* Fragment extension header (fixed 8 bytes) */
+static uint16_t build_ipv6_frag_ext(uint8_t *p, uint8_t next_proto,
+                                    uint16_t offset_units, bool more,
+                                    uint32_t ident)
+{
+    uint16_t off_m;
+
+    memset(p, 0, 8);
+    p[0] = next_proto;
+    /* 13-bit offset (8-byte units) | 2 reserved bits | M flag */
+    off_m = (uint16_t)((offset_units << 3) | (more ? 1 : 0));
+    *(uint16_t *)(p + 2) = rte_cpu_to_be_16(off_m);
+    *(uint32_t *)(p + 4) = rte_cpu_to_be_32(ident);
+
+    return 8;
+}
+
+/* Build one IPv6 fragment packet. payload_len is the IPv6 payload-length
+ * claim (frag ext + L4 header + data); only the first fragment (offset 0)
+ * carries the L4 header, matching the IPv4 builder's convention. */
+static struct rte_mbuf *build_ipv6_frag_pkt(struct test_pkt *pkt,
+                                            uint8_t l4_proto, uint32_t ident,
+                                            uint16_t off_units, bool more,
+                                            uint16_t payload_len,
+                                            const uint8_t *data,
+                                            uint16_t data_len)
+{
+    struct rte_mbuf *mbuf = make_mbuf(pkt, sizeof(pkt->data));
+    uint16_t off = 0;
+
+    off += build_eth(pkt->data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt->data + off, IPPROTO_FRAGMENT, payload_len);
+    off += build_ipv6_frag_ext(pkt->data + off, l4_proto, off_units, more,
+                               ident);
+    if (off_units == 0) {
+        if (l4_proto == IPPROTO_UDP) {
+            off += build_udp(pkt->data + off, 12345, 53,
+                             (uint16_t)(8 + data_len));
+        } else if (l4_proto == IPPROTO_TCP) {
+            off += build_tcp(pkt->data + off, 12345, 80);
+        }
+    }
+    if (data != NULL && data_len > 0) {
+        memcpy(pkt->data + off, data, data_len);
+        off += data_len;
+    }
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    return mbuf;
 }
 
 /* Build one IPv4 fragment packet and return a ready pseudo mbuf.
@@ -432,6 +512,190 @@ static void test_capture_clamped_to_claimed(void **state)
 }
 
 /* ============================================================================
+ * IPv6 reassembly (fragment extension header, RFC 5722 overlap policy)
+ * ============================================================================ */
+
+/* Two IPv6 fragments in order complete the datagram; the cached L3 header
+ * includes the 40-byte IPv6 header plus the 8-byte fragment header. */
+static void test_ipv6_two_fragments_in_order(void **state)
+{
+    struct test_pkt f1, f2;
+    struct rte_mbuf *m1, *m2;
+    struct dpi_pkt_info info;
+    struct dpdk_reasm_table *t;
+    struct dpdk_reasm_result out;
+    struct dpdk_reasm_stats stats;
+    uint8_t buf[2048];
+    int ret;
+
+    test_ensure_eal();
+    t = make_table(8, 65536, 16, 30);
+    assert_non_null(t);
+
+    /* payload_len = frag-ext 8 + UDP 8 + data 16 = 32;
+     * whole datagram = 40 + 32 = 72. Offsets: 2 units = 16 bytes. */
+    m1 = build_ipv6_frag_pkt(&f1, IPPROTO_UDP, 0x21, 0, true, 32,
+                             (const uint8_t *)"AAAABBBB", 8);
+    m2 = build_ipv6_frag_pkt(&f2, IPPROTO_UDP, 0x21, 2, false, 32,
+                             (const uint8_t *)"CCCCDDDD", 8);
+
+    assert_int_equal(dpi_mbuf_parse(m1, &info), DPI_SUCCESS);
+    assert_true(info.is_fragment);
+    assert_true(info.is_first_fragment);
+    assert_int_equal(info.frag_offset, 0);
+    assert_true(info.frag_more);
+    assert_int_equal(info.ip_proto, IPPROTO_UDP);
+    ret = dpdk_reasm_submit(t, &info, m1, buf, sizeof(buf), &out);
+    assert_int_equal(ret, DPDK_REASM_PENDING);
+
+    assert_int_equal(dpi_mbuf_parse(m2, &info), DPI_SUCCESS);
+    assert_int_equal(info.frag_offset, 16);
+    assert_false(info.frag_more);
+    ret = dpdk_reasm_submit(t, &info, m2, buf, sizeof(buf), &out);
+    assert_int_equal(ret, DPDK_REASM_COMPLETED);
+
+    assert_int_equal(out.total_len, 72);
+    assert_int_equal(out.l3_len, 48);   /* IPv6 40 + frag ext 8 */
+    assert_int_equal(out.ip_proto, IPPROTO_UDP);
+    assert_int_equal(out.src_port, rte_cpu_to_be_16(12345));
+    assert_int_equal(out.dst_port, rte_cpu_to_be_16(53));
+    assert_memory_equal(buf, f1.data + 14, 48);       /* IP hdr + frag ext */
+    assert_memory_equal(buf + 48, f1.data + 62, 8);   /* UDP hdr */
+    assert_memory_equal(buf + 56, "AAAABBBB", 8);
+    assert_memory_equal(buf + 64, "CCCCDDDD", 8);
+
+    dpdk_reasm_get_stats(t, &stats);
+    assert_int_equal(stats.fragments_recv, 2);
+    assert_int_equal(stats.pending_created, 1);
+    assert_int_equal(stats.completed, 1);
+    assert_int_equal(stats.dropped_overlap, 0);
+    assert_int_equal(stats.pending_count, 0);
+    assert_int_equal(stats.used_bytes, 0);
+
+    dpdk_reasm_destroy(t);
+}
+
+/* RFC 5722: an overlapping fragment discards the whole task; later
+ * fragments of the same datagram become orphans until a new first
+ * fragment re-opens the task. */
+static void test_ipv6_overlap_discards_task(void **state)
+{
+    struct test_pkt f1, f2, f3, f4;
+    struct rte_mbuf *m1, *m2, *m3, *m4;
+    struct dpi_pkt_info info;
+    struct dpdk_reasm_table *t;
+    struct dpdk_reasm_result out;
+    struct dpdk_reasm_stats stats;
+    uint8_t buf[2048];
+
+    test_ensure_eal();
+    t = make_table(8, 65536, 16, 30);
+    assert_non_null(t);
+
+    /* payload_len 32: f1 covers [0,16); f2 claims [8,24) and overlaps */
+    m1 = build_ipv6_frag_pkt(&f1, IPPROTO_UDP, 0x33, 0, true, 32,
+                             (const uint8_t *)"AAAABBBB", 8);
+    m2 = build_ipv6_frag_pkt(&f2, IPPROTO_UDP, 0x33, 1, false, 32,
+                             (const uint8_t *)"XXXXXXXXYYYYYYYY", 16);
+
+    assert_int_equal(dpi_mbuf_parse(m1, &info), DPI_SUCCESS);
+    assert_int_equal(dpdk_reasm_submit(t, &info, m1, buf, sizeof(buf), &out),
+                     DPDK_REASM_PENDING);
+
+    assert_int_equal(dpi_mbuf_parse(m2, &info), DPI_SUCCESS);
+    assert_int_equal(dpdk_reasm_submit(t, &info, m2, buf, sizeof(buf), &out),
+                     DPDK_REASM_REJECTED);
+
+    dpdk_reasm_get_stats(t, &stats);
+    assert_int_equal(stats.dropped_overlap, 1);
+    assert_int_equal(stats.pending_count, 0);
+    assert_int_equal(stats.used_bytes, 0);
+
+    /* Same-key fragment after the abort: orphan, no task exists */
+    m3 = build_ipv6_frag_pkt(&f3, IPPROTO_UDP, 0x33, 2, false, 32,
+                             (const uint8_t *)"CCCCDDDD", 8);
+    assert_int_equal(dpi_mbuf_parse(m3, &info), DPI_SUCCESS);
+    assert_int_equal(dpdk_reasm_submit(t, &info, m3, buf, sizeof(buf), &out),
+                     DPDK_REASM_REJECTED);
+
+    dpdk_reasm_get_stats(t, &stats);
+    assert_int_equal(stats.dropped_orphan, 1);
+    assert_int_equal(stats.dropped_overlap, 1);   /* not re-counted */
+
+    /* A fresh first fragment re-opens the task under the same key */
+    m4 = build_ipv6_frag_pkt(&f4, IPPROTO_UDP, 0x33, 0, true, 32,
+                             (const uint8_t *)"AAAAEEEE", 8);
+    assert_int_equal(dpi_mbuf_parse(m4, &info), DPI_SUCCESS);
+    assert_int_equal(dpdk_reasm_submit(t, &info, m4, buf, sizeof(buf), &out),
+                     DPDK_REASM_PENDING);
+
+    dpdk_reasm_get_stats(t, &stats);
+    assert_int_equal(stats.pending_created, 2);
+    assert_int_equal(stats.pending_count, 1);
+
+    dpdk_reasm_destroy(t);
+}
+
+/* Reassembly keys are isolated by frag id and by fragment next-header:
+ * three concurrent first fragments stay independent. */
+static void test_ipv6_key_isolation(void **state)
+{
+    struct test_pkt fa, fb, ft, fa_last, fb_last;
+    struct rte_mbuf *ma, *mb, *mt, *mal, *mbl;
+    struct dpi_pkt_info info;
+    struct dpdk_reasm_table *t;
+    struct dpdk_reasm_result out;
+    struct dpdk_reasm_stats stats;
+    uint8_t buf[2048];
+    int ret;
+
+    test_ensure_eal();
+    t = make_table(8, 65536, 16, 30);
+    assert_non_null(t);
+
+    ma = build_ipv6_frag_pkt(&fa, IPPROTO_UDP, 0x41, 0, true, 32,
+                             (const uint8_t *)"AAAABBBB", 8);
+    mb = build_ipv6_frag_pkt(&fb, IPPROTO_UDP, 0x42, 0, true, 32,
+                             (const uint8_t *)"MMMMNNNN", 8);
+    /* Same id as fa but TCP next-header: different key, own task */
+    mt = build_ipv6_frag_pkt(&ft, IPPROTO_TCP, 0x41, 0, true, 36,
+                             (const uint8_t *)"TTTTTTTT", 8);
+
+    assert_int_equal(dpi_mbuf_parse(ma, &info), DPI_SUCCESS);
+    assert_int_equal(dpdk_reasm_submit(t, &info, ma, buf, sizeof(buf), &out),
+                     DPDK_REASM_PENDING);
+    assert_int_equal(dpi_mbuf_parse(mb, &info), DPI_SUCCESS);
+    assert_int_equal(dpdk_reasm_submit(t, &info, mb, buf, sizeof(buf), &out),
+                     DPDK_REASM_PENDING);
+    assert_int_equal(dpi_mbuf_parse(mt, &info), DPI_SUCCESS);
+    assert_int_equal(dpdk_reasm_submit(t, &info, mt, buf, sizeof(buf), &out),
+                     DPDK_REASM_PENDING);
+
+    mal = build_ipv6_frag_pkt(&fa_last, IPPROTO_UDP, 0x41, 2, false, 32,
+                              (const uint8_t *)"CCCCDDDD", 8);
+    assert_int_equal(dpi_mbuf_parse(mal, &info), DPI_SUCCESS);
+    ret = dpdk_reasm_submit(t, &info, mal, buf, sizeof(buf), &out);
+    assert_int_equal(ret, DPDK_REASM_COMPLETED);
+    assert_int_equal(out.total_len, 72);
+    assert_int_equal(out.ip_proto, IPPROTO_UDP);
+
+    /* fa's last fragment must not have completed fb's datagram */
+    mbl = build_ipv6_frag_pkt(&fb_last, IPPROTO_UDP, 0x42, 2, false, 32,
+                              (const uint8_t *)"ZZZZWWWW", 8);
+    assert_int_equal(dpi_mbuf_parse(mbl, &info), DPI_SUCCESS);
+    ret = dpdk_reasm_submit(t, &info, mbl, buf, sizeof(buf), &out);
+    assert_int_equal(ret, DPDK_REASM_COMPLETED);
+    assert_memory_equal(buf + 56, "MMMMNNNN", 8);
+
+    dpdk_reasm_get_stats(t, &stats);
+    assert_int_equal(stats.pending_created, 3);
+    assert_int_equal(stats.completed, 2);
+    assert_int_equal(stats.pending_count, 1);   /* TCP task still waiting */
+
+    dpdk_reasm_destroy(t);
+}
+
+/* ============================================================================
  * Defense tests (orphans, floods, budgets, timeouts)
  * ============================================================================ */
 
@@ -588,6 +852,9 @@ int main(void)
         cmocka_unit_test(test_three_fragments_out_of_order),
         cmocka_unit_test(test_overlap_trim_keeps_first),
         cmocka_unit_test(test_capture_clamped_to_claimed),
+        cmocka_unit_test(test_ipv6_two_fragments_in_order),
+        cmocka_unit_test(test_ipv6_overlap_discards_task),
+        cmocka_unit_test(test_ipv6_key_isolation),
         cmocka_unit_test(test_orphan_rejected),
         cmocka_unit_test(test_first_flood_overflow),
         cmocka_unit_test(test_byte_budget_creation_rejected),
