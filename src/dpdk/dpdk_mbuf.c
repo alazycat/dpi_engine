@@ -674,56 +674,20 @@ int dpi_mbuf_get_payload(const struct rte_mbuf *mbuf,
 
 enum dpi_pkt_type dpi_mbuf_get_type(const struct rte_mbuf *mbuf)
 {
-    const struct rte_ether_hdr *eth_hdr;
-    uint16_t l3_offset;
-    uint16_t eth_type;
+    struct dpi_pkt_info info;
 
     if (mbuf == NULL) {
         return DPI_PKT_UNKNOWN;
     }
 
-    eth_hdr = dpi_mbuf_eth_hdr(mbuf);
-    if (eth_hdr == NULL) {
+    /* Reuse the shared parser so VLAN, IPv6 extension headers, fragments
+     * and non-initial fragments classify consistently with dpi_mbuf_parse
+     * (previously IPv6 packets were always reported as IPv6/OTHER). */
+    if (dpi_mbuf_parse(mbuf, &info) != DPI_SUCCESS) {
         return DPI_PKT_UNKNOWN;
     }
 
-    l3_offset = skip_vlan_tags(eth_hdr, NULL, NULL,
-                               rte_pktmbuf_data_len(mbuf));
-    eth_type = inner_eth_type(eth_hdr, rte_pktmbuf_data_len(mbuf));
-
-    if (eth_type == RTE_ETHER_TYPE_IPV4) {
-        const struct rte_ipv4_hdr *ip_hdr;
-
-        if (l3_offset + IPV4_HEADER_MIN > rte_pktmbuf_data_len(mbuf)) {
-            return DPI_PKT_UNKNOWN;
-        }
-
-        ip_hdr = rte_pktmbuf_mtod_offset(mbuf, const struct rte_ipv4_hdr *, l3_offset);
-        if ((ip_hdr->version_ihl >> 4) != 4) {
-            return DPI_PKT_UNKNOWN;
-        }
-
-        switch (ip_hdr->next_proto_id) {
-        case IPPROTO_TCP:
-            return DPI_PKT_IPV4_TCP;
-        case IPPROTO_UDP:
-            return DPI_PKT_IPV4_UDP;
-        case IPPROTO_ICMP:
-            return DPI_PKT_IPV4_ICMP;
-        default:
-            return DPI_PKT_IPV4_OTHER;
-        }
-    }
-
-    if (eth_type == RTE_ETHER_TYPE_IPV6) {
-        return DPI_PKT_IPV6_OTHER;
-    }
-
-    if (eth_type == RTE_ETHER_TYPE_ARP) {
-        return DPI_PKT_ARP;
-    }
-
-    return DPI_PKT_UNKNOWN;
+    return info.pkt_type;
 }
 
 /* ============================================================================

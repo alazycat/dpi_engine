@@ -1305,6 +1305,69 @@ static void test_get_type_ipv4_tcp(void **state)
     assert_int_equal(type, DPI_PKT_IPV4_TCP);
 }
 
+static void test_get_type_ipv6_tcp(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    uint16_t off = 0;
+    enum dpi_pkt_type type;
+
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_TCP, 20);
+    off += build_tcp(pkt.data + off, 1, 2);
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    type = dpi_mbuf_get_type(mbuf);
+
+    assert_int_equal(type, DPI_PKT_IPV6_TCP);
+}
+
+static void test_get_type_ipv6_ext_tcp(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    uint16_t off = 0;
+    enum dpi_pkt_type type;
+
+    /* IPv6 with a hop-by-hop header must still classify as TCP */
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_HOPOPTS, 8 + 20);
+    off += build_ipv6_ext(pkt.data + off, IPPROTO_TCP);
+    off += build_tcp(pkt.data + off, 1, 2);
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    type = dpi_mbuf_get_type(mbuf);
+
+    assert_int_equal(type, DPI_PKT_IPV6_TCP);
+}
+
+static void test_get_type_ipv6_icmpv6(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    uint16_t off = 0;
+    enum dpi_pkt_type type;
+
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_ICMPV6, 8);
+    pkt.data[off] = 128; /* echo request */
+    off += 8;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    type = dpi_mbuf_get_type(mbuf);
+
+    assert_int_equal(type, DPI_PKT_IPV6_ICMPV6);
+}
+
 static void test_get_type_vlan_ipv4_udp(void **state)
 {
     struct test_pkt pkt;
@@ -1455,6 +1518,9 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_get_flow_key_arp_rejected, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_get_payload_ok, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_get_type_ipv4_tcp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_get_type_ipv6_tcp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_get_type_ipv6_ext_tcp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_get_type_ipv6_icmpv6, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_get_type_vlan_ipv4_udp, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_get_type_truncated_ipv4, test_setup, test_teardown),
 
