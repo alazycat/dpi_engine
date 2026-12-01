@@ -52,13 +52,14 @@ static int test_ensure_eal(void)
     char *eal_argv[] = {
         (char *)"test_dpi_flow", (char *)"--no-huge", (char *)"-m",
         (char *)"64", (char *)"-l", (char *)"0",
+        (char *)"--file-prefix", (char *)"test_dpi_flow",
     };
 
     if (g_eal_ready) {
         return 0;
     }
 
-    if (rte_eal_init(6, eal_argv) < 0) {
+    if (rte_eal_init(8, eal_argv) < 0) {
         return -1;
     }
 

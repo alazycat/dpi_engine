@@ -398,7 +398,11 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    /* Parse application arguments (after DPDK EAL) */
+    /* Parse application arguments (skip EAL-consumed ones; optind must
+     * be reset because rte_eal_init leaves it pointing past its args) */
+    argc -= ret;
+    argv += ret;
+    optind = 0;
     ret = parse_args(argc, argv);
     if (ret != DPI_SUCCESS) {
         rte_eal_cleanup();

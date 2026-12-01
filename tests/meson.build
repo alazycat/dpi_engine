@@ -36,6 +36,7 @@ dpdk_test_sources = [
   'unit/test_file_magic.c',
   'unit/test_file_detector.c',
   'unit/test_http_file_handler.c',
+  'unit/test_ipc_ring.c',
 ]
 
 # Common test dependencies
