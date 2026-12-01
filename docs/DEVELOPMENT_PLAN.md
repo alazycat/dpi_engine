@@ -4,9 +4,9 @@
 
 | 项目 | 内容 |
 |------|------|
-| 版本 | 1.4 |
+| 版本 | 1.5 |
 | 日期 | 2026-12-01 |
-| 状态 | 阶段 1「主数据面打通」✅（见 1.3 节）；阶段 2「IPv6 全面支持」✅（见 1.4 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节） |
 
 ---
 
@@ -91,6 +91,25 @@
 已就绪无需改动（阶段 1 及更早完成）：统一地址结构与格式化、
 flow_key/SipHash 哈希、nDPI 检测路径（v6 地址进 flow）、IPC 五元组
 （内嵌完整 `struct flow_key`）、流方向检测。
+
+### 1.5 阶段 3「输出扩展」完成记录（2026-12-01）
+
+范围经确认收敛为「小项包 + 元数据 JSONL 输出通道」；分片重组、
+Modbus/MQTT 扩展（需 nDPI 自定义检测器注册）、fr 完成状态结构化
+输出留待阶段 4。4 个提交：
+
+| 提交 | 内容 |
+|------|------|
+| `77e62ce` | DNS 响应 IP 提取（A/AAAA）：`meta_dns_extract` 此前未读 nDPI 已解析的 `protos.dns.rsp_addr[]`（上限 4，`response_ips[16]` 恒空）；to_json 输出 `response_ips` 数组，顺带修复拼接闭括号用错游标的缺陷；新增 6 用例 |
+| `c8b8562` | 元数据日志行加五元组（`flow=[...]`，`flow_key_to_string` 支持 v6）；纯日志格式增强，由回归覆盖 |
+| `a85a553` | `dpi_mbuf_get_type` 复用统一解析分类：IPv6 此前恒返 `IPv6/OTHER`（扩展头/VLAN/分片失真）；新增 3 用例（IPv6 TCP、HbH+TCP、ICMPv6） |
+| `18170b8` | **元数据结构化输出通道**：新增 `metadata_output` 模块，每 worker 独立 JSONL 文件（`<dir>/metadata_w<id>_<时间戳>.jsonl`，数据面零锁、64KB 缓冲周期 flush）；`[metadata] output_dir` 配置（默认禁用）；清理 config 中从未被读取的死键（`output_type/output_path/batch_size/batch_timeout` 及附录模板的 `extract_*`）；新增测试组 10 用例（26/26 组） |
+
+验证：WSL 26/26 测试组全绿；ASan 复核除存量 nDPI 问题外全绿。
+
+阶段 4 遗留：分片重组（单独评审）、Modbus/MQTT 协议扩展、fr 完成
+状态结构化输出（`fr_file_get_md5` API 已就绪未接）、元数据输出
+文件轮转（当前按启动时间戳分文件，无大小轮转）。
 
 ---
 
@@ -892,11 +911,12 @@ max_flows = 1000000
 hash_buckets = 65536
 
 [metadata]
-extract_http = true
-extract_tls = true
-extract_dns = true
-extract_smtp = true
-extract_ftp = true
+# Per-flow state pool size (pre-allocated handler states)
+state_pool_size = 50000
+
+# Structured metadata output directory (one JSONL file per worker,
+# file name carries the start timestamp; empty = output disabled)
+# output_dir = /var/log/dpi/metadata
 
 [file_restore]
 enabled = true

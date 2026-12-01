@@ -261,9 +261,13 @@ void dpi_flow_destroy(struct dpi_flow *flow);
 - 支持的元数据类型：
   - HTTP: URL, User-Agent, Content-Type, Host
   - TLS: SNI, 证书信息, 加密套件
-  - DNS: 查询域名, 响应IP
+  - DNS: 查询域名, 响应IP（A/AAAA，`response_ips[]`）
   - SMTP: 发件人, 收件人
   - FTP: 用户名, 文件名
+  - SSH / Redis / MySQL / PostgreSQL（自定义协议，`PROTO_CUSTOM_*`）
+- 结构化输出通道（阶段 3，`metadata_output.c`）：`[metadata] output_dir`
+  配置后，每 worker 独立 JSONL 文件（`metadata_w<id>_<时间戳>.jsonl`，
+  数据面零锁、64KB 缓冲周期 flush；未配置时仅 LOG JSON）
 
 #### 4.3.2 关键结构
 
