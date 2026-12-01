@@ -4,9 +4,9 @@
 
 | 项目 | 内容 |
 |------|------|
-| 版本 | 1.7 |
+| 版本 | 1.8 |
 | 日期 | 2026-12-01 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节） |
 
 ---
 
@@ -191,6 +191,28 @@ dpi_flow/dpdk_mbuf/dpdk_reasm/meta_modbus/meta_mqtt 5 组无告警。
 阶段 6 后遗留候选：fr 完成状态结构化输出（`fr_file_get_md5` API
 已就绪未接）、元数据输出文件轮转、redis/mysql 元数据修复（新，
 见上文断链记录）。
+
+### 1.9 阶段 7「Redis/MySQL/PostgreSQL 元数据断链修复」完成记录（2026-12-01）
+
+范围经确认（完整修复）。1.8 节记录的 redis/mysql/postgres 断链
+至此全部关闭。3 个提交：
+
+| 提交 | 内容 |
+|------|------|
+| `1e462e1` | meta_mysql 增量解析：3B 小端长度头定帧、残帧跨包缓冲（2048B）；服务器 greeting（server_version/connection_id）+ 客户端 COM_QUERY（query/命令字）；extract 状态驱动（无数据等待，banner 兜底）；test_meta_mysql 空壳用例改造为真解析断言 |
+| `45bd86a` | meta_postgres 增量解析：type(1)+len(4 大端自含) 定帧，客户端 startup/SSLRequest 无 type 字节——按 pending[0] 是否可打印 ASCII 区分两类帧；startup 参数对（user/database/application_name）、'Q' 查询、'R' 认证码映射 PGSQL_AUTH_*（code 0 置 auth_success）、'K' pid/key、'S' ParameterStatus 版本、'E' 错误、'P' is_prepared；追加 4 真断言用例 |
+| `cc7da29` | Redis 分发死链修复：redis_heuristic_match（端口 6379 + payload 首字节 RESP 类型字节 `* $ + - :`）前置于 nDPI 检测——nDPI 端口 guess 会把 6379 猜成无关协议（端到端用例暴露后调整顺序），legacy 与分片重组两路径接线；meta_redis_process_packet 双方向接入（栈临时对象解码后合并，规避底层解析器 memset 清历史）；test_meta_redis 追加 4 用例 + 端到端 wiring 用例（6379 RESP GET -> PROTO_CUSTOM_REDIS -> 命令解码） |
+
+已知限制（文档注明）：Redis 跨包 RESP 消息不重组（单包完整帧才
+解码）；MySQL/PostgreSQL 残帧缓冲超限（2048B）整帧丢弃；MySQL
+认证交换、PostgreSQL 扩展查询协议（'P'/'B'/'D' 绑定行）不在
+精简集。
+
+验证：WSL 全量 **29/29** 测试组绿（test_dpi_flow 24 用例，含
+HTTP/SSH/Modbus/Redis 4 个元数据端到端注入用例）；ASan 复核
+dpi_flow/meta_redis/meta_mysql/meta_postgres 4 组无告警。
+
+阶段 7 后遗留候选：fr 完成状态结构化输出、元数据输出文件轮转。
 
 ---
 
