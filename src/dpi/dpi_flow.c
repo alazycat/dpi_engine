@@ -23,6 +23,7 @@
 #include "common/log.h"
 #include "common/utils.h"
 #include "metadata/metadata_handler.h"
+#include "metadata/metadata_output.h"
 
 /* ============================================================================
  * Flow Table Creation and Destruction
@@ -226,6 +227,7 @@ int flow_table_delete(flow_table_t *table,
  * channels come in phase 3. */
 static void flow_entry_extract_metadata(struct dpi_flow_entry *entry,
                                          struct rte_mbuf *mbuf,
+                                         uint32_t worker_id,
                                          const struct flow_key *key,
                                          bool is_from_client)
 {
@@ -266,6 +268,10 @@ static void flow_entry_extract_metadata(struct dpi_flow_entry *entry,
 
     if (entry->meta_handler->to_json != NULL &&
         entry->meta_handler->to_json(&meta, json, sizeof(json)) > 0) {
+        /* Structured output channel (phase 3): one JSONL file per worker,
+         * disabled unless metadata.output_dir is configured */
+        metadata_output_write(worker_id, json);
+
         LOG_INFO("Metadata: flow_id=%lu proto=%u flow=[%s] type=%s: %s",
                  (unsigned long)entry->flow_id, entry->protocol_id,
                  key_str, metadata_type_name(meta.type), json);
@@ -342,7 +348,8 @@ int flow_table_process_packet(flow_table_t *table,
     /* Metadata extraction (minimal wiring) */
     if (entry->protocol_detected && entry->meta_handler != NULL &&
         !entry->meta_complete) {
-        flow_entry_extract_metadata(entry, mbuf, &key, is_from_initiator);
+        flow_entry_extract_metadata(entry, mbuf, shard_id, &key,
+                                     is_from_initiator);
     }
 
     /* Update statistics */

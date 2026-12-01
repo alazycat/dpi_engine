@@ -36,6 +36,7 @@
 #include "ipc/ipc_ring.h"
 #include "ipc/ipc_msg.h"
 #include "metadata/metadata_handler.h"
+#include "metadata/metadata_output.h"
 
 /* Global state */
 static volatile int g_running = 1;
@@ -248,6 +249,9 @@ static int worker_loop(void *arg)
                      flow_table_count(ctx->flow_table));
             packets_processed = 0;
             last_stats_time = now;
+
+            /* Periodically drain the worker's metadata JSONL channel */
+            metadata_output_flush(ctx->worker_id);
         }
     }
 
@@ -351,6 +355,17 @@ int main(int argc, char **argv)
         ret = metadata_handlers_init(state_pool_size, -1);
         if (ret != DPI_SUCCESS) {
             LOG_WARN("Failed to initialize metadata handlers: %s", dpi_strerror(ret));
+        }
+    }
+
+    /* Structured metadata output (optional): one JSONL file per worker */
+    {
+        const char *meta_out_dir = config_get_string("metadata", "output_dir", "");
+
+        ret = metadata_output_init(meta_out_dir, g_app_config.num_workers);
+        if (ret != DPI_SUCCESS) {
+            LOG_WARN("Metadata output disabled: cannot open files in %s",
+                     meta_out_dir);
         }
     }
 
@@ -534,6 +549,7 @@ int main(int argc, char **argv)
     dpdk_port_close(port_ctx);
     if (ipc_ctx) ipc_multi_ring_cleanup(ipc_ctx);
     flow_table_destroy(flow_table);
+    metadata_output_cleanup();
     metadata_handlers_cleanup();
     dpi_engine_cleanup(dpi_ctx);
     config_cleanup();

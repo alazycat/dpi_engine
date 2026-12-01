@@ -4,6 +4,7 @@
 # Metadata extraction: handler registry plus per-protocol extractors
 metadata_sources = files(
   'metadata_handler.c',
+  'metadata_output.c',
   'meta_http.c',
   'meta_tls.c',
   'meta_dns.c',
