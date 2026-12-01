@@ -14,6 +14,7 @@
 #include "fr_main.h"
 #include "fr_stream.h"
 #include "fr_file.h"
+#include "fr_output.h"
 #include "ipc/ipc_ring.h"
 #include "ipc/ipc_msg.h"
 #include "common/log.h"
@@ -284,6 +285,8 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
     uint32_t file_size;
     uint8_t success;
     uint8_t integrity_ok;
+    uint8_t md5[DPI_MD5_DIGEST_SIZE];
+    uint8_t sha256[DPI_SHA256_DIGEST_SIZE];
 
     LOG_INFO("File end: file_id=%lu success=%u",
              msg->file_id, msg->success);
@@ -297,6 +300,8 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
 
     success = msg->success;
     integrity_ok = 0;
+    memset(md5, 0, sizeof(md5));
+    memset(sha256, 0, sizeof(sha256));
 
     /* Complete file */
     if (success) {
@@ -307,6 +312,8 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
         } else {
             /* Get integrity verification result */
             integrity_ok = fr_file_integrity_ok(entry->file_ctx) ? 1 : 0;
+            fr_file_get_md5(entry->file_ctx, md5);
+            fr_file_get_sha256(entry->file_ctx, sha256);
         }
     }
 
@@ -318,6 +325,14 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
              "success=%u integrity=%u",
              msg->file_id, entry->flow_id,
              filepath ? filepath : "", file_size, success, integrity_ok);
+
+    /* Structured completion record (phase 8): JSONL with digests on
+     * success; failed events omit the digest fields. */
+    fr_output_file_event(msg->file_id, entry->flow_id, filepath, file_size,
+                         success != 0, integrity_ok != 0,
+                         FR_OUTPUT_REASON_END,
+                         success != 0 ? md5 : NULL,
+                         success != 0 ? sha256 : NULL);
 
     /* Note: no FILE_COMPLETE response is sent back — the worker rings are
      * single-consumer and belong to the file restore process. Completion
@@ -359,6 +374,12 @@ static int handle_flow_expire(struct fr_internal_ctx *ctx,
     LOG_WARN("File transfer interrupted by flow expiry: file_id=%lu",
              entry->file_id);
 
+    fr_output_file_event(entry->file_id, entry->flow_id,
+                         fr_file_path(entry->file_ctx),
+                         fr_file_size(entry->file_ctx),
+                         false, false, FR_OUTPUT_REASON_FLOW_EXPIRE,
+                         NULL, NULL);
+
     ctx->files_failed++;
     free_file_entry(ctx, entry);
 
@@ -399,6 +420,12 @@ static void check_timeouts(struct fr_internal_ctx *ctx)
 
             LOG_INFO("File failed (timeout): file_id=%lu size=%u",
                      entry->file_id, fr_file_size(entry->file_ctx));
+
+            fr_output_file_event(entry->file_id, entry->flow_id,
+                                 fr_file_path(entry->file_ctx),
+                                 fr_file_size(entry->file_ctx),
+                                 false, false, FR_OUTPUT_REASON_TIMEOUT,
+                                 NULL, NULL);
 
             /* No FILE_COMPLETE response: worker rings are consumed only
              * here (see handle_file_end note). */
@@ -470,6 +497,13 @@ int fr_process_init(fr_process_ctx_t *ctx)
     internal->last_timeout_check = 0;
     internal->last_stats = 0;
 
+    /* Structured completion output (optional, disabled by default) */
+    ret = fr_output_init(ctx->structured_output_dir);
+    if (ret != DPI_SUCCESS) {
+        LOG_WARN("File restore structured output disabled: cannot open "
+                 "file in %s", ctx->structured_output_dir);
+    }
+
     /* Store internal context */
     ctx->files_table = internal;
 
@@ -513,6 +547,8 @@ void fr_process_cleanup(fr_process_ctx_t *ctx)
     LOG_INFO("File restore stats: started=%lu completed=%lu failed=%lu bytes=%lu",
              internal->files_started, internal->files_completed,
              internal->files_failed, internal->bytes_written);
+
+    fr_output_cleanup();
 
     FR_FREE(internal);
     ctx->files_table = NULL;
@@ -582,6 +618,7 @@ int fr_process_step(fr_process_ctx_t *ctx, uint32_t timeout_ms)
         LOG_INFO("File restore stats: active=%u completed=%lu bytes=%lu",
                  internal->file_count, internal->files_completed,
                  internal->bytes_written);
+        fr_output_flush();
         internal->last_stats = now;
     }
 

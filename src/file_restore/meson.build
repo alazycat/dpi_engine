@@ -6,4 +6,5 @@ file_restore_sources = files(
   'fr_main.c',
   'fr_stream.c',
   'fr_file.c',
+  'fr_output.c',
 )

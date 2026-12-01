@@ -50,6 +50,7 @@ static time_t g_start_time;
 static struct {
     char config_file[256];
     char output_dir[256];
+    char structured_output_dir[256];
     char log_path[256];
     log_level_t log_level;
     uint32_t connect_timeout;
@@ -60,6 +61,7 @@ static struct {
 } g_app_config = {
     .config_file = "config/dpi_engine.conf",
     .output_dir = DPI_FILE_OUTPUT_DIR,
+    .structured_output_dir = "",
     .log_path = "",
     .log_level = LOG_LEVEL_INFO,
     .connect_timeout = 10,
@@ -226,6 +228,14 @@ static int load_config(void)
         if (str_val != NULL && g_app_config.log_path[0] == '\0') {
             dpi_strlcpy(g_app_config.log_path, str_val,
                         sizeof(g_app_config.log_path));
+        }
+
+        /* Structured completion output directory (empty = disabled) */
+        str_val = config_get_string("file_restore", "structured_output_dir",
+                                    NULL);
+        if (str_val != NULL) {
+            dpi_strlcpy(g_app_config.structured_output_dir, str_val,
+                        sizeof(g_app_config.structured_output_dir));
         }
 
         /* Log level (if not set via command line) */
@@ -469,6 +479,8 @@ int main(int argc, char **argv)
     fr_ctx.ipc = ipc_ctx;
     dpi_strlcpy(fr_ctx.output_dir, g_app_config.output_dir,
                 sizeof(fr_ctx.output_dir));
+    dpi_strlcpy(fr_ctx.structured_output_dir, g_app_config.structured_output_dir,
+                sizeof(fr_ctx.structured_output_dir));
     fr_ctx.max_files = DPI_FILE_MAX_CONCURRENT;
 
     ret = fr_process_init(&fr_ctx);
