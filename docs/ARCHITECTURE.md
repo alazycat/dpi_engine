@@ -77,7 +77,8 @@ dpi_engine/
 │   │
 │   ├── dpdk/                      # DPDK适配层
 │   │   ├── dpdk_port.c/h          # 端口管理
-│   │   └── dpdk_mbuf.c/h          # mbuf处理与数据包解析
+│   │   ├── dpdk_mbuf.c/h          # mbuf处理与数据包解析
+│   │   └── dpdk_reasm.c/h         # IP分片重组表（per-worker，v4/v6）
 │   │
 │   ├── ipc/                       # 进程间通信
 │   │   ├── ipc_ring.c/h           # DPDK Ring实现
@@ -560,6 +561,18 @@ struct rte_ring *response_ring = rte_ring_lookup("file_response_ring");
                                                             │
                                                             ▼
 ```
+
+**分片重组支路（阶段 4）**：DPDK Rx 之后、DPI 解析之前，IP 分片包
+（`dpi_mbuf_parse` 判定 `is_fragment`）被分流进 per-worker 分片重组表
+（`src/dpdk/dpdk_reasm.c`，owner-core 独占无锁）：
+
+- 未完成/被丢弃（孤儿、溢出、重叠、超时）→ 直接丢弃并计数，**不建流**；
+  IPv4 重叠修剪保留先到数据，IPv6 任一重叠按 RFC 5722 弃整任务。
+- 数据报完成 → 以首片缓存的首部补全端口合成五元组建流 →
+  `dpi_process_assembled` 将整 IP 数据报喂 nDPI → 元数据缓冲变体与
+  文件检测消费 L4 载荷 → 流统计按 1 包/数据报全长计。
+
+原子包与重组禁用（`[reasm] enabled=false`）时行为与上图完全一致。
 
 ### 5.2 文件还原进程数据流
 

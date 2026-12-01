@@ -1,7 +1,7 @@
 # IP 分片重组设计（阶段 4）
 
-> 状态：设计已评审并经用户确认（2026-12-01），分步实现中
-> 前置：阶段 2 分片识别与守卫（`4f9953d`）已就绪
+> 状态：✅ 已实现完成（2026-12-01，提交 `efac20c`/`a3bdd22`/`15f2137`）
+> 实现与设计的差异见文末「10. 实现更正」；前置：阶段 2 分片识别与守卫（`4f9953d`）已就绪
 
 ## 1. 背景与目标
 
@@ -109,7 +109,7 @@
 ## 6. 重组规则细节
 
 - **仅首片建表项**（D3 防首片洪水）；atomic fragment（offset=0 且 M=0）不是分片，不进重组（阶段 2 语义不变）。
-- **IPv4 插入算法**：解析 offset（×8 字节单位）与片长；`offset×8 + len > 65535` → 弃任务；片数 > max_fragments → 弃任务；与已有区间重叠 → 修剪重叠部分，修剪后长度为 0 → 整片丢弃并计 `dropped_overlap`；插入后维护有序链表与 covered_bytes。
+- **IPv4 插入算法**：解析 offset（×8 字节单位）与片长；片数 > max_fragments → 弃任务；与已有区间重叠 → 修剪重叠部分，保留先到数据（修剪事件计 `dropped_overlap`）；插入后维护有序链表与 covered_bytes。
 - **IPv6 插入算法**：同上，但任何重叠（含边界相接以外的交叠）→ **直接弃整个任务**（RFC 5722）并计 `dropped_overlap`。fragment 头 next_header 作为键的 protocol 字段。
 - **超时**：默认 30s 无新片即弃任务并回收（挂 worker 周期清理）。超时/弃任务后同键新首片可重新建表项。
 - **多线程**：每 worker 仅访问自己的重组表实例（RSS 保证同一 5 元组同队列；同键分片必然同 worker，无需跨核协调）。
@@ -135,13 +135,21 @@
 
 ## 8. 实现步骤（每步：实现+单测+WSL 回归+本地提交，不推送）
 
-1. **IPv4 重组表**：`dpdk_reasm.[ch]` 骨架 + v4 键/插入/完成判定/超时/统计 + `test_dpdk_reasm` v4 用例。
-2. **IPv6**：v6 键 + RFC 5722 重叠语义 + v6 用例。
-3. **注入路径**：`dpi_flow.c` 旁路接线 + `_ex` 出参 + `dpi_process_assembled` + 元数据缓冲变体 + worker 文件检测分支 + 配置项 + 集成用例。
-4. **文档回写**：`DEVELOPMENT_PLAN.md` 阶段 4 进展、`ARCHITECTURE.md` 数据流图、项目记忆更新。
+1. ✅ **IPv4 重组表**：`dpdk_reasm.[ch]` 骨架 + v4 键/插入/完成判定/超时/统计 + `test_dpdk_reasm` v4 用例（`efac20c`）。
+2. ✅ **IPv6**：v6 键 + RFC 5722 重叠语义 + v6 用例（`a3bdd22`）。
+3. ✅ **注入路径**：`dpi_flow.c` 旁路接线 + `_ex` 出参 + `dpi_process_assembled` + 元数据缓冲变体 + worker 文件检测分支 + 配置项 + 集成用例（`15f2137`）。
+4. ✅ **文档回写**：`DEVELOPMENT_PLAN.md` 阶段 4 进展、`ARCHITECTURE.md` 数据流图、项目记忆更新。
 
 ## 9. 风险与开放问题
 
 - 无未决开放问题（四项决策已定）。
 - 已知取舍：IPv4 孤儿片不等待首片（极端乱序丢弃）；统计口径变为「每数据报一条」。
 - 存量问题不变：ASan 下 `test_get_protocol_category_unknown` 与本项目无关。
+
+## 10. 实现更正（实现后回写）
+
+1. **offset 回绕防护**：设计的「`offset×8 + len > 65535` → 弃任务（`dropped_malformed`）」未按字面实现——提交时以
+   `frag_len = min(captured, claimed_payload - off)` 钳位（`dpdk_reasm.c` reasm_submit_common），超出声明跨度的字节从不入库，回绕（off + len 越过 16 位边界）结构性不可能发生。`dropped_malformed` 实际覆盖：首片不可用捕获、l3_len 超限、片数炸弹。
+2. **IPv4 重叠计数口径**：`dropped_overlap` 记修剪命中的重叠区间数（一次提交可多次累加）；IPv6 记任务弃置次数（一次弃整任务计 1，即使命中多个已存片）。
+3. **提交入口签名**：设计的 `out_len` 出参改为 `struct dpdk_reasm_result`（首片地址/端口/vlan/l3_len/total_len），供注入路径合成流键与 nDPI 输入，避免二次解析首部。
+4. **IPv6 完成判定**：与 IPv4 完全统一（`covered >= claimed_payload && seen_last`），claimed 载荷 = `payload_len` 域 − 扩展链长；设计 4.2 的「M=1 且覆盖已满弃任务防谎报」未单列——依赖同一判等条件自然拒绝（覆盖满但 M=1 时 seen_last 不成立，任务继续等待，超时回收）。

@@ -111,6 +111,28 @@ Modbus/MQTT 扩展（需 nDPI 自定义检测器注册）、fr 完成状态结�
 状态结构化输出（`fr_file_get_md5` API 已就绪未接）、元数据输出
 文件轮转（当前按启动时间戳分文件，无大小轮转）。
 
+### 1.6 阶段 4「IP 分片重组」完成记录（2026-12-01）
+
+评审四项决策（D1 L3 统一重组 / D2 IPv4 修剪保留先到 + IPv6 RFC 5722
+弃整任务 / D3 全旁路 + 完成后注入 / D4 默认启用 + 保守预算）后按
+`docs/FRAGMENT_REASSEMBLY_DESIGN.md` 四步实现，5 个提交：
+
+| 提交 | 内容 |
+|------|------|
+| `2a3839f` | 设计文档：威胁模型、四防（孤儿/洪水 max_pending/字节预算按收到字节/片数）、预算与接线点、测试计划 |
+| `efac20c` | **步骤 1 IPv4 重组表**：`src/dpdk/dpdk_reasm.[ch]`（per-worker，键 `(family,protocol,frag_id,src,dst)` 40B；rte_hash add/lookup_key_data 存任务指针）；解析器补 `frag_offset`/`frag_more` 字段；12 用例 |
+| `a3bdd22` | **步骤 2 IPv6**：提交流程泛化为 `reasm_submit_common`，v6 以 `discard_on_overlap=true` 复用（RFC 5722：任一重叠弃整任务，后续同键分片成孤儿）；完成判定复用 covered ≥ claimed_payload && seen_last；v6 键含 fragment 头 next_header；3 用例（重组/重叠弃任务/键隔离） |
+| `15f2137` | **步骤 3 注入路径**：`DPI_E_DPI_FRAGMENT` 错误码；`flow_table_process_packet_ex`（分片旁路 → 完成后首片端口补全 key 建流 → `dpi_process_assembled` 喂 nDPI → 元数据缓冲变体 → 1 包/全长统计）；删除零调用者的 `dpi_process_raw_packet`；`dpi_main.c` 接 `[reasm]` 配置、worker 建表、文件检测用 assembled 出参、周期清理回收；旧签名薄包装零回归 |
+| 本提交 | **步骤 4 文档回写**：本节、ARCHITECTURE.md 数据流、设计文档实现状态与更正 |
+
+验证：WSL 全量 27/27 测试组绿（test_dpdk_reasm 15 用例、
+test_dpi_flow 21 用例含分片 HTTP 注入端到端用例）。设计差异更正：
+offset 回绕不靠显式检查弃任务，而是 `frag_len = min(captured,
+claimed - off)` 钳位结构性防住（见设计文档 6 节更正）。
+
+阶段 4 剩余遗留：Modbus/MQTT 协议扩展、fr 完成状态结构化输出、
+元数据输出文件轮转。
+
 ---
 
 ## 2. 开发项一：file_restore_main.c
