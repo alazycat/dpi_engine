@@ -4,9 +4,9 @@
 
 | 项目 | 内容 |
 |------|------|
-| 版本 | 1.8 |
+| 版本 | 1.10 |
 | 日期 | 2026-12-01 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节） |
 
 ---
 
@@ -213,6 +213,22 @@ HTTP/SSH/Modbus/Redis 4 个元数据端到端注入用例）；ASan 复核
 dpi_flow/meta_redis/meta_mysql/meta_postgres 4 组无告警。
 
 阶段 7 后遗留候选：fr 完成状态结构化输出、元数据输出文件轮转。
+
+### 1.10 阶段 8「1.9 节遗留候选」完成记录（2026-12-01）
+
+范围经确认（两项遗留候选全部关闭，形态与轮转策略经 AskUserQuestion
+确认）。2 个提交：
+
+| 提交 | 内容 |
+|------|------|
+| `aff5f30` | **fr 完成状态结构化输出**：新增 `fr_output` 模块（`src/file_restore/fr_output.{c,h}`），secondary 进程单线程 JSONL（`<dir>/file_restore_<时间戳>.jsonl`，64KB 缓冲周期 flush）；终态事件含 file_id/flow_id/路径（JSON 转义，filename 来自网络不可信）/size/integrity_ok，成功事件经 `fr_file_get_md5`/`fr_file_get_sha256`（API 就绪以来首次接入）携带 MD5/SHA256 hex，失败事件按 reason（end/timeout/flow_expire）记录且省略摘要；fr_main.c 三处事件接线（handle_file_end/check_timeouts/handle_flow_expire）+ init/cleanup 生命周期；新配置 `[file_restore] structured_output_dir`（默认空=禁用，与 metadata output_dir 风格一致）；新增测试组 test_fr_output 7 用例 |
+| `c84da62` | **元数据 JSONL 按大小轮转**：通道跟踪已写字节，write 前超阈值先轮转再写（单条超大记录整行落新文件不拆分）；新文件名 `<base>.r<seq>.jsonl`（seq 从 1 起）避免秒级时间戳碰撞，旧文件保留原名与内容；轮转 fopen 失败通道禁用（与写失败处理一致）；轮转在 worker 线程内完成，保持数据面零锁约束；`metadata_output_init` 签名加 rotate_bytes 参数（0=禁用保持现行为），dpi_main.c 读新配置 `[metadata] output_rotate_mb`（默认 0）换算传入；test_metadata_output 追加 3 用例（阈值两级轮转+旧文件内容保留 / rotate=0 行为不变 / 超大单条落新文件）；顺带修正 -Wrestrict 误报（snprintf 目标/源同聚合对象，栈副本隔离） |
+
+验证：WSL 全量 **30/30** 测试组绿（29 + test_fr_output 新组，
+test_metadata_output 13 用例）；ASan 复核 test_fr_output/
+test_metadata_output 无告警。
+
+1.9 节遗留候选至此全部关闭，无新增遗留。
 
 ---
 
@@ -1082,3 +1098,4 @@ max_files = 10
 | 版本 | 日期 | 作者 | 说明 |
 |------|------|------|------|
 | 1.0 | 2026-06-01 | Claude | 初始版本 |
+| 1.10 | 2026-12-01 | GLM | 阶段 8 完成：fr 完成状态结构化输出（fr_output JSONL）、元数据输出按大小轮转（1.10 节） |
