@@ -52,6 +52,21 @@ struct flow_key_v6 {
 } __attribute__((packed));
 
 /* ============================================================================
+ * Custom Protocol IDs
+ * ============================================================================ */
+
+/* Custom protocol IDs (offset from NDPI_LAST_IMPLEMENTED_PROTOCOL).
+ * Defined here (not in a parser module) because metadata extractors
+ * register handlers under these IDs. */
+#define PROTO_CUSTOM_BASE       1000
+#define PROTO_CUSTOM_MYSQL     (PROTO_CUSTOM_BASE + 1)
+#define PROTO_CUSTOM_REDIS     (PROTO_CUSTOM_BASE + 2)
+#define PROTO_CUSTOM_MODBUS    (PROTO_CUSTOM_BASE + 3)
+#define PROTO_CUSTOM_MQTT      (PROTO_CUSTOM_BASE + 4)
+#define PROTO_CUSTOM_POSTGRES  (PROTO_CUSTOM_BASE + 5)
+#define PROTO_CUSTOM_MAX       (PROTO_CUSTOM_BASE + 100)
+
+/* ============================================================================
  * Protocol Types
  * ============================================================================ */
 

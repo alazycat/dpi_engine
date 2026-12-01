@@ -22,7 +22,6 @@
 #include "dpi_ip_types.h"
 #include "dpi_flow_types.h"
 #include "dpi_ipc_types.h"
-#include "dpi_file_types.h"
 #include "metadata/metadata_types.h"
 #include "metadata/meta_ftp.h"
 #include "dpi_errno.h"

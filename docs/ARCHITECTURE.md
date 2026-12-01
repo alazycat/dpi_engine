@@ -63,7 +63,6 @@ dpi_engine/
 │   ├── dpi_ip_types.h             # IP地址类型
 │   ├── dpi_flow_types.h           # 流键与协议类型
 │   ├── dpi_ipc_types.h            # IPC消息类型
-│   └── dpi_file_types.h           # 文件传输类型
 │
 ├── src/                           # 源代码（每个模块一个 meson.build）
 │   ├── apps/                      # 进程入口
@@ -78,17 +77,14 @@ dpi_engine/
 │   │
 │   ├── dpdk/                      # DPDK适配层
 │   │   ├── dpdk_port.c/h          # 端口管理
-│   │   ├── dpdk_mbuf.c/h          # mbuf处理与数据包解析
-│   │   └── dpdk_hash.c/h          # 哈希封装（未接线，perf测试用）
+│   │   └── dpdk_mbuf.c/h          # mbuf处理与数据包解析
 │   │
 │   ├── ipc/                       # 进程间通信
 │   │   ├── ipc_ring.c/h           # DPDK Ring实现
 │   │   └── ipc_msg.c/h            # 消息定义
 │   │
 │   ├── parser/                    # 共享载荷解析层
-│   │   ├── http_parser.c/h        # HTTP响应解析（供文件检测消费）
-│   │   ├── proto_parser.c/h       # 自定义协议解析框架（未接线）
-│   │   └── proto_*.c              # MySQL/Redis/Modbus/MQTT/PostgreSQL解析器
+│   │   └── http_parser.c/h        # HTTP响应解析（供文件检测消费）
 │   │
 │   ├── dpi/                       # nDPI封装与流管理
 │   │   ├── dpi_engine.c/h         # nDPI封装
@@ -719,9 +715,10 @@ path = /var/log/dpi/
 
 ### 9.1 新增协议解析
 
-1. 在 `src/parser/` 添加新协议解析器（实现 `proto_parser_t` 回调）
-2. 注册协议检测回调
-3. 在配置文件启用协议
+1. nDPI 内置协议：升级 nDPI 或启用其内置协议即可被 dpi_engine 识别
+2. 自定义协议元数据：在 `src/metadata/` 参照 `meta_redis.c` 模式添加提取器，
+   通过 `metadata_handler_register()` 注册（协议 ID 见 `include/dpi_flow_types.h`
+   的 `PROTO_CUSTOM_*` 定义）
 
 ### 9.2 多文件还原进程
 

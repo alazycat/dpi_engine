@@ -32,7 +32,6 @@ dpdk_test_sources = [
   'unit/test_meta_mysql.c',
   'unit/test_meta_postgres.c',
   'unit/test_meta_redis.c',
-  'unit/test_proto_parser.c',
   'unit/test_fr_stream.c',
   'unit/test_file_magic.c',
   'unit/test_file_detector.c',

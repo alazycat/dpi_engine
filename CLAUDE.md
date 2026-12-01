@@ -46,7 +46,6 @@ dpi_engine/
 │   ├── dpi_ip_types.h             # IP地址类型
 │   ├── dpi_flow_types.h           # 流键与协议类型
 │   ├── dpi_ipc_types.h            # IPC消息类型
-│   └── dpi_file_types.h           # 文件传输类型
 │
 ├── src/                           # 源代码（每个模块一个 meson.build）
 │   ├── apps/                      # 进程入口
@@ -61,17 +60,14 @@ dpi_engine/
 │   │
 │   ├── dpdk/                      # DPDK适配层
 │   │   ├── dpdk_port.c/h          # 端口初始化与管理
-│   │   ├── dpdk_mbuf.c/h          # mbuf处理
-│   │   └── dpdk_hash.c/h          # 哈希封装（未接线，perf测试用）
+│   │   └── dpdk_mbuf.c/h          # mbuf处理
 │   │
 │   ├── ipc/                       # 进程间通信
 │   │   ├── ipc_ring.c/h           # DPDK Ring实现
 │   │   └── ipc_msg.c/h            # 消息定义
 │   │
 │   ├── parser/                    # 共享载荷解析层
-│   │   ├── http_parser.c/h        # HTTP响应解析（供文件检测消费）
-│   │   ├── proto_parser.c/h       # 自定义协议解析框架（未接线）
-│   │   └── proto_*.c              # MySQL/Redis/Modbus/MQTT/PostgreSQL解析器
+│   │   └── http_parser.c/h        # HTTP响应解析（供文件检测消费）
 │   │
 │   ├── dpi/                       # nDPI封装与流管理
 │   │   ├── dpi_engine.c/h         # nDPI封装
