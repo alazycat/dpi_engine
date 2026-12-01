@@ -4,9 +4,9 @@
 
 | 项目 | 内容 |
 |------|------|
-| 版本 | 1.3 |
+| 版本 | 1.4 |
 | 日期 | 2026-12-01 |
-| 状态 | 阶段 1「主数据面打通」已完成 ✅（见 1.3 节） |
+| 状态 | 阶段 1「主数据面打通」✅（见 1.3 节）；阶段 2「IPv6 全面支持」✅（见 1.4 节） |
 
 ---
 
@@ -65,10 +65,32 @@
 双进程冒烟（primary 4 worker 启动/RSS RETA/优雅退出；secondary attach
 受 WSL 非 root hugepage 限制，IPC 层由测试套件覆盖）。
 
-后续：阶段 2「IPv6 全面支持」（扩展头、分片重组、IPv6 元数据输出），
-阶段 3「输出与协议扩展」。
-| `src/main/dpi_main.c:286` | 文件还原启用检查硬编码 | ✅ 已完成 |
-| `src/dpi/dpi_flow.c:398` | 流方向检测待完善 | ✅ 已完成 |
+后续：阶段 3「输出与协议扩展」。
+
+### 1.4 阶段 2「IPv6 全面支持」完成记录（2026-12-01）
+
+范围经确认收敛为「解析层核心三缺口」（扩展头解析、分片识别+守卫、
+单测补全），分片重组与输出侧增强（DNS 响应 IP、元数据日志五元组、
+`dpi_mbuf_get_type` IPv6 细分）留待阶段 3。提交 `4f9953d`：
+
+| 缺口 | 修复内容 |
+|------|----------|
+| 扩展头不解析 | `parse_ipv6` 遍历扩展头链（hop-by-hop/routing/fragment/AH/dest-opts），修正真实 L4 协议与传输头起始；此前 43/44/51/60 落 default 分支，端口缺失、payload 起点错 |
+| 分片不识别 | fragment 头解析 13 位偏移 + M 标志，32 位 identification 存 `ip_id`（uint16_t→uint32_t）；atomic fragment（offset=0 且 M=0）不算分片；非首分片不再把残片数据当 L4 头解析（IPv4 对称修复），`dpi_process_packet` 非首片守卫自此对 IPv6 生效 |
+| 单测不足 | test_dpdk_mbuf 新增 14 用例：HbH/Routing/多链/AH+TCP、分片首片/非首片/atomic、截断拒绝、链超限（>8）拒绝、ICMPv6、VLAN+IPv6、IPv4 非首片 |
+
+防护与语义：扩展头截断或链超限拒绝整包（不越界读取）；`l3_len`
+统一为含扩展头总长（与 IPv4 含 options 对齐）；TCP/ICMPv6/default
+的 payload claimed 扣除扩展头长度。
+
+验证：WSL 常规构建 25/25 测试组；ASan 复核 test_dpdk_mbuf 无越界
+告警。存量问题（与本次无关，基线复跑确认）：ASan 下
+`test_get_protocol_category_unknown` 段错误，系 nDPI 5.0
+`ndpi_get_proto_category` 对未知协议 ID 越界访问。
+
+已就绪无需改动（阶段 1 及更早完成）：统一地址结构与格式化、
+flow_key/SipHash 哈希、nDPI 检测路径（v6 地址进 flow）、IPC 五元组
+（内嵌完整 `struct flow_key`）、流方向检测。
 
 ---
 
@@ -247,6 +269,17 @@ int main(int argc, char *argv[]) {
 ---
 
 ## 3. 开发项二：IPv6支持
+
+> **实现状态（2026-12-01）✅**：核心数据结构（`dpi_ip_addr`/`flow_key`）、
+> 哈希（SipHash v6 分支）、nDPI 检测路径、IPC 五元组、流方向检测在
+> 阶段 1 及更早已就绪；扩展头解析与分片识别+守卫见 1.4 节（`4f9953d`）。
+> 本节 3.2.2/3.2.4 与实际不符处以 `include/dpi_ip_types.h` 实现为准
+> （哈希在 `src/common/utils.c`，格式化用 `dpi_ip_addr_str`）。
+> 下方 3.2.5 扩展头设计已按「防护+拒绝截断链」实现；3.2.6 的
+> detect_ipv4/ipv6 封装未采用（`dpi_process_packet` 统一路径已覆盖）；
+> 3.2.7 的 `enable_ipv6` 开关未实现（无场景需求）。遗留到阶段 3：
+> 分片重组、DNS AAAA 响应 IP 提取、元数据日志五元组、
+> `dpi_mbuf_get_type` IPv6 细分。
 
 ### 3.1 概述
 
