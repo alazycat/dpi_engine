@@ -38,9 +38,11 @@
 
 /**
  * @brief Skip VLAN tags and return L3 header offset
+ * @param captured_len Captured bytes available after the Ethernet header
  */
 static uint16_t skip_vlan_tags(const struct rte_ether_hdr *eth_hdr,
-                                uint16_t *vlan_id, uint8_t *vlan_count)
+                                uint16_t *vlan_id, uint8_t *vlan_count,
+                                uint16_t captured_len)
 {
     uint16_t eth_type = rte_be_to_cpu_16(eth_hdr->ether_type);
     const uint8_t *ptr = (const uint8_t *)eth_hdr;
@@ -49,8 +51,9 @@ static uint16_t skip_vlan_tags(const struct rte_ether_hdr *eth_hdr,
     uint8_t count = 0;
 
     /* Handle stacked VLAN tags (Q-in-Q) */
-    while (eth_type == RTE_ETHER_TYPE_VLAN ||
-           eth_type == RTE_ETHER_TYPE_QINQ) {
+    while ((eth_type == RTE_ETHER_TYPE_VLAN ||
+            eth_type == RTE_ETHER_TYPE_QINQ) &&
+           offset + VLAN_HEADER_LEN <= captured_len) {
         const struct rte_vlan_hdr *vlan_hdr;
         vlan_hdr = (const struct rte_vlan_hdr *)(ptr + offset);
 
@@ -73,6 +76,32 @@ static uint16_t skip_vlan_tags(const struct rte_ether_hdr *eth_hdr,
     }
 
     return offset;
+}
+
+/**
+ * @brief Get inner EtherType after skipping VLAN tags
+ * @param captured_len Captured bytes available after the Ethernet header
+ */
+static uint16_t inner_eth_type(const struct rte_ether_hdr *eth_hdr,
+                               uint16_t captured_len)
+{
+    uint16_t eth_type = rte_be_to_cpu_16(eth_hdr->ether_type);
+    const uint8_t *ptr = (const uint8_t *)eth_hdr;
+    uint16_t offset = ETH_HEADER_LEN;
+    uint8_t count = 0;
+
+    while ((eth_type == RTE_ETHER_TYPE_VLAN ||
+            eth_type == RTE_ETHER_TYPE_QINQ) &&
+           offset + VLAN_HEADER_LEN <= captured_len && count < 2) {
+        const struct rte_vlan_hdr *vlan_hdr;
+
+        vlan_hdr = (const struct rte_vlan_hdr *)(ptr + offset);
+        eth_type = rte_be_to_cpu_16(vlan_hdr->eth_proto);
+        offset += VLAN_HEADER_LEN;
+        count++;
+    }
+
+    return eth_type;
 }
 
 /**
@@ -150,11 +179,21 @@ static int parse_ipv4(const struct rte_mbuf *mbuf, uint16_t l3_offset,
         info->tcp_flags = tcp_hdr->tcp_flags;
         info->pkt_type = DPI_PKT_IPV4_TCP;
 
-        /* Calculate payload */
+        /* Calculate payload length, clamped to captured data: the claimed
+         * length from IP total_length may lie (oversized) or underflow
+         * (truncated headers), so never trust it past pkt_len. */
         if (l4_offset + tcp_hdr_len <= pkt_len) {
-            info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
-                                                      l4_offset + tcp_hdr_len);
-            info->payload_len = info->l3_total_len - ip_hdr_len - tcp_hdr_len;
+            uint32_t claimed;
+            uint16_t avail = pkt_len - (l4_offset + tcp_hdr_len);
+
+            claimed = (info->l3_total_len > (uint16_t)(ip_hdr_len + tcp_hdr_len))
+                          ? (uint32_t)(info->l3_total_len - ip_hdr_len - tcp_hdr_len)
+                          : 0;
+            info->payload_len = (claimed < avail) ? claimed : avail;
+            if (info->payload_len > 0) {
+                info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
+                                                          l4_offset + tcp_hdr_len);
+            }
         }
         break;
     }
@@ -175,10 +214,19 @@ static int parse_ipv4(const struct rte_mbuf *mbuf, uint16_t l3_offset,
         info->l4_len = UDP_HEADER_LEN;
         info->pkt_type = DPI_PKT_IPV4_UDP;
 
-        /* Calculate payload */
-        info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
-                                                 l4_offset + UDP_HEADER_LEN);
-        info->payload_len = rte_be_to_cpu_16(udp_hdr->dgram_len) - UDP_HEADER_LEN;
+        /* Calculate payload length, clamped to captured data; dgram_len
+         * may be smaller than the UDP header (malformed packet). */
+        {
+            uint32_t claimed = rte_be_to_cpu_16(udp_hdr->dgram_len);
+            uint16_t avail = pkt_len - (l4_offset + UDP_HEADER_LEN);
+
+            claimed = (claimed > UDP_HEADER_LEN) ? (claimed - UDP_HEADER_LEN) : 0;
+            info->payload_len = (claimed < avail) ? claimed : avail;
+            if (info->payload_len > 0) {
+                info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
+                                                          l4_offset + UDP_HEADER_LEN);
+            }
+        }
         break;
     }
 
@@ -255,10 +303,17 @@ static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
         info->tcp_flags = tcp_hdr->tcp_flags;
         info->pkt_type = DPI_PKT_IPV6_TCP;
 
+        /* Calculate payload length, clamped to captured data */
         if (l4_offset + tcp_hdr_len <= pkt_len) {
-            info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
-                                                      l4_offset + tcp_hdr_len);
-            info->payload_len = rte_be_to_cpu_16(ip6_hdr->payload_len) - tcp_hdr_len;
+            uint32_t claimed = rte_be_to_cpu_16(ip6_hdr->payload_len);
+            uint16_t avail = pkt_len - (l4_offset + tcp_hdr_len);
+
+            claimed = (claimed > tcp_hdr_len) ? (claimed - tcp_hdr_len) : 0;
+            info->payload_len = (claimed < avail) ? claimed : avail;
+            if (info->payload_len > 0) {
+                info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
+                                                          l4_offset + tcp_hdr_len);
+            }
         }
         break;
     }
@@ -280,9 +335,18 @@ static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
         info->l4_len = UDP_HEADER_LEN;
         info->pkt_type = DPI_PKT_IPV6_UDP;
 
-        info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
-                                                 l4_offset + UDP_HEADER_LEN);
-        info->payload_len = rte_be_to_cpu_16(udp_hdr->dgram_len) - UDP_HEADER_LEN;
+        /* Calculate payload length, clamped to captured data */
+        {
+            uint32_t claimed = rte_be_to_cpu_16(udp_hdr->dgram_len);
+            uint16_t avail = pkt_len - (l4_offset + UDP_HEADER_LEN);
+
+            claimed = (claimed > UDP_HEADER_LEN) ? (claimed - UDP_HEADER_LEN) : 0;
+            info->payload_len = (claimed < avail) ? claimed : avail;
+            if (info->payload_len > 0) {
+                info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
+                                                          l4_offset + UDP_HEADER_LEN);
+            }
+        }
         break;
     }
 
@@ -321,6 +385,12 @@ int dpi_mbuf_parse(const struct rte_mbuf *mbuf, struct dpi_pkt_info *info)
     memset(info, 0, sizeof(*info));
     info->pkt_len = rte_pktmbuf_pkt_len(mbuf);
 
+    /* Parsing reads headers from the first segment only; chained mbufs
+     * (jumbo frames) are rejected until linearization support is added. */
+    if (mbuf->nb_segs > 1) {
+        return -DPI_E_DPDK_MBUF;
+    }
+
     /* Get Ethernet header */
     eth_hdr = dpi_mbuf_eth_hdr(mbuf);
     if (eth_hdr == NULL) {
@@ -330,21 +400,9 @@ int dpi_mbuf_parse(const struct rte_mbuf *mbuf, struct dpi_pkt_info *info)
     info->eth_hdr = eth_hdr;
 
     /* Skip VLAN tags and get L3 offset */
-    l3_offset = skip_vlan_tags(eth_hdr, &info->vlan_id, &info->vlan_count);
-    eth_type = rte_be_to_cpu_16(eth_hdr->ether_type);
-
-    /* Handle stacked VLAN - need to get the inner eth_type */
-    if (info->vlan_count > 0) {
-        const uint8_t *ptr = (const uint8_t *)eth_hdr;
-        const struct rte_vlan_hdr *vlan_hdr;
-        vlan_hdr = (const struct rte_vlan_hdr *)(ptr + ETH_HEADER_LEN);
-        eth_type = rte_be_to_cpu_16(vlan_hdr->eth_proto);
-
-        if (info->vlan_count > 1) {
-            vlan_hdr = (const struct rte_vlan_hdr *)(ptr + ETH_HEADER_LEN + VLAN_HEADER_LEN);
-            eth_type = rte_be_to_cpu_16(vlan_hdr->eth_proto);
-        }
-    }
+    l3_offset = skip_vlan_tags(eth_hdr, &info->vlan_id, &info->vlan_count,
+                               rte_pktmbuf_data_len(mbuf));
+    eth_type = inner_eth_type(eth_hdr, rte_pktmbuf_data_len(mbuf));
 
     info->eth_type = eth_type;
 
@@ -385,97 +443,26 @@ int dpi_mbuf_parse(const struct rte_mbuf *mbuf, struct dpi_pkt_info *info)
 
 int dpi_mbuf_get_flow_key(const struct rte_mbuf *mbuf, struct flow_key *key)
 {
-    const struct rte_ether_hdr *eth_hdr;
-    const void *l4_hdr;
-    uint16_t l3_offset;
-    uint16_t eth_type;
-    uint16_t vlan_id;
-    uint8_t vlan_count;
-    uint8_t l3_proto;
+    struct dpi_pkt_info info;
+    int ret;
 
     if (mbuf == NULL || key == NULL) {
         return -DPI_EINVAL;
     }
 
-    memset(key, 0, sizeof(*key));
+    /* Reuse the full parser so flow-key extraction benefits from the
+     * same bounds checks as dpi_mbuf_parse. */
+    ret = dpi_mbuf_parse(mbuf, &info);
+    if (ret != DPI_SUCCESS) {
+        return ret;
+    }
 
-    /* Get Ethernet header */
-    eth_hdr = dpi_mbuf_eth_hdr(mbuf);
-    if (eth_hdr == NULL) {
+    /* Non-IP packets (ARP, unknown) have no flow key */
+    if (info.l3_proto == 0) {
         return -DPI_E_DPDK_MBUF;
     }
 
-    /* Skip VLAN tags */
-    l3_offset = skip_vlan_tags(eth_hdr, &vlan_id, &vlan_count);
-    key->vlan_id = vlan_id;
-
-    eth_type = rte_be_to_cpu_16(eth_hdr->ether_type);
-
-    /* Handle stacked VLAN */
-    if (vlan_count > 0) {
-        const uint8_t *ptr = (const uint8_t *)eth_hdr;
-        const struct rte_vlan_hdr *vlan_hdr;
-        vlan_hdr = (const struct rte_vlan_hdr *)(ptr + ETH_HEADER_LEN);
-        eth_type = rte_be_to_cpu_16(vlan_hdr->eth_proto);
-
-        if (vlan_count > 1) {
-            vlan_hdr = (const struct rte_vlan_hdr *)(ptr + ETH_HEADER_LEN + VLAN_HEADER_LEN);
-            eth_type = rte_be_to_cpu_16(vlan_hdr->eth_proto);
-        }
-    }
-
-    /* Handle IPv4 */
-    if (eth_type == RTE_ETHER_TYPE_IPV4) {
-        const struct rte_ipv4_hdr *ip_hdr;
-
-        ip_hdr = rte_pktmbuf_mtod_offset(mbuf, const struct rte_ipv4_hdr *, l3_offset);
-        if (ip_hdr == NULL) {
-            return -DPI_E_DPDK_MBUF;
-        }
-
-        dpi_ip_addr_set_v4(&key->src_ip, ip_hdr->src_addr);
-        dpi_ip_addr_set_v4(&key->dst_ip, ip_hdr->dst_addr);
-        key->protocol = ip_hdr->next_proto_id;
-        l3_proto = 4;
-
-        /* Get L4 ports */
-        if (ip_hdr->next_proto_id == IPPROTO_TCP ||
-            ip_hdr->next_proto_id == IPPROTO_UDP) {
-            uint16_t ip_hdr_len = (ip_hdr->version_ihl & 0x0F) * 4;
-            l4_hdr = rte_pktmbuf_mtod_offset(mbuf, const void *, l3_offset + ip_hdr_len);
-            if (l4_hdr != NULL) {
-                key->src_port = *(const uint16_t *)l4_hdr;
-                key->dst_port = *(const uint16_t *)((const uint16_t *)l4_hdr + 1);
-            }
-        }
-    }
-    /* Handle IPv6 */
-    else if (eth_type == RTE_ETHER_TYPE_IPV6) {
-        const struct rte_ipv6_hdr *ip6_hdr;
-
-        ip6_hdr = rte_pktmbuf_mtod_offset(mbuf, const struct rte_ipv6_hdr *, l3_offset);
-        if (ip6_hdr == NULL) {
-            return -DPI_E_DPDK_MBUF;
-        }
-
-        dpi_ip_addr_set_v6(&key->src_ip, ip6_hdr->src_addr.a);
-        dpi_ip_addr_set_v6(&key->dst_ip, ip6_hdr->dst_addr.a);
-        key->protocol = ip6_hdr->proto;
-        l3_proto = 6;
-
-        /* Get L4 ports */
-        if (ip6_hdr->proto == IPPROTO_TCP ||
-            ip6_hdr->proto == IPPROTO_UDP) {
-            l4_hdr = rte_pktmbuf_mtod_offset(mbuf, const void *, l3_offset + IPV6_HEADER_LEN);
-            if (l4_hdr != NULL) {
-                key->src_port = *(const uint16_t *)l4_hdr;
-                key->dst_port = *(const uint16_t *)((const uint16_t *)l4_hdr + 1);
-            }
-        }
-    }
-    else {
-        return -DPI_E_DPDK_MBUF;
-    }
+    *key = info.key;
 
     return DPI_SUCCESS;
 }
@@ -508,8 +495,8 @@ int dpi_mbuf_get_payload(const struct rte_mbuf *mbuf,
 enum dpi_pkt_type dpi_mbuf_get_type(const struct rte_mbuf *mbuf)
 {
     const struct rte_ether_hdr *eth_hdr;
+    uint16_t l3_offset;
     uint16_t eth_type;
-    uint8_t vlan_count;
 
     if (mbuf == NULL) {
         return DPI_PKT_UNKNOWN;
@@ -520,42 +507,20 @@ enum dpi_pkt_type dpi_mbuf_get_type(const struct rte_mbuf *mbuf)
         return DPI_PKT_UNKNOWN;
     }
 
-    eth_type = rte_be_to_cpu_16(eth_hdr->ether_type);
-
-    /* Skip VLAN */
-    if (eth_type == RTE_ETHER_TYPE_VLAN || eth_type == RTE_ETHER_TYPE_QINQ) {
-        vlan_count = 1;
-        const uint8_t *ptr = (const uint8_t *)eth_hdr;
-        const struct rte_vlan_hdr *vlan_hdr;
-
-        vlan_hdr = (const struct rte_vlan_hdr *)(ptr + ETH_HEADER_LEN);
-        eth_type = rte_be_to_cpu_16(vlan_hdr->eth_proto);
-
-        if (eth_type == RTE_ETHER_TYPE_VLAN || eth_type == RTE_ETHER_TYPE_QINQ) {
-            vlan_hdr = (const struct rte_vlan_hdr *)(ptr + ETH_HEADER_LEN + VLAN_HEADER_LEN);
-            eth_type = rte_be_to_cpu_16(vlan_hdr->eth_proto);
-        }
-    }
+    l3_offset = skip_vlan_tags(eth_hdr, NULL, NULL,
+                               rte_pktmbuf_data_len(mbuf));
+    eth_type = inner_eth_type(eth_hdr, rte_pktmbuf_data_len(mbuf));
 
     if (eth_type == RTE_ETHER_TYPE_IPV4) {
         const struct rte_ipv4_hdr *ip_hdr;
-        uint16_t l3_offset = ETH_HEADER_LEN;
 
-        /* Adjust for VLAN if present */
-        /* Note: This is a simplification - should use skip_vlan_tags */
-        ip_hdr = rte_pktmbuf_mtod_offset(mbuf, const struct rte_ipv4_hdr *, l3_offset);
-        if (ip_hdr == NULL) {
+        if (l3_offset + IPV4_HEADER_MIN > rte_pktmbuf_data_len(mbuf)) {
             return DPI_PKT_UNKNOWN;
         }
 
-        /* Quick check if VLAN was actually present */
+        ip_hdr = rte_pktmbuf_mtod_offset(mbuf, const struct rte_ipv4_hdr *, l3_offset);
         if ((ip_hdr->version_ihl >> 4) != 4) {
-            /* Not IPv4, might have VLAN tag */
-            l3_offset += VLAN_HEADER_LEN;
-            ip_hdr = rte_pktmbuf_mtod_offset(mbuf, const struct rte_ipv4_hdr *, l3_offset);
-            if (ip_hdr == NULL || (ip_hdr->version_ihl >> 4) != 4) {
-                return DPI_PKT_UNKNOWN;
-            }
+            return DPI_PKT_UNKNOWN;
         }
 
         switch (ip_hdr->next_proto_id) {
@@ -618,7 +583,8 @@ const struct rte_ipv4_hdr *dpi_mbuf_ipv4_hdr(const struct rte_mbuf *mbuf,
         return NULL;
     }
 
-    l3_offset = skip_vlan_tags(eth_hdr, &vid, &vlan_count);
+    l3_offset = skip_vlan_tags(eth_hdr, &vid, &vlan_count,
+                               rte_pktmbuf_data_len(mbuf));
 
     if (vlan_len != NULL) {
         *vlan_len = l3_offset - ETH_HEADER_LEN;
@@ -668,7 +634,8 @@ const struct rte_ipv6_hdr *dpi_mbuf_ipv6_hdr(const struct rte_mbuf *mbuf,
         return NULL;
     }
 
-    l3_offset = skip_vlan_tags(eth_hdr, &vid, &vlan_count);
+    l3_offset = skip_vlan_tags(eth_hdr, &vid, &vlan_count,
+                               rte_pktmbuf_data_len(mbuf));
 
     if (vlan_len != NULL) {
         *vlan_len = l3_offset - ETH_HEADER_LEN;
