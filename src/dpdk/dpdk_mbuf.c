@@ -155,6 +155,8 @@ static int parse_ipv4(const struct rte_mbuf *mbuf, uint16_t l3_offset,
                         (frag_off & RTE_IPV4_HDR_MF_FLAG) != 0;
     info->is_first_fragment = info->is_fragment &&
                                (frag_off & RTE_IPV4_HDR_OFFSET_MASK) == 0;
+    info->frag_offset = (uint16_t)((frag_off & RTE_IPV4_HDR_OFFSET_MASK) << 3);
+    info->frag_more = (frag_off & RTE_IPV4_HDR_MF_FLAG) != 0;
 
     /* Parse L4 */
     l4_offset = l3_offset + ip_hdr_len;
@@ -351,6 +353,8 @@ static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
 
     info->is_fragment = false;
     info->is_first_fragment = false;
+    info->frag_offset = 0;
+    info->frag_more = false;
 
     /* Walk the extension-header chain to locate the real L4 protocol and
      * the start of the transport header. All extension headers except the
@@ -405,6 +409,8 @@ static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
             info->ip_id = frag_id;
             info->is_fragment = frag_off_units > 0 || frag_more;
             info->is_first_fragment = info->is_fragment && frag_off_units == 0;
+            info->frag_offset = (uint16_t)(frag_off_units << 3);
+            info->frag_more = frag_more;
         }
 
         ext_len = (uint16_t)(ext_total - IPV6_HEADER_LEN);

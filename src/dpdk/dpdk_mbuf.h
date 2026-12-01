@@ -92,6 +92,8 @@ struct dpi_pkt_info {
     uint32_t pkt_len;                       /**< Total packet length */
     bool is_fragment;                       /**< IP fragment flag */
     bool is_first_fragment;                 /**< First fragment flag */
+    uint16_t frag_offset;                   /**< Fragment payload offset in bytes (0 if not fragment) */
+    bool frag_more;                         /**< More-fragments flag (M) */
 };
 
 typedef struct dpi_pkt_info dpi_pkt_info_t;
