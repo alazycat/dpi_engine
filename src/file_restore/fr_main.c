@@ -37,9 +37,6 @@
 /** Maximum concurrent files being processed */
 #define MAX_ACTIVE_FILES    DPI_FILE_MAX_CONCURRENT
 
-/** Local message ID counter for responses */
-static uint64_t s_next_msg_id = 1;
-
 /**
  * @brief Active file entry
  */
@@ -63,7 +60,7 @@ struct fr_internal_ctx {
     dpi_hash_t *file_hash;      /**< file_id -> active_file index */
     dpi_hash_t *flow_hash;      /**< flow_id -> active_file index */
 
-    ipc_ctx_t *ipc;
+    ipc_multi_ctx_t *ipc;
     char output_dir[256];
 
     /* Statistics */
@@ -282,7 +279,6 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
                             struct ipc_msg_file_end *msg)
 {
     struct active_file *entry;
-    struct ipc_msg_file_complete response;
     int ret;
     const char *filepath;
     uint32_t file_size;
@@ -318,20 +314,15 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
     filepath = fr_file_path(entry->file_ctx);
     file_size = fr_file_size(entry->file_ctx);
 
-    /* Send completion response */
-    ipc_msg_file_complete_init(&response,
-                                s_next_msg_id++,
-                                entry->flow_id,
-                                msg->file_id,
-                                filepath ? filepath : "",
-                                file_size,
-                                success,
-                                integrity_ok);
+    LOG_INFO("File complete: file_id=%lu flow_id=%lu path=%s size=%u "
+             "success=%u integrity=%u",
+             msg->file_id, entry->flow_id,
+             filepath ? filepath : "", file_size, success, integrity_ok);
 
-    ret = ipc_ring_send(ctx->ipc, &response.hdr, 1000);
-    if (ret != DPI_SUCCESS) {
-        LOG_WARN("Failed to send completion response: %s", dpi_strerror(ret));
-    }
+    /* Note: no FILE_COMPLETE response is sent back — the worker rings are
+     * single-consumer and belong to the file restore process. Completion
+     * reporting (logging/output channels) is handled here and will be
+     * extended in phase 3. */
 
     /* Update statistics */
     if (success) {
@@ -393,7 +384,6 @@ static void check_timeouts(struct fr_internal_ctx *ctx)
     uint32_t i;
     time_t now;
     struct active_file *entry;
-    struct ipc_msg_file_complete response;
 
     now = time(NULL);
 
@@ -407,17 +397,11 @@ static void check_timeouts(struct fr_internal_ctx *ctx)
         if (entry->last_activity + entry->timeout < now) {
             LOG_WARN("File transfer timeout: file_id=%lu", entry->file_id);
 
-            /* Send failure response */
-            ipc_msg_file_complete_init(&response,
-                                        s_next_msg_id++,
-                                        entry->flow_id,
-                                        entry->file_id,
-                                        "",
-                                        fr_file_size(entry->file_ctx),
-                                        0,  /* success=0 */
-                                        0); /* integrity_ok=0 */
+            LOG_INFO("File failed (timeout): file_id=%lu size=%u",
+                     entry->file_id, fr_file_size(entry->file_ctx));
 
-            ipc_ring_send(ctx->ipc, &response.hdr, 1000);
+            /* No FILE_COMPLETE response: worker rings are consumed only
+             * here (see handle_file_end note). */
 
             ctx->files_failed++;
             free_file_entry(ctx, entry);
@@ -554,8 +538,8 @@ int fr_process_step(fr_process_ctx_t *ctx, uint32_t timeout_ms)
 
     internal = (struct fr_internal_ctx *)ctx->files_table;
 
-    /* Check for messages from primary */
-    ret = ipc_ring_recv(internal->ipc, hdr, timeout_ms);
+    /* Check for messages from primary: poll all worker rings */
+    ret = ipc_multi_ring_recv_any(internal->ipc, hdr, timeout_ms);
 
     if (ret == DPI_SUCCESS) {
         /* Process message based on type */

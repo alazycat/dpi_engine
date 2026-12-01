@@ -40,6 +40,9 @@ static volatile sig_atomic_t g_stats_request = 0;
 /** Process start time */
 static time_t g_start_time;
 
+/** Maximum concurrent files being processed */
+#define DEFAULT_NUM_WORKERS 4
+
 /* ============================================================================
  * Application Configuration
  * ============================================================================ */
@@ -51,6 +54,7 @@ static struct {
     log_level_t log_level;
     uint32_t connect_timeout;
     uint32_t stats_interval;
+    uint32_t num_workers;
     bool verbose;
     bool quiet;
 } g_app_config = {
@@ -60,6 +64,7 @@ static struct {
     .log_level = LOG_LEVEL_INFO,
     .connect_timeout = 10,
     .stats_interval = 60,
+    .num_workers = DEFAULT_NUM_WORKERS,
     .verbose = false,
     .quiet = false,
 };
@@ -101,6 +106,9 @@ static void print_usage(const char *prog)
     printf("  -l, --log-path <path>    Log file path\n");
     printf("  -t, --timeout <sec>      Ring connection timeout (default: %u)\n",
            g_app_config.connect_timeout);
+    printf("  -n, --num-workers <N>    Worker rings to consume (must match\n"
+           "                           primary, default: %u)\n",
+           g_app_config.num_workers);
     printf("  -v, --verbose            Enable debug logging\n");
     printf("  -q, --quiet              Only show errors\n");
     printf("  --version                Show version\n");
@@ -120,6 +128,7 @@ static int parse_args(int argc, char **argv)
         {"output",    required_argument, 0, 'o'},
         {"log-path",  required_argument, 0, 'l'},
         {"timeout",   required_argument, 0, 't'},
+        {"num-workers", required_argument, 0, 'n'},
         {"verbose",   no_argument,       0, 'v'},
         {"quiet",     no_argument,       0, 'q'},
         {"version",   no_argument,       0,  1 },
@@ -129,7 +138,7 @@ static int parse_args(int argc, char **argv)
     int opt;
     int option_index = 0;
 
-    while ((opt = getopt_long(argc, argv, "c:o:l:t:vqh",
+    while ((opt = getopt_long(argc, argv, "c:o:l:t:n:vqh",
                               long_options, &option_index)) != -1) {
         switch (opt) {
         case 'c':
@@ -149,6 +158,15 @@ static int parse_args(int argc, char **argv)
             if (g_app_config.connect_timeout < 1 ||
                 g_app_config.connect_timeout > 60) {
                 fprintf(stderr, "Invalid timeout: %s (1-60 seconds)\n", optarg);
+                return -DPI_EINVAL;
+            }
+            break;
+        case 'n':
+            g_app_config.num_workers = (uint32_t)atoi(optarg);
+            if (g_app_config.num_workers < 1 ||
+                g_app_config.num_workers > IPC_MAX_WORKERS) {
+                fprintf(stderr, "Invalid num-workers: %s (1-%u)\n",
+                        optarg, IPC_MAX_WORKERS);
                 return -DPI_EINVAL;
             }
             break;
@@ -223,6 +241,13 @@ static int load_config(void)
             g_app_config.connect_timeout = uint_val;
         }
 
+        /* Worker ring count (must match primary's worker count) */
+        uint_val = config_get_uint("file_restore", "num_workers",
+                                    g_app_config.num_workers);
+        if (uint_val >= 1 && uint_val <= IPC_MAX_WORKERS) {
+            g_app_config.num_workers = uint_val;
+        }
+
         /* Stats interval */
         uint_val = config_get_uint("file_restore", "stats_interval",
                                     g_app_config.stats_interval);
@@ -274,24 +299,22 @@ static int setup_output_dir(void)
  * IPC Ring Connection with Timeout
  * ============================================================================ */
 
-static int connect_ipc_with_timeout(ipc_ctx_t **ipc_ctx)
+static int connect_ipc_with_timeout(ipc_multi_ctx_t **ipc_ctx)
 {
-    ipc_ring_config_legacy_t ipc_config = {
-        .request_ring_name = "dpi_file_request",
-        .response_ring_name = "dpi_file_response",
-        .request_ring_size = DPI_IPC_RING_SIZE,
-        .response_ring_size = DPI_IPC_RING_SIZE,
+    ipc_ring_config_t ipc_config = {
+        .num_workers = g_app_config.num_workers,
+        .ring_size = DPI_IPC_RING_SIZE,
         .socket_id = -1,
     };
     int ret;
     uint32_t retry_count = 0;
     uint32_t max_retries = g_app_config.connect_timeout;
 
-    LOG_INFO("Connecting to IPC rings (timeout: %us)...",
-             g_app_config.connect_timeout);
+    LOG_INFO("Connecting to %u worker IPC rings (timeout: %us)...",
+             g_app_config.num_workers, g_app_config.connect_timeout);
 
     while (retry_count < max_retries) {
-        ret = ipc_ring_init_secondary(&ipc_config, ipc_ctx);
+        ret = ipc_multi_ring_init_secondary(&ipc_config, ipc_ctx);
         if (ret == DPI_SUCCESS) {
             LOG_INFO("IPC connected successfully");
             return DPI_SUCCESS;
@@ -344,7 +367,7 @@ static void output_stats(fr_process_ctx_t *ctx)
 int main(int argc, char **argv)
 {
     int ret;
-    ipc_ctx_t *ipc_ctx = NULL;
+    ipc_multi_ctx_t *ipc_ctx = NULL;
     fr_process_ctx_t fr_ctx;
     log_config_t log_config;
     time_t last_stats_time;
@@ -447,7 +470,7 @@ int main(int argc, char **argv)
     ret = fr_process_init(&fr_ctx);
     if (ret != DPI_SUCCESS) {
         LOG_ERROR("Failed to initialize file restore: %s", dpi_strerror(ret));
-        ipc_ring_cleanup(ipc_ctx);
+        ipc_multi_ring_cleanup(ipc_ctx);
         log_cleanup();
         config_cleanup();
         rte_eal_cleanup();
@@ -487,7 +510,7 @@ int main(int argc, char **argv)
 
     output_stats(&fr_ctx);
     fr_process_cleanup(&fr_ctx);
-    ipc_ring_cleanup(ipc_ctx);
+    ipc_multi_ring_cleanup(ipc_ctx);
     config_cleanup();
     log_cleanup();
     rte_eal_cleanup();
