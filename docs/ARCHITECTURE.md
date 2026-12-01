@@ -409,17 +409,37 @@ void file_restore_main_loop(struct fr_process_ctx *ctx) {
 
 ### 4.5 进程间通信模块 (`src/ipc/`)
 
-#### 4.5.1 通信架构
+#### 4.5.1 通信架构（现行实现）
 
 ```
-┌────────────────────┐                    ┌────────────────────┐
-│                    │  request_ring      │                    │
-│   DPI主进程        │ ─────────────────► │  文件还原进程       │
-│   (Primary)        │                    │  (Secondary)       │
-│                    │ ◄───────────────── │                    │
-│                    │  response_ring     │                    │
-└────────────────────┘                    └────────────────────┘
+┌──────────────────────────┐          ┌──────────────────────────┐
+│   DPI主进程 (Primary)     │          │  文件还原进程 (Secondary) │
+│                          │          │                          │
+│  worker0 ──► dpi_req_ring_0 ──┐     │                          │
+│  worker1 ──► dpi_req_ring_1 ──┼───► │ ipc_multi_ring_recv_any  │
+│  worker2 ──► dpi_req_ring_2 ──┤     │ （轮询消费全部 worker ring）│
+│  workerN ──► dpi_req_ring_N ──┘     │                          │
+│                          │          │  单消费者：FILE_START/    │
+│  dpi_ipc_msg_pool        │          │  DATA/END/FLOW_EXPIRE    │
+│  （64KB/对象，SPSC ring  │          │                          │
+│   存放池对象指针）        │          │  无响应通道：完成状态由    │
+│                          │          │  本进程记录/输出          │
+└──────────────────────────┘          └──────────────────────────┘
 ```
+
+要点（Phase 1 数据面打通后的语义，见 `src/ipc/ipc_ring.c`）：
+
+- **每个 worker 一条 SPSC ring**：生产者是 worker lcore（发送时用
+  `worker_id` 选择自己的 ring，不是 `rte_lcore_id()`——lcore 编号可能
+  超过分片数）；消费者是文件还原进程（单线程轮询全部 ring）。
+- **消息生命周期**：ring 中存放的是共享消息池对象的指针。
+  `ipc_ring_send()` 把调用方消息（可为栈上消息）复制进池对象后入队，
+  队满/超时/非法长度时归还对象；`ipc_ring_recv()`/
+  `ipc_multi_ring_recv_any()` 把消息复制到调用方缓冲（须能容纳
+  `DPI_IPC_MAX_MSG_SIZE` 字节）后归还池对象。池无 per-lcore cache
+  （跨进程安全），对象耗尽表现为发送侧超时（背压）。
+- **FILE_COMPLETE 响应已移除**：worker ring 是单消费者且属于文件
+  还原进程，完成状态在本进程记录/输出（阶段 3 扩展输出通道）。
 
 #### 4.5.2 消息格式
 

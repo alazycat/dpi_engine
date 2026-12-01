@@ -4,9 +4,9 @@
 
 | 项目 | 内容 |
 |------|------|
-| 版本 | 1.2 |
-| 日期 | 2026-06-01 |
-| 状态 | 所有开发项已完成 ✅ |
+| 版本 | 1.3 |
+| 日期 | 2026-12-01 |
+| 状态 | 阶段 1「主数据面打通」已完成 ✅（见 1.3 节） |
 
 ---
 
@@ -42,12 +42,44 @@
 |------|------|------|
 | `src/ipc/ipc_msg.c:137` | 文件完整性验证（MD5/SHA256） | ✅ 已完成 |
 | `src/file_restore/fr_file.c:367` | 同上 | ✅ 已完成 |
+
+### 1.3 阶段 1「主数据面打通」完成记录（2026-12-01）
+
+此前「完成度 100%」的自评与实际不符：收发链路、协议检测、元数据、
+文件还原 IPC 均存在断点。阶段 1 按低风险顺序逐模块修复（每步带单测，
+共 9 个提交，`f6eb5ac..3b481c1`，25/25 测试组通过）：
+
+| 提交 | 内容 |
+|------|------|
+| `f6eb5ac` | dpdk_mbuf 解析加固：payload 长度按 claimed/captured 钳制、多段 mbuf 拒绝、VLAN 截断防护、flow_key 复用统一解析 |
+| `829912f` | **关键修复**：nDPI 检测从未生效——`ndpi_detection_process_packet` 需要传入 L3 起始（IP 头）而非 L4 payload；`dpi_process_packet`/`flow_key_from_packet` 重写为复用统一解析（VLAN/IPv6/边界/下溢） |
+| `9136699` | shard/IPC ring 按 worker_id 选择（原 `rte_lcore_id()` 直接下标在 lcore≥shards 时全量丢包）；file_detector 按 worker_id 发送 |
+| `b7503fe` | IPC 生命周期重构：send 复制进池对象、recv 后归还（原实现入队栈地址/已 free 指针且从不归还）；池去掉 SP/SC 标志与 per-lcore cache，尺寸收敛（16×256 对象） |
+| `cb0389f` | 删除 primary 内嵌 file_restore_loop（未初始化指针 + 与 Secondary 争抢消息）；启动校验 worker lcore 数 |
+| `09d0ea8` | 元数据提取接入数据面（检测成功→挂接 handler→逐包喂增量→extract 成功后 LOG JSON；此前 handler 从未被调用）；`metadata_handlers_init` 先于流表创建 |
+| `14c2ffa` | 流超时回调（中断传输 + 发 FLOW_EXPIRE，此前静默删除）；FILE_START 携带真实五元组（此前全零） |
+| `b492609` | file_restore_main 切 multi-ring 消费全部 worker ring（此前只消费 ring 0）；移除无人消费的 FILE_COMPLETE 响应 |
+| `3b481c1` | IPC 生命周期测试套件（往返/超时/轮转/6000 消息泄漏检测）；file_restore_main EAL 参数边界修复 |
+
+验证：WSL 25/25 测试组（含 test_ipc_ring、ASan 复核）；`net_null0`
+双进程冒烟（primary 4 worker 启动/RSS RETA/优雅退出；secondary attach
+受 WSL 非 root hugepage 限制，IPC 层由测试套件覆盖）。
+
+后续：阶段 2「IPv6 全面支持」（扩展头、分片重组、IPv6 元数据输出），
+阶段 3「输出与协议扩展」。
 | `src/main/dpi_main.c:286` | 文件还原启用检查硬编码 | ✅ 已完成 |
 | `src/dpi/dpi_flow.c:398` | 流方向检测待完善 | ✅ 已完成 |
 
 ---
 
 ## 2. 开发项一：file_restore_main.c
+
+> **实现状态（2026-12-01）✅**：入口已实现并完成 Phase 1 打通——
+> `ipc_multi_ring_init_secondary` 连接全部 worker ring（`-n/--num-workers`
+> 需与 Primary worker 数一致，默认 4）、`fr_process_step` 经
+> `ipc_multi_ring_recv_any` 轮询消费（64KB 平坦缓冲按类型分发）、
+> FILE_COMPLETE 响应通道移除（单消费者 ring 属 Secondary）。
+> 下方 2.2–2.5 为当时的设计记录，实际实现与设计的差异以上述为准。
 
 ### 2.1 概述
 
