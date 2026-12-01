@@ -226,11 +226,13 @@ int flow_table_delete(flow_table_t *table,
  * channels come in phase 3. */
 static void flow_entry_extract_metadata(struct dpi_flow_entry *entry,
                                          struct rte_mbuf *mbuf,
+                                         const struct flow_key *key,
                                          bool is_from_client)
 {
     struct dpi_pkt_info info;
     metadata_result_t meta;
     char json[1024];
+    char key_str[160];
     int ret;
 
     if (dpi_mbuf_parse(mbuf, &info) != DPI_SUCCESS || info.payload_len == 0) {
@@ -260,15 +262,17 @@ static void flow_entry_extract_metadata(struct dpi_flow_entry *entry,
 
     entry->meta_complete = 1;
 
+    flow_key_to_string(key, key_str, sizeof(key_str));
+
     if (entry->meta_handler->to_json != NULL &&
         entry->meta_handler->to_json(&meta, json, sizeof(json)) > 0) {
-        LOG_INFO("Metadata: flow_id=%lu proto=%u type=%s: %s",
+        LOG_INFO("Metadata: flow_id=%lu proto=%u flow=[%s] type=%s: %s",
                  (unsigned long)entry->flow_id, entry->protocol_id,
-                 metadata_type_name(meta.type), json);
+                 key_str, metadata_type_name(meta.type), json);
     } else {
-        LOG_INFO("Metadata: flow_id=%lu proto=%u type=%s extracted",
+        LOG_INFO("Metadata: flow_id=%lu proto=%u flow=[%s] type=%s extracted",
                  (unsigned long)entry->flow_id, entry->protocol_id,
-                 metadata_type_name(meta.type));
+                 key_str, metadata_type_name(meta.type));
     }
 }
 
@@ -338,7 +342,7 @@ int flow_table_process_packet(flow_table_t *table,
     /* Metadata extraction (minimal wiring) */
     if (entry->protocol_detected && entry->meta_handler != NULL &&
         !entry->meta_complete) {
-        flow_entry_extract_metadata(entry, mbuf, is_from_initiator);
+        flow_entry_extract_metadata(entry, mbuf, &key, is_from_initiator);
     }
 
     /* Update statistics */
