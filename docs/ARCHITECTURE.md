@@ -94,6 +94,7 @@ dpi_engine/
 │   │
 │   ├── metadata/                  # 元数据提取模块
 │   │   ├── metadata_handler.c/h   # 处理器注册表
+│   │   ├── metadata_output.c/h    # 结构化 JSONL 输出（per-worker 独立文件）
 │   │   ├── metadata_types.h       # 元数据类型
 │   │   ├── metadata_state.h       # 解析器内部状态
 │   │   └── meta_*.c/h             # 各协议提取器（http/tls/dns/smtp/ftp/ssh/mysql/postgres/redis）
@@ -691,9 +692,9 @@ rx_desc = 1024
 tx_desc = 1024
 mbuf_pool_size = 8192
 
-# CPU核心绑定
-rx_lcore = 0,1
-worker_lcore = 2,3
+# CPU核心绑定（十六进制掩码）
+rx_lcore = 0x01
+worker_lcore = 0x06
 
 [dpi]
 # 流表大小
@@ -702,14 +703,22 @@ max_flows = 1000000
 flow_timeout = 300        # 流超时（秒）
 
 # 协议配置
-enable_protocols = http,https,dns,ftp,smtp,pop3,imap
+enable_protocols = http,https,dns,ftp,smtp,pop3,imap,ssh
+
+[reasm]
+# Per-worker IP 分片重组（阶段 4）
+enabled = true
+timeout_seconds = 30      # 未完成报文空闲超时（秒）
+max_pending = 256         # 每 worker 最大并发重组任务
+byte_budget_mb = 2        # 每 worker 存储字节预算（MB，按收到的未修剪字节计）
+max_fragments = 64        # 单报文最大分片数（1-256）
 
 [metadata]
-# 输出配置
-output_type = json        # json, syslog, kafka
-output_path = /var/log/dpi/metadata.json
-batch_size = 1000
-batch_timeout = 5         # 批量输出超时（秒）
+# 流级解析状态池
+state_pool_size = 50000
+
+# 结构化元数据输出目录（每 worker 一个 JSONL 文件，留空禁用）
+# output_dir = /var/log/dpi/metadata
 
 [file_restore]
 # IPC配置
@@ -924,38 +933,54 @@ typedef enum fr_result {
 ### 11.2 单元测试覆盖
 
 ```
-当前测试状态：17/17 通过
+当前测试状态：27/27 测试组通过（meson test，WSL，2026-12-01）
 
-测试模块：
-├── test_utils            ✅
-├── test_hash             ✅
-├── test_log              ✅
-├── test_config           ✅
-├── test_fr_file          ✅
-├── test_fr_main          ✅
-├── test_dpi_flow         ✅
-├── test_metadata_extract ✅
-├── test_dpdk_mbuf        ✅
-├── test_meta_http        ✅
-├── test_meta_tls         ✅
-├── test_meta_dns         ✅
-├── test_proto_parser     ✅
-├── test_fr_stream        ✅
-├── test_file_magic       ✅
-├── test_file_detector    ✅
-└── test_dpi_engine       ✅
+测试模块（27 组，注册于 tests/meson.build）：
+├── test_utils             ✅
+├── test_hash              ✅
+├── test_log               ✅
+├── test_config            ✅
+├── test_fr_file           ✅
+├── test_fr_main           ✅
+├── test_ipv6_parse        ✅
+├── test_ipv6_hash         ✅
+├── test_metadata_output   ✅
+├── test_dpi_engine        ✅（ASan 下 test_get_protocol_category_unknown
+│                             存量段错误，系 nDPI 5.0 未知协议 ID 越界，非本仓库缺陷）
+├── test_dpi_flow          ✅
+├── test_dpdk_mbuf         ✅
+├── test_dpdk_reasm        ✅
+├── test_meta_http         ✅
+├── test_meta_tls          ✅
+├── test_meta_dns          ✅
+├── test_meta_smtp         ✅
+├── test_meta_ftp          ✅
+├── test_meta_ssh          ✅
+├── test_meta_mysql        ✅
+├── test_meta_postgres     ✅
+├── test_meta_redis        ✅
+├── test_fr_stream         ✅
+├── test_file_magic        ✅
+├── test_file_detector     ✅
+├── test_http_file_handler ✅
+└── test_ipc_ring          ✅
+
+另有（不注册为 meson test）：
+├── perf/test_perf_hash    手动运行（tests/perf/run_perf_tests.sh）
+├── perf/test_perf_ipc     手动运行
+└── integration/           需 -Denable_integration_tests=true
 ```
 
 ---
 
 ## 12. 参考资源
 
-### 10.1 官方资料
+### 12.1 官方资料
 - [nDPI GitHub](https://github.com/ntop/nDPI) - 协议解析库
 - [DPDK官方文档](https://doc.dpdk.org/) - DPDK技术文档
 - [DPDK多进程示例](https://doc.dpdk.org/guides/sample_app_ug/multi_process.html)
 
-### 10.2 技术论文
+### 12.2 技术论文
 - Luca Deri, "nDPI: Open-source high-speed deep packet inspection" (IWCMC 2014)
 - "Using nDPI over DPDK to Classify and Block Unwanted Network Traffic" (DPDK Summit 2018)
 

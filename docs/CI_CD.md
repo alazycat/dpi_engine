@@ -40,7 +40,13 @@ DPI引擎项目使用GitHub Actions实现持续集成和持续部署（CI/CD）�
 - 行尾空白字符
 - TODO/FIXME待办项
 
-### 4. CodeQL Analysis (`codeql.yml`)
+### 4. Documentation Build (`ci.yml`)
+
+**工具：** Doxygen + Graphviz
+
+**行为：** 仓库根目录存在 `Doxyfile` 时生成 API 文档；当前未提交 `Doxyfile`，该任务自动跳过（不失败）。
+
+### 5. CodeQL Analysis (`codeql.yml`)
 
 **触发条件：** Push/PR到main/master，每周日运行
 
@@ -48,7 +54,7 @@ DPI引擎项目使用GitHub Actions实现持续集成和持续部署（CI/CD）�
 - `security-extended` - 扩展安全查询
 - `security-and-quality` - 安全和质量查询
 
-### 5. PR Check (`pr-check.yml`)
+### 6. PR Check (`pr-check.yml`)
 
 **检查项：**
 - PR标题格式（必须符合Conventional Commits）
@@ -57,7 +63,7 @@ DPI引擎项目使用GitHub Actions实现持续集成和持续部署（CI/CD）�
 - 变更文件数量
 - 合并冲突检测
 
-### 6. Release (`ci.yml`)
+### 7. Release (`ci.yml`)
 
 **触发条件：** 创建`v*`标签
 
@@ -105,7 +111,7 @@ git push origin v1.0.0
 
 ```bash
 # 1. 静态分析
-cppcheck --enable=all --std=c11 -I src/include src/
+cppcheck --enable=all --std=c11 --suppress=missingIncludeSystem --inline-suppr -I include src/
 
 # 2. 构建测试
 meson setup build -Denable_tests=true -Denable_coverage=true
@@ -154,7 +160,7 @@ ninja -C build
 ninja -C build test -v
 
 # 运行单个测试
-./build/tests/unit/test_flow_manager
+meson test -C build test_dpi_flow -v
 ```
 
 ### Coverage上传失败

@@ -17,7 +17,8 @@ DPI Engine 是一个高性能的应用层协议解析引擎，专为网络流量
 | 功能 | 说明 |
 |------|------|
 | **DPI（深度包检测）** | 识别 450+ Layer-7 协议（HTTP、TLS、DNS、FTP、SMTP 等） |
-| **元数据提取** | 提取 HTTP URL、TLS SNI/证书、DNS 查询等关键信息 |
+| **元数据提取** | 提取 HTTP URL、TLS SNI/证书、DNS 查询（含响应 IP）等关键信息，支持 JSONL 结构化输出 |
+| **IP 分片重组** | Per-worker IPv4/IPv6 分片重组（IPv6 遵循 RFC 5722 重叠弃整任务） |
 | **文件还原** | 独立进程重组和还原传输中的文件 |
 | **高性能 IPC** | 基于 DPDK Ring 的零拷贝进程间通信 |
 
@@ -179,15 +180,28 @@ nb_tx_queues = 2
 rx_desc = 1024
 tx_desc = 1024
 mbuf_pool_size = 8192
+rx_lcore = 0x01
+worker_lcore = 0x06
 
 [dpi]
 max_flows = 1000000
 flow_table_size = 65536
 flow_timeout = 300
+enable_protocols = http,https,dns,ftp,smtp,pop3,imap,ssh
+
+[reasm]
+# Per-worker IP 分片重组（默认启用）
+enabled = true
+timeout_seconds = 30
+max_pending = 256
+byte_budget_mb = 2
+max_fragments = 64
 
 [metadata]
-output_type = json
-output_path = /var/log/dpi/metadata.json
+# 流级解析状态池
+state_pool_size = 50000
+# 结构化元数据输出目录（每 worker 一个 JSONL 文件，留空禁用）
+# output_dir = /var/log/dpi/metadata
 
 [file_restore]
 request_ring_size = 4096
@@ -224,7 +238,8 @@ dpi_engine/
 │   │
 │   ├── dpdk/                  # DPDK 适配层
 │   │   ├── dpdk_port.c/h      # 端口管理
-│   │   └── dpdk_mbuf.c/h      # mbuf 处理
+│   │   ├── dpdk_mbuf.c/h      # mbuf 处理与数据包解析
+│   │   └── dpdk_reasm.c/h     # IP 分片重组表（per-worker，IPv4/IPv6）
 │   │
 │   ├── ipc/                   # 进程间通信
 │   │   ├── ipc_ring.c/h       # DPDK Ring 实现
@@ -240,6 +255,7 @@ dpi_engine/
 │   │
 │   ├── metadata/              # 元数据提取
 │   │   ├── metadata_handler.c/h # 处理器注册表
+│   │   ├── metadata_output.c/h  # 结构化 JSONL 输出（per-worker 独立文件）
 │   │   ├── metadata_types.h   # 元数据类型
 │   │   ├── metadata_state.h   # 解析器内部状态
 │   │   └── meta_*.c/h         # 各协议提取器（http/tls/dns/smtp/ftp/ssh/mysql/postgres/redis）

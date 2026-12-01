@@ -4,9 +4,9 @@
 
 | 项目 | 内容 |
 |------|------|
-| 版本 | 1.5 |
+| 版本 | 1.6 |
 | 日期 | 2026-12-01 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节） |
 
 ---
 
@@ -25,6 +25,12 @@
 ## 1. 项目现状
 
 ### 1.1 已完成功能
+
+> **注记（2026-12-01，阶段 5）**：本表为早期自评快照，多项完成度虚高，
+> 不反映当前实际。实际状态以 1.3–1.7 节阶段记录为准：表中「自定义协议
+> 解析 100%」失实——Modbus/MQTT 仅有常量定义（`include/dpi_flow_types.h:64-65`），
+> 无任何解析器实现；「元数据提取 100%」当时实际未接入数据面（见 1.3 节）。
+> MySQL/PostgreSQL/Redis 元数据提取现已真实实现（`src/metadata/meta_*.c`）。
 
 | 模块 | 完成度 | 说明 |
 |------|--------|------|
@@ -132,6 +138,30 @@ claimed - off)` 钳位结构性防住（见设计文档 6 节更正）。
 
 阶段 4 剩余遗留：Modbus/MQTT 协议扩展、fr 完成状态结构化输出、
 元数据输出文件轮转。
+
+### 1.7 阶段 5「质量文档」完成记录（2026-12-01）
+
+范围经确认为「文档与代码实际全面对齐」：五份文档修正（ARCHITECTURE /
+README / 本文档 / METADATA_EXTENSION_PLAN / CI_CD），零代码变更，
+WSL 全量 27/27 测试组回归确认无影响。
+
+| 文档 | 修正内容 |
+|------|----------|
+| ARCHITECTURE.md | §7.1 配置示例删除已废弃死键（`output_type/output_path/batch_size/batch_timeout`，阶段 3 已从 config 与代码中移除）、补 `[reasm]` 节、`rx_lcore` 改掩码格式；§11.2 测试清单重写为 27/27 真实组名（原「17/17」且含不存在的 test_metadata_extract/test_proto_parser）；§3 结构树补 metadata_output；§12 子节编号 10.1/10.2 → 12.1/12.2 |
+| README.md | 配置示例同步对齐（删死键、补 `[reasm]`/`output_dir`/`rx_lcore`）；核心功能表补 IP 分片重组与 JSONL 输出；结构树补 dpdk_reasm/metadata_output |
+| METADATA_EXTENSION_PLAN.md | §1 现状按代码实际校正：协议表补 MySQL/PostgreSQL/Redis（实质实现且有测试）、架构树改为 metadata_handler/metadata_output 真实结构、删除从未存在的 `metadata_extract.c` 与 `src/dpi/protocols/` 引用、注明 Modbus/MQTT 仅常量定义（`include/dpi_flow_types.h:64-65`）无解析器；§2 开发项一标已完成；本文档 1.1 节自评虚高处加注记 |
+| CI_CD.md | 补漏记的 Documentation Build job（Doxyfile 缺失时自动跳过）；cppcheck 本地命令修正为 `-I include`（原 `-I src/include` 为旧路径）；故障排除中不存在的 `test_flow_manager` 改为 `meson test -C build test_dpi_flow -v` |
+
+核对无误项：`.github` 三个 workflow（ci/codeql/pr-check）与 CI_CD.md
+描述一致（除上述漏记外）；meson_options.txt、tests 目录结构、脚本清单
+与 README 一致。
+
+附带发现：`.claude/PROGRESS.md`（2026-05-31 遗留快照，git 跟踪中）严重
+失实（「7/7 测试」、不存在的 proto_modbus/proto_mqtt 标为已实现 80%）、
+处理方式待用户决定，本阶段未改动。
+
+阶段 5 后遗留候选（承接阶段 4）：Modbus/MQTT 协议扩展、fr 完成状态
+结构化输出（`fr_file_get_md5` API 已就绪未接）、元数据输出文件轮转。
 
 ---
 

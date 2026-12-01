@@ -4,9 +4,9 @@
 
 | 项目 | 内容 |
 |------|------|
-| 版本 | 1.0 |
-| 日期 | 2026-06-01 |
-| 状态 | 规划中 |
+| 版本 | 1.1 |
+| 日期 | 2026-12-01 |
+| 状态 | 规划中（1.1/1.2 现状已按 2026-12-01 代码实际校正；开发项一已实现，二至四待开发） |
 
 ---
 
@@ -27,6 +27,11 @@
 
 ### 1.1 已实现协议
 
+> **校正（2026-12-01）**：下表已按代码实际更新。早期文档声称的
+> `src/dpi/protocols/proto_*.c`（含 proto_modbus/proto_mqtt）从未存在，
+> Modbus/MQTT 仅有协议 ID 常量定义（`include/dpi_flow_types.h:64-65`），
+> 解析器未实现。
+
 | 协议 | 模块 | 元数据字段 |
 |------|------|-----------|
 | HTTP | `meta_http.c` | method, url, host, user_agent, content_type, referer, status_code |
@@ -35,28 +40,32 @@
 | SMTP | `meta_smtp.c` | mail_from, rcpt_to, subject, auth_user, client_id, server_id |
 | FTP | `meta_ftp.c` | username, filename, data_channel, file_size, transfer_type |
 | SSH | `meta_ssh.c` | client/server_version, hassh指纹, algorithms, auth_method |
+| MySQL | `meta_mysql.c` | username, database, server_version, query, connection_id |
+| PostgreSQL | `meta_postgres.c` | username, database, server_version, query, backend_pid, auth_success |
+| Redis | `meta_redis.c` | command, key, db_index, op_type, is_dangerous |
 
 ### 1.2 现有架构
 
 ```
 src/metadata/
-├── metadata_extract.c      # 主分发器
-├── metadata_extract.h      # 公共接口
+├── metadata_handler.c/h    # 处理器注册表（按 nDPI 协议 ID 分发）
+├── metadata_output.c/h     # 结构化 JSONL 输出（per-worker 独立文件）
+├── metadata_types.h        # 元数据类型
+├── metadata_state.h        # 解析器内部状态
 ├── meta_http.c/h           # HTTP提取
 ├── meta_tls.c/h            # TLS提取
 ├── meta_dns.c/h            # DNS提取
 ├── meta_smtp.c/h           # SMTP提取
 ├── meta_ftp.c/h            # FTP提取
-└── meta_ssh.c/h            # SSH提取
-
-src/dpi/protocols/
-├── proto_parser.c/h        # 自定义协议框架
-├── proto_mysql.c           # MySQL检测（基础元数据）
-├── proto_postgres.c        # PostgreSQL检测
-├── proto_redis.c           # Redis检测
-├── proto_modbus.c          # Modbus检测
-└── proto_mqtt.c            # MQTT检测
+├── meta_ssh.c/h            # SSH提取
+├── meta_mysql.c/h          # MySQL提取
+├── meta_postgres.c/h       # PostgreSQL提取
+└── meta_redis.c/h          # Redis提取
 ```
+
+数据面接线：nDPI 检测成功 → `metadata_handler` 挂接 per-flow handler →
+逐包喂增量 → extract 成功后 `metadata_output` 写 JSONL（见
+DEVELOPMENT_PLAN.md 1.3/1.5 节）。
 
 ### 1.3 元数据结构模式
 
@@ -76,14 +85,14 @@ struct dpi_meta_xxx {
 
 ## 2. 开发项概览
 
-| 开发项 | 优先级 | 复杂度 | 预计时间 |
-|--------|--------|--------|----------|
-| 数据库协议元数据（MySQL/PostgreSQL/Redis） | 高 | 中 | 5天 |
-| RDP远程桌面元数据 | 高 | 中 | 3天 |
-| IM即时通讯（XMPP） | 中 | 中 | 3天 |
-| 敏感数据检测 | 高 | 高 | 4天 |
+| 开发项 | 状态 | 优先级 | 复杂度 | 预计时间 |
+|--------|------|--------|----------|----------|
+| 数据库协议元数据（MySQL/PostgreSQL/Redis） | ✅ 已实现（`meta_mysql/postgres/redis.c`） | 高 | 中 | - |
+| RDP远程桌面元数据 | ⏳ 待开发 | 高 | 中 | 3天 |
+| IM即时通讯（XMPP） | ⏳ 待开发 | 中 | 中 | 3天 |
+| 敏感数据检测 | ⏳ 待开发 | 高 | 高 | 4天 |
 
-**总预计时间：15天**
+**剩余预计时间：10天**
 
 ---
 
