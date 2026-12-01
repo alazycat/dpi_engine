@@ -426,6 +426,67 @@ static void test_metadata_http_wiring(void **state)
     metadata_handlers_cleanup();
 }
 
+/* Phase-6 regression: incremental protocols must get a metadata state
+ * object when their handler is attached (it was previously always NULL
+ * because metadata_state_alloc(NULL) returned NULL). */
+static void test_metadata_incremental_state(void **state)
+{
+    dpi_engine_config_t dcfg = {
+        .detection_tick_resolution = 1000,
+        .enable_protocol_guess = true,
+    };
+    dpi_engine_ctx_t *dctx = NULL;
+    flow_table_config_t config = {
+        .hash_size_per_shard = 1024,
+        .max_flows_per_shard = 100,
+        .num_shards = 1,
+        .timeout_tcp = 3600,
+    };
+    flow_table_t *table;
+    struct meta_test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_flow_entry *flow = NULL;
+    static const char banner[] = "SSH-2.0-OpenSSH_9.0\r\n";
+    struct rte_tcp_hdr *tcp;
+    uint16_t off = 0;
+    int ret;
+
+    assert_int_equal(test_ensure_eal(), 0);
+    assert_int_equal(metadata_handlers_init(1000, -1), DPI_SUCCESS);
+    assert_int_equal(dpi_engine_init(&dcfg, &dctx), DPI_SUCCESS);
+    assert_non_null(dctx);
+
+    table = flow_table_create(&config, dctx);
+    assert_non_null(table);
+
+    mbuf = meta_make_mbuf(&pkt, sizeof(pkt.data));
+    off += meta_build_eth(pkt.data);
+    off += meta_build_ipv4(pkt.data + off, 20 + 20 + sizeof(banner) - 1);
+    tcp = (struct rte_tcp_hdr *)(pkt.data + off);
+    off += meta_build_tcp(pkt.data + off);
+    tcp->dst_port = htons(22);  /* SSH */
+    memcpy(pkt.data + off, banner, sizeof(banner) - 1);
+    off += sizeof(banner) - 1;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = flow_table_process_packet(table, 0, mbuf, &flow);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_non_null(flow);
+    assert_int_equal(flow->protocol_detected, 1);
+    assert_int_equal(flow->protocol_id, NDPI_PROTOCOL_SSH);
+
+    /* Core regression: incremental handler must own a state object */
+    assert_non_null(flow->meta_handler);
+    assert_non_null(flow->meta_state);
+
+    flow_table_destroy(table);
+    dpi_engine_cleanup(dctx);
+    metadata_handlers_cleanup();
+}
+
 /* ============================================================================
  * Fragment Reassembly Injection Tests (phase 4)
  * ============================================================================ */
@@ -809,6 +870,7 @@ int main(void)
 
         /* metadata wiring tests */
         cmocka_unit_test(test_metadata_http_wiring),
+        cmocka_unit_test(test_metadata_incremental_state),
         cmocka_unit_test(test_fragment_reasm_injection),
         cmocka_unit_test(test_fragment_reasm_disabled),
 

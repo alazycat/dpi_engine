@@ -224,6 +224,21 @@ int flow_table_delete(flow_table_t *table,
  * Packet Processing
  * ============================================================================ */
 
+/* Attach the metadata handler registered for a detected protocol and
+ * allocate its incremental state. Phase-6 fix: the state was previously
+ * never allocated (metadata_state_alloc(NULL) always returns NULL), so
+ * incremental protocols (SMTP/FTP/SSH) never accumulated data. */
+static void flow_entry_attach_metadata(struct dpi_flow_entry *entry,
+                                       uint16_t protocol_id)
+{
+    entry->meta_handler = metadata_handler_find(protocol_id);
+    if (entry->meta_handler != NULL &&
+        entry->meta_handler->state_size > 0 &&
+        entry->meta_state == NULL) {
+        entry->meta_state = metadata_state_alloc(entry->meta_handler);
+    }
+}
+
 /* Phase-1 minimal metadata wiring: incremental handler state is fed per
  * packet, final metadata is extracted once and logged. Structured output
  * channels come in phase 3. */
@@ -423,10 +438,7 @@ int flow_table_process_packet_ex(flow_table_t *table,
                     entry->protocol_detected = 1;
                     entry->detection_confidence = result.confidence;
 
-                    /* Attach the metadata handler registered for this
-                     * protocol */
-                    entry->meta_handler =
-                        metadata_handler_find(entry->protocol_id);
+                    flow_entry_attach_metadata(entry, entry->protocol_id);
                 }
             }
 
@@ -497,8 +509,7 @@ int flow_table_process_packet_ex(flow_table_t *table,
             entry->protocol_detected = 1;
             entry->detection_confidence = result.confidence;
 
-            /* Attach the metadata handler registered for this protocol */
-            entry->meta_handler = metadata_handler_find(entry->protocol_id);
+            flow_entry_attach_metadata(entry, entry->protocol_id);
         }
     }
 

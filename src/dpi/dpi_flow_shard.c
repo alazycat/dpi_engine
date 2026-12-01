@@ -376,11 +376,9 @@ struct dpi_flow_entry *flow_shard_find_or_create(
         entry->ndpi_flow = NULL;
     }
 
-    /* Pre-allocate metadata state */
-    size_t max_state_size = metadata_state_max_size();
-    if (max_state_size > 0) {
-        entry->meta_state = metadata_state_alloc(NULL);
-    }
+    /* Metadata state is allocated when a handler is attached after
+     * detection (flow_entry_attach_metadata); the previous pre-allocation
+     * passed NULL and never produced a state object. */
 
     /* Add to hash table with entry pointer as data */
     ret = rte_hash_add_key_with_hash_data(shard->hash, key, rss_hash, entry);
