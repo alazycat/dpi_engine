@@ -14,6 +14,10 @@
 #include "common/log.h"
 #include "common/utils.h"
 
+/* nDPI collects at most MAX_NUM_DNS_RSP_ADDRESSES (4) addresses per
+ * response; our metadata buffer holds 16 slots. */
+#define DNS_RSP_IPS_MAX  16
+
 /* ============================================================================
  * Handler Interface Implementation
  * ============================================================================ */
@@ -21,6 +25,7 @@
 int meta_dns_extract(struct ndpi_flow_struct *ndpi_flow, void *output, void *state)
 {
     meta_dns_state_t *dns = (meta_dns_state_t *)output;
+    uint8_t n, i;
     (void)state;
 
     if (ndpi_flow == NULL || dns == NULL) return -DPI_EINVAL;
@@ -34,6 +39,24 @@ int meta_dns_extract(struct ndpi_flow_struct *ndpi_flow, void *output, void *sta
     dns->query_class = ndpi_flow->protos.dns.query_class;
     dns->response_code = ndpi_flow->protos.dns.reply_code;
 
+    /* Response addresses collected by nDPI (both A and AAAA records).
+     * nDPI stores IPv4 in network byte order and IPv6 as raw bytes,
+     * matching the unified dpi_ip_addr representation. */
+    n = ndpi_flow->protos.dns.num_rsp_addr;
+    if (n > DNS_RSP_IPS_MAX) {
+        n = DNS_RSP_IPS_MAX;
+    }
+    for (i = 0; i < n; i++) {
+        if (ndpi_flow->protos.dns.is_rsp_addr_ipv6[i]) {
+            dpi_ip_addr_set_v6(&dns->response_ips[i],
+                               ndpi_flow->protos.dns.rsp_addr[i].ipv6.u6_addr.u6_addr8);
+        } else {
+            dpi_ip_addr_set_v4(&dns->response_ips[i],
+                               ndpi_flow->protos.dns.rsp_addr[i].ipv4);
+        }
+    }
+    dns->response_ip_count = n;
+
     return DPI_SUCCESS;
 }
 
@@ -41,6 +64,7 @@ int meta_dns_to_json(const void *meta, char *buf, size_t size)
 {
     const meta_dns_state_t *dns = (const meta_dns_state_t *)meta;
     char query_esc[512];
+    char ip_str[INET6_ADDRSTRLEN];
     int n;
 
     if (dns == NULL || buf == NULL || size == 0) return -DPI_EINVAL;
@@ -50,9 +74,49 @@ int meta_dns_to_json(const void *meta, char *buf, size_t size)
     n = snprintf(buf, size,
                  "{\"type\":\"DNS\",\"query_name\":\"%s\","
                  "\"query_type\":%u,\"query_class\":%u,"
-                 "\"response_code\":%u,\"response_ip_count\":%u}",
+                 "\"response_code\":%u,\"response_ip_count\":%u",
                  query_esc, dns->query_type, dns->query_class,
                  dns->response_code, dns->response_ip_count);
+
+    if (n < 0 || (size_t)n >= size) {
+        return n;
+    }
+
+    if (dns->response_ip_count > 0) {
+        uint16_t i;
+
+        n += snprintf(buf + n, size - n, ",\"response_ips\":[");
+        if (n < 0 || (size_t)n >= size) {
+            return n;
+        }
+
+        for (i = 0; i < dns->response_ip_count; i++) {
+            const char *s = dpi_ip_addr_str(&dns->response_ips[i],
+                                              ip_str, sizeof(ip_str));
+
+            if (s == NULL) {
+                continue;
+            }
+            if (i > 0 && (size_t)n + 1 < size) {
+                buf[n++] = ',';
+                buf[n] = '\0';
+            }
+            n += snprintf(buf + n, size - n, "\"%s\"", s);
+            if (n < 0 || (size_t)n >= size) {
+                return n;
+            }
+        }
+
+        if ((size_t)n + 1 < size) {
+            buf[n++] = ']';
+            buf[n] = '\0';
+        }
+    }
+
+    if ((size_t)n + 1 < size) {
+        buf[n++] = '}';
+        buf[n] = '\0';
+    }
 
     return n;
 }
