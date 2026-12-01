@@ -267,6 +267,128 @@ static void test_auth_enum_values(void)
 }
 
 /* ============================================================================
+ * Incremental Parser Tests (phase 7 wiring)
+ * ============================================================================ */
+
+static void feed(meta_postgres_state_t *st, const uint8_t *data, uint16_t len,
+                 bool from_client)
+{
+    assert(meta_postgres_process_packet(data, len, from_client, st) == DPI_SUCCESS);
+}
+
+/* Typed frame: type(1) + len(4, BE, self-inclusive) + payload. */
+static uint16_t build_typed(uint8_t *buf, char type, const char *payload,
+                            uint16_t plen)
+{
+    uint32_t len = 4 + plen;
+
+    buf[0] = (uint8_t)type;
+    buf[1] = (uint8_t)(len >> 24);
+    buf[2] = (uint8_t)(len >> 16);
+    buf[3] = (uint8_t)(len >> 8);
+    buf[4] = (uint8_t)len;
+    memcpy(buf + 5, payload, plen);
+    return (uint16_t)(len + 1);
+}
+
+static void test_pg_startup_wire(void)
+{
+    meta_postgres_state_t st = {0}, out;
+    uint8_t buf[256];
+    uint16_t off = 0;
+    uint32_t len;
+
+    /* startup: len(4) + proto 3.0(4) + "user\0alice\0database\0sales\0" +
+     * terminating empty-key NUL (implicit in sizeof). */
+    const char params[] = "user\0alice\0database\0sales\0";
+    uint32_t plen = 4 + (uint32_t)sizeof(params);
+
+    len = 4 + plen;
+    buf[off++] = (uint8_t)(len >> 24);
+    buf[off++] = (uint8_t)(len >> 16);
+    buf[off++] = (uint8_t)(len >> 8);
+    buf[off++] = (uint8_t)len;
+    buf[off++] = 0x00; buf[off++] = 0x03; buf[off++] = 0x00; buf[off++] = 0x00;
+    memcpy(buf + off, params, sizeof(params)); /* includes empty-key NUL */
+    off = (uint16_t)(8 + sizeof(params));
+
+    feed(&st, buf, off, true);
+    assert(strcmp(st.username, "alice") == 0);
+    assert(strcmp(st.database, "sales") == 0);
+
+    assert(meta_postgres_extract(NULL, &out, &st) == DPI_SUCCESS);
+    assert(strcmp(out.username, "alice") == 0);
+    test_pass("pg_startup_wire");
+}
+
+static void test_pg_query_auth_pid(void)
+{
+    meta_postgres_state_t st = {0}, out;
+    uint8_t q[128], r[16], k[16];
+    uint16_t qlen, rlen, klen;
+    uint32_t auth_ok = 0, pid = 4242, key = 0xDEADBEEF;
+
+    qlen = build_typed(q, 'Q', "SELECT version();",
+                       (uint16_t)strlen("SELECT version();"));
+    feed(&st, q, qlen, true);
+    assert(strcmp(st.query, "SELECT version();") == 0);
+    /* Query alone is enough for extraction, but keep accumulating. */
+
+    /* 'R' AuthenticationOk: len(4)=8 (self + 4-byte code), code 0 */
+    (void)auth_ok;
+    r[0] = 'R';
+    r[1] = 0; r[2] = 0; r[3] = 0; r[4] = 8; /* len = 4 + 4 */
+    r[5] = 0; r[6] = 0; r[7] = 0; r[8] = 0;
+    rlen = 9;
+    feed(&st, r, rlen, false);
+    assert(st.auth_success == 1);
+    assert(st.auth_method == PGSQL_AUTH_OK);
+
+    /* 'K' BackendKeyData: pid(4) + key(4), big-endian */
+    k[0] = 'K';
+    k[1] = 0; k[2] = 0; k[3] = 0; k[4] = 12; /* len = 12 */
+    k[5] = 0; k[6] = 0; k[7] = (uint8_t)(pid >> 8); k[8] = (uint8_t)pid;
+    k[9] = (uint8_t)(key >> 24); k[10] = (uint8_t)(key >> 16);
+    k[11] = (uint8_t)(key >> 8); k[12] = (uint8_t)key;
+    klen = 13;
+    feed(&st, k, klen, false);
+    assert(st.backend_pid == pid);
+    assert(st.backend_key == key);
+
+    assert(meta_postgres_extract(NULL, &out, &st) == DPI_SUCCESS);
+    assert(out.backend_pid == pid);
+    assert(out.auth_success == 1);
+    test_pass("pg_query_auth_pid");
+}
+
+static void test_pg_server_version(void)
+{
+    meta_postgres_state_t st = {0}, out;
+    uint8_t s[64];
+    uint16_t slen;
+    /* ParameterStatus payload: "server_version\0" + value + NUL.
+     * Note: split literals - "\015..." would parse as an octal escape. */
+    const char payload[] = "server_version\0" "15.4 (Ubuntu)";
+
+    slen = build_typed(s, 'S', payload,
+                       (uint16_t)(sizeof(payload) - 1));
+    feed(&st, s, slen, false);
+    assert(strcmp(st.server_version, "15.4 (Ubuntu)") == 0);
+
+    assert(meta_postgres_extract(NULL, &out, &st) == DPI_SUCCESS);
+    assert(strcmp(out.server_version, "15.4 (Ubuntu)") == 0);
+    test_pass("pg_server_version");
+}
+
+static void test_pg_extract_waits(void)
+{
+    meta_postgres_state_t st = {0}, out;
+
+    assert(meta_postgres_extract(NULL, &out, &st) == -DPI_EINVAL);
+    test_pass("pg_extract_waits");
+}
+
+/* ============================================================================
  * Main Test Runner
  * ============================================================================ */
 
@@ -294,6 +416,12 @@ int main(void)
 
     /* Output tests */
     test_json_output();
+
+    /* Incremental parser tests */
+    test_pg_startup_wire();
+    test_pg_query_auth_pid();
+    test_pg_server_version();
+    test_pg_extract_waits();
 
     printf("\n=== All tests passed ===\n\n");
     return 0;
