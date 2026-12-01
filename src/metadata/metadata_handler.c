@@ -27,6 +27,7 @@ const metadata_handler_t *meta_mysql_get_handler(void);
 const metadata_handler_t *meta_postgres_get_handler(void);
 const metadata_handler_t *meta_redis_get_handler(void);
 const metadata_handler_t *meta_modbus_get_handler(void);
+const metadata_handler_t *meta_mqtt_get_handler(void);
 
 /* ============================================================================
  * Constants
@@ -201,6 +202,11 @@ int metadata_handlers_init(uint32_t state_pool_size, int socket_id)
         LOG_WARN("Failed to register Modbus handler");
     }
 
+    ret = metadata_handler_register(meta_mqtt_get_handler());
+    if (ret != DPI_SUCCESS) {
+        LOG_WARN("Failed to register MQTT handler");
+    }
+
     LOG_INFO("Registered %u metadata handlers", g_registry.count);
 
     return DPI_SUCCESS;
@@ -341,6 +347,7 @@ static const char *meta_type_names[] = {
     [META_TYPE_POSTGRES] = "PostgreSQL",
     [META_TYPE_REDIS]    = "Redis",
     [META_TYPE_MODBUS]   = "Modbus",
+    [META_TYPE_MQTT]     = "MQTT",
 };
 
 const char *metadata_type_name(meta_type_t type)
