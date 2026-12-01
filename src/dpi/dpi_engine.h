@@ -20,6 +20,9 @@
 extern "C" {
 #endif
 
+/* Defined in dpdk/dpdk_reasm.h; passed by pointer to dpi_process_assembled */
+struct dpdk_reasm_result;
+
 /* ============================================================================
  * DPI Configuration
  * ============================================================================ */
@@ -104,26 +107,22 @@ int dpi_process_packet(dpi_engine_ctx_t *ctx, struct ndpi_flow_struct *flow,
                        struct rte_mbuf *mbuf, dpi_proto_result_t *result);
 
 /**
- * @brief Process raw packet data
+ * @brief Process an assembled IP datagram for protocol detection
  * @param ctx Engine context
- * @param flow Flow state
- * @param data Raw packet data
- * @param data_len Data length
- * @param timestamp Packet timestamp
- * @param src_ip Source IP
- * @param dst_ip Destination IP
- * @param src_port Source port
- * @param dst_port Destination port
- * @param protocol IP protocol (TCP=6, UDP=17)
+ * @param flow Flow state (must be allocated by caller)
+ * @param info Reassembly result (first-fragment addresses/ports/proto)
+ * @param datagram Whole IP datagram (starts at the IP header)
+ * @param datagram_len Datagram length in bytes
  * @param result Output detection result
  * @return DPI_SUCCESS on success, negative error code on failure
+ *
+ * Unified IPv4/IPv6 entry for reassembled fragments: nDPI is fed the
+ * whole datagram starting at the IP header, same as dpi_process_packet.
  */
-int dpi_process_raw_packet(dpi_engine_ctx_t *ctx, struct ndpi_flow_struct *flow,
-                           const uint8_t *data, uint16_t data_len,
-                           uint64_t timestamp,
-                           uint32_t src_ip, uint32_t dst_ip,
-                           uint16_t src_port, uint16_t dst_port,
-                           uint8_t protocol, dpi_proto_result_t *result);
+int dpi_process_assembled(dpi_engine_ctx_t *ctx, struct ndpi_flow_struct *flow,
+                          const struct dpdk_reasm_result *info,
+                          const uint8_t *datagram, uint32_t datagram_len,
+                          dpi_proto_result_t *result);
 
 /* ============================================================================
  * Flow State Management

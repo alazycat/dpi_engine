@@ -19,6 +19,7 @@
 #include "dpi/dpi_flow_shard.h"
 #include "dpi/dpi_engine.h"
 #include "dpdk/dpdk_mbuf.h"
+#include "dpdk/dpdk_reasm.h"
 #include "metadata/metadata_handler.h"
 #include "dpi_errno.h"
 
@@ -426,6 +427,191 @@ static void test_metadata_http_wiring(void **state)
 }
 
 /* ============================================================================
+ * Fragment Reassembly Injection Tests (phase 4)
+ * ============================================================================ */
+
+/* IPv4 header with fragment fields: id, offset in 8-byte units, MF flag */
+static uint16_t frag_build_ipv4_hdr(uint8_t *p, uint16_t total_len,
+                                    uint16_t id, uint16_t off_units,
+                                    bool more)
+{
+    struct rte_ipv4_hdr *ip = (struct rte_ipv4_hdr *)p;
+    uint16_t len = meta_build_ipv4_proto(p, IPPROTO_TCP, total_len);
+
+    ip->packet_id = htons(id);
+    ip->fragment_offset = htons((uint16_t)((more ? 0x2000 : 0) |
+                                           (off_units & 0x1FFF)));
+    return len;
+}
+
+static void test_fragment_reasm_injection(void **state)
+{
+    dpi_engine_config_t dcfg = {
+        .detection_tick_resolution = 1000,
+        .enable_protocol_guess = true,
+    };
+    dpi_engine_ctx_t *dctx = NULL;
+    flow_table_config_t config = {
+        .hash_size_per_shard = 1024,
+        .max_flows_per_shard = 100,
+        .num_shards = 1,
+        .timeout_tcp = 3600,
+    };
+    struct dpdk_reasm_config rcfg = {
+        .max_pending = 8,
+        .byte_budget = 65536,
+        .max_fragments = 16,
+        .timeout_seconds = 30,
+    };
+    static uint8_t scratch[DPDK_REASM_OUT_BUF_SIZE];
+    flow_table_t *table;
+    struct dpdk_reasm_table *reasm;
+    struct meta_test_pkt f1, f2;
+    struct rte_mbuf *m1, *m2;
+    struct dpi_flow_entry *flow = NULL;
+    const uint8_t *assembled = NULL;
+    uint32_t assembled_len = 0;
+    struct dpdk_reasm_stats stats;
+    static const char req[] = "GET /frag.html HTTP/1.1\r\n"
+                              "Host: frag.example\r\n"
+                              "User-Agent: dpi-test\r\n\r\n";
+    const uint16_t first_data = 4;   /* TCP hdr (20) + 4 = 24 = 3 units */
+    const uint16_t first_units = (uint16_t)((20 + first_data) / 8);
+    uint16_t ip_total_len, off;
+    int ret;
+
+    assert_int_equal(test_ensure_eal(), 0);
+    assert_int_equal(metadata_handlers_init(1000, -1), DPI_SUCCESS);
+    assert_int_equal(dpi_engine_init(&dcfg, &dctx), DPI_SUCCESS);
+    assert_non_null(dctx);
+
+    table = flow_table_create(&config, dctx);
+    assert_non_null(table);
+    reasm = dpdk_reasm_create(&rcfg, -1);
+    assert_non_null(reasm);
+
+    ip_total_len = (uint16_t)(20 + 20 + sizeof(req) - 1);
+
+    /* First fragment: IP + TCP header + first 24 request bytes */
+    m1 = meta_make_mbuf(&f1, sizeof(f1.data));
+    off = meta_build_eth(f1.data);
+    off += frag_build_ipv4_hdr(f1.data + off, ip_total_len, 0x601, 0, true);
+    off += meta_build_tcp(f1.data + off);
+    memcpy(f1.data + off, req, first_data);
+    off += first_data;
+    m1->data_len = off;
+    m1->pkt_len = off;
+
+    /* Last fragment: remaining request bytes at offset 3 units */
+    m2 = meta_make_mbuf(&f2, sizeof(f2.data));
+    off = meta_build_eth(f2.data);
+    off += frag_build_ipv4_hdr(f2.data + off, ip_total_len, 0x601,
+                               first_units, false);
+    memcpy(f2.data + off, req + first_data, sizeof(req) - 1 - first_data);
+    off += (uint16_t)(sizeof(req) - 1 - first_data);
+    m2->data_len = off;
+    m2->pkt_len = off;
+
+    /* First fragment: absorbed by the table, no flow */
+    ret = flow_table_process_packet_ex(table, 0, m1, reasm, scratch,
+                                       sizeof(scratch), &flow, &assembled,
+                                       &assembled_len);
+    assert_int_equal(ret, -DPI_E_DPI_FRAGMENT);
+    assert_null(flow);
+
+    /* Last fragment: completes, injects, nDPI detects HTTP */
+    ret = flow_table_process_packet_ex(table, 0, m2, reasm, scratch,
+                                       sizeof(scratch), &flow, &assembled,
+                                       &assembled_len);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_non_null(flow);
+    assert_int_equal(flow->protocol_detected, 1);
+    assert_int_equal(flow->protocol_id, NDPI_PROTOCOL_HTTP);
+
+    /* Assembled payload out-param: the whole HTTP request */
+    assert_non_null(assembled);
+    assert_int_equal(assembled_len, sizeof(req) - 1);
+    assert_memory_equal(assembled, req, sizeof(req) - 1);
+
+    /* Flow statistics: one packet carrying the full datagram length */
+    assert_int_equal(flow->packets_in, 1);
+    assert_int_equal(flow->bytes_in, ip_total_len);
+
+    dpdk_reasm_get_stats(reasm, &stats);
+    assert_int_equal(stats.completed, 1);
+    assert_int_equal(stats.pending_count, 0);
+    assert_int_equal(stats.used_bytes, 0);
+
+    dpdk_reasm_destroy(reasm);
+    flow_table_destroy(table);
+    dpi_engine_cleanup(dctx);
+    metadata_handlers_cleanup();
+}
+
+/* Reassembly disabled (reasm == NULL): fragments keep taking the legacy
+ * path - flows are created and nDPI skips non-first fragments */
+static void test_fragment_reasm_disabled(void **state)
+{
+    dpi_engine_config_t dcfg = {
+        .detection_tick_resolution = 1000,
+    };
+    dpi_engine_ctx_t *dctx = NULL;
+    flow_table_config_t config = {
+        .hash_size_per_shard = 1024,
+        .max_flows_per_shard = 100,
+        .num_shards = 1,
+        .timeout_tcp = 3600,
+    };
+    flow_table_t *table;
+    struct meta_test_pkt f1, f2;
+    struct rte_mbuf *m1, *m2;
+    struct dpi_flow_entry *flow1 = NULL, *flow2 = NULL;
+    uint16_t off;
+    int ret;
+
+    assert_int_equal(test_ensure_eal(), 0);
+    assert_int_equal(metadata_handlers_init(1000, -1), DPI_SUCCESS);
+    assert_int_equal(dpi_engine_init(&dcfg, &dctx), DPI_SUCCESS);
+
+    table = flow_table_create(&config, dctx);
+    assert_non_null(table);
+
+    /* First fragment: legacy path creates a flow (zero-offset key) */
+    m1 = meta_make_mbuf(&f1, sizeof(f1.data));
+    off = meta_build_eth(f1.data);
+    off += frag_build_ipv4_hdr(f1.data + off, 44, 0x701, 0, true);
+    off += meta_build_tcp(f1.data + off);
+    memcpy(f1.data + off, "AAAA", 4);
+    off += 4;
+    m1->data_len = off;
+    m1->pkt_len = off;
+
+    ret = flow_table_process_packet_ex(table, 0, m1, NULL, NULL, 0,
+                                       &flow1, NULL, NULL);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_non_null(flow1);
+
+    /* Non-first fragment: legacy fake-flow path, nDPI guard skips it */
+    m2 = meta_make_mbuf(&f2, sizeof(f2.data));
+    off = meta_build_eth(f2.data);
+    off += frag_build_ipv4_hdr(f2.data + off, 44, 0x701, 1, false);
+    memcpy(f2.data + off, "BBBB", 4);
+    off += 4;
+    m2->data_len = off;
+    m2->pkt_len = off;
+
+    ret = flow_table_process_packet_ex(table, 0, m2, NULL, NULL, 0,
+                                       &flow2, NULL, NULL);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_non_null(flow2);
+    assert_int_equal(flow2->protocol_detected, 0);
+
+    flow_table_destroy(table);
+    dpi_engine_cleanup(dctx);
+    metadata_handlers_cleanup();
+}
+
+/* ============================================================================
  * flow_table_clear Tests
  * ============================================================================ */
 
@@ -623,6 +809,8 @@ int main(void)
 
         /* metadata wiring tests */
         cmocka_unit_test(test_metadata_http_wiring),
+        cmocka_unit_test(test_fragment_reasm_injection),
+        cmocka_unit_test(test_fragment_reasm_disabled),
 
         /* timeout callback tests */
         cmocka_unit_test(test_timeout_callback_fires),

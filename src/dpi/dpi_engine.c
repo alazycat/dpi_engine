@@ -38,6 +38,7 @@
 
 #include "dpi_engine.h"
 #include "dpdk/dpdk_mbuf.h"
+#include "dpdk/dpdk_reasm.h"
 #include "common/log.h"
 #include "common/utils.h"
 
@@ -236,37 +237,53 @@ int dpi_process_packet(dpi_engine_ctx_t *ctx, struct ndpi_flow_struct *flow,
     return DPI_SUCCESS;
 }
 
-int dpi_process_raw_packet(dpi_engine_ctx_t *ctx, struct ndpi_flow_struct *flow,
-                           const uint8_t *data, uint16_t data_len,
-                           uint64_t timestamp,
-                           uint32_t src_ip, uint32_t dst_ip,
-                           uint16_t src_port, uint16_t dst_port,
-                           uint8_t protocol, dpi_proto_result_t *result)
+int dpi_process_assembled(dpi_engine_ctx_t *ctx, struct ndpi_flow_struct *flow,
+                          const struct dpdk_reasm_result *info,
+                          const uint8_t *datagram, uint32_t datagram_len,
+                          dpi_proto_result_t *result)
 {
-    ndpi_protocol proto;
     struct ndpi_flow_input_info input_info = {0};
+    ndpi_protocol proto;
+    uint64_t timestamp_ms;
 
-    if (ctx == NULL || flow == NULL || data == NULL || result == NULL) {
+    if (ctx == NULL || flow == NULL || info == NULL ||
+        datagram == NULL || result == NULL || datagram_len == 0) {
         return -DPI_EINVAL;
     }
 
     ctx->stats.packets_processed++;
 
-    /* Set flow input info */
-    input_info.in_pkt_dir = 0;
+    /* Flow input comes from the cached first-fragment headers */
+    if (info->src_ip.family == DPI_IP_FAMILY_IPV4) {
+        flow->c_address.v4 = info->src_ip.v4;
+        flow->s_address.v4 = info->dst_ip.v4;
+    } else {
+        memcpy(flow->c_address.v6, info->src_ip.v6, 16);
+        memcpy(flow->s_address.v6, info->dst_ip.v6, 16);
+    }
+    flow->l4_proto = info->ip_proto;
+
+    /* nDPI expects host-order ports */
+    flow->c_port = rte_be_to_cpu_16(info->src_port);
+    flow->s_port = rte_be_to_cpu_16(info->dst_port);
+
+    timestamp_ms = dpi_mono_ms();
+
+    input_info.in_pkt_dir = 0; /* unknown direction */
     input_info.seen_flow_beginning = 0;
 
-    /* Set flow addresses in nDPI 5.0 format */
-    flow->c_address.v4 = src_ip;
-    flow->s_address.v4 = dst_ip;
-    flow->c_port = src_port;
-    flow->s_port = dst_port;
-    flow->l4_proto = protocol;
+    /* nDPI takes a 16-bit packet length; clamping the tail of a jumbo
+     * datagram never affects protocol detection */
+    if (datagram_len > 65535) {
+        datagram_len = 65535;
+    }
 
-    /* Process with nDPI */
-    proto = ndpi_detection_process_packet(ctx->ndpi, flow,
-                                          data, data_len,
-                                          timestamp,
+    /* nDPI parses the datagram itself: pointer to the IP header and the
+     * captured length from there on (headers plus payload), same feed as
+     * dpi_process_packet for atomic packets. */
+    proto = ndpi_detection_process_packet(ctx->ndpi, flow, datagram,
+                                          (uint16_t)datagram_len,
+                                          timestamp_ms,
                                           &input_info);
 
     /* Fill result */

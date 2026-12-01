@@ -21,6 +21,9 @@
 extern "C" {
 #endif
 
+/* Defined in dpdk/dpdk_reasm.h; passed by pointer to flow_table_process_packet_ex */
+struct dpdk_reasm_table;
+
 struct dpi_flow_entry;
 
 /* ============================================================================
@@ -137,6 +140,41 @@ int flow_table_process_packet(flow_table_t *table,
                                uint32_t shard_id,
                                struct rte_mbuf *mbuf,
                                struct dpi_flow_entry **flow);
+
+/**
+ * @brief Process packet and update flow, with fragment reassembly
+ *
+ * Same contract as flow_table_process_packet, plus:
+ * - Fragment packets are handed to the caller-owned (per-worker)
+ *   reassembly table and never open flows; PENDING/REJECTED returns
+ *   -DPI_E_DPI_FRAGMENT with *flow untouched.
+ * - On datagram completion the flow is created from the first
+ *   fragment's cached headers (real ports), nDPI runs on the whole
+ *   assembled datagram, and the assembled_payload/assembled_len out
+ *   params point to the L4 payload inside scratch_buf (valid until the
+ *   next submit).
+ *
+ * @param table Flow table handle
+ * @param shard_id Shard index (worker ID == RX queue ID)
+ * @param mbuf Packet mbuf (contains RSS hash)
+ * @param reasm Per-worker reassembly table (NULL = disabled, legacy path)
+ * @param scratch_buf Output buffer for the assembled datagram, at least
+ *                    DPDK_REASM_OUT_BUF_SIZE bytes (required reasm != NULL)
+ * @param scratch_cap scratch_buf capacity
+ * @param flow Output flow entry
+ * @param assembled_payload Optional output: L4 payload pointer
+ * @param assembled_len Optional output: L4 payload length
+ * @return DPI_SUCCESS, -DPI_E_DPI_FRAGMENT (fragment absorbed), or a
+ *         negative error code
+ */
+int flow_table_process_packet_ex(flow_table_t *table,
+                                 uint32_t shard_id,
+                                 struct rte_mbuf *mbuf,
+                                 struct dpdk_reasm_table *reasm,
+                                 uint8_t *scratch_buf, uint32_t scratch_cap,
+                                 struct dpi_flow_entry **flow,
+                                 const uint8_t **assembled_payload,
+                                 uint32_t *assembled_len);
 
 /* ============================================================================
  * Flow Timeout Management (Per-Shard)

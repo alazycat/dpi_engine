@@ -48,6 +48,9 @@ extern "C" {
 /** Hard upper bound for per-datagram fragment count (config validation) */
 #define DPDK_REASM_MAX_FRAGMENTS_CAP 256
 
+/** Output buffer size for one reassembled datagram (submit out_buf) */
+#define DPDK_REASM_OUT_BUF_SIZE  65536
+
 /**
  * @brief Reassembly table configuration (per worker/shard)
  */

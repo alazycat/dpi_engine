@@ -29,6 +29,7 @@
 #include "common/utils.h"
 #include "dpdk/dpdk_port.h"
 #include "dpdk/dpdk_mbuf.h"
+#include "dpdk/dpdk_reasm.h"
 #include "dpi/dpi_engine.h"
 #include "dpi/dpi_flow.h"
 #include "dpi/dpi_flow_shard.h"
@@ -66,6 +67,8 @@ struct worker_context {
     struct sharded_flow_table *flow_table;
     struct ipc_multi_ctx *ipc_ctx;
     struct file_detector_ctx *file_detector;
+    struct dpdk_reasm_table *reasm;   /**< NULL = reassembly disabled */
+    uint8_t *assemble_buf;            /**< Assembled-datagram scratch */
 };
 
 /* Flow timeout callback: abort in-progress transfers and notify the
@@ -198,25 +201,51 @@ static int worker_loop(void *arg)
 
         /* Process each packet */
         for (i = 0; i < nb_rx; i++) {
-            /* Process packet through sharded flow table */
-            ret = flow_table_process_packet(ctx->flow_table, ctx->worker_id,
-                                            mbufs[i], &flow);
+            const uint8_t *assembled_payload = NULL;
+            uint32_t assembled_len = 0;
+
+            /* Process packet through sharded flow table, feeding
+             * fragments to the worker's reassembly table (phase 4) */
+            ret = flow_table_process_packet_ex(ctx->flow_table, ctx->worker_id,
+                                               mbufs[i], ctx->reasm,
+                                               ctx->assemble_buf,
+                                               DPDK_REASM_OUT_BUF_SIZE,
+                                               &flow, &assembled_payload,
+                                               &assembled_len);
 
             if (ret == DPI_SUCCESS) {
                 packets_processed++;
 
                 /* Check if protocol was detected */
                 if (flow->protocol_detected) {
-                    /* Metadata extraction is handled in flow_table_process_packet */
+                    /* Metadata extraction is handled in
+                     * flow_table_process_packet_ex */
 
-                    /* File transfer detection */
+                    /* File transfer detection: assembled datagrams
+                     * provide the L4 payload directly (no re-parse of
+                     * the first-fragment mbuf); atomic packets parse
+                     * the mbuf as before. */
                     if (ctx->file_detector != NULL) {
-                        struct dpi_pkt_info pkt_info;
-                        ret = dpi_mbuf_parse(mbufs[i], &pkt_info);
-                        if (ret == DPI_SUCCESS && pkt_info.payload_len > 0) {
+                        const uint8_t *payload;
+                        uint32_t payload_len;
+
+                        if (assembled_payload != NULL) {
+                            payload = assembled_payload;
+                            payload_len = assembled_len;
+                        } else {
+                            struct dpi_pkt_info pkt_info;
+
+                            payload = NULL;
+                            payload_len = 0;
+                            if (dpi_mbuf_parse(mbufs[i], &pkt_info) == DPI_SUCCESS) {
+                                payload = pkt_info.payload;
+                                payload_len = pkt_info.payload_len;
+                            }
+                        }
+                        if (payload != NULL && payload_len > 0) {
                             file_detector_check(ctx->file_detector, ctx->worker_id,
                                                 flow,
-                                                pkt_info.payload, pkt_info.payload_len);
+                                                payload, payload_len);
                         }
                     }
                 }
@@ -238,6 +267,12 @@ static int worker_loop(void *arg)
                 LOG_DEBUG("Worker %u: timed out %u flows",
                           ctx->worker_id, timed_out);
             }
+
+            /* Expire incomplete reassembly tasks (per-worker table) */
+            if (ctx->reasm != NULL) {
+                dpdk_reasm_check_timeouts(ctx->reasm, time(NULL));
+            }
+
             last_cleanup = now;
         }
 
@@ -491,6 +526,32 @@ int main(int argc, char **argv)
         worker_ctxs[i].flow_table = flow_table;
         worker_ctxs[i].ipc_ctx = ipc_ctx;
         worker_ctxs[i].file_detector = file_detector;
+
+        /* Per-worker fragment reassembly (phase 4); creation failures
+         * degrade to the disabled path with the legacy behavior */
+        if (config_get_bool("reasm", "enabled", true)) {
+            struct dpdk_reasm_config rcfg = {
+                .max_pending = config_get_uint("reasm", "max_pending", 256),
+                .byte_budget = config_get_uint("reasm", "byte_budget_mb", 2)
+                               * 1024 * 1024,
+                .max_fragments = config_get_uint("reasm", "max_fragments", 64),
+                .timeout_seconds = config_get_uint("reasm", "timeout_seconds", 30),
+            };
+
+            worker_ctxs[i].reasm = dpdk_reasm_create(&rcfg, -1);
+            if (worker_ctxs[i].reasm == NULL) {
+                LOG_WARN("Worker %u: reassembly table creation failed, "
+                         "reassembly disabled", i);
+            } else {
+                worker_ctxs[i].assemble_buf = calloc(1, DPDK_REASM_OUT_BUF_SIZE);
+                if (worker_ctxs[i].assemble_buf == NULL) {
+                    LOG_WARN("Worker %u: assemble buffer allocation failed, "
+                             "reassembly disabled", i);
+                    dpdk_reasm_destroy(worker_ctxs[i].reasm);
+                    worker_ctxs[i].reasm = NULL;
+                }
+            }
+        }
     }
 
     /* Verify enough worker lcores are available for all RX queues */
@@ -543,6 +604,12 @@ int main(int argc, char **argv)
     /* Cleanup */
     LOG_INFO("Shutting down...");
 
+    for (i = 0; i < g_app_config.num_workers; i++) {
+        if (worker_ctxs[i].reasm != NULL) {
+            dpdk_reasm_destroy(worker_ctxs[i].reasm);
+        }
+        free(worker_ctxs[i].assemble_buf);
+    }
     free(worker_ctxs);
     if (file_detector) file_detector_cleanup(file_detector);
     dpdk_port_stop(port_ctx);

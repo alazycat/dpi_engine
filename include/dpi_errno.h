@@ -69,6 +69,7 @@ extern "C" {
 #define DPI_E_DPI_TIMEOUT   (DPI_ERR_DPI_BASE - 4)       /* Flow timeout */
 #define DPI_E_DPI_DETECT    (DPI_ERR_DPI_BASE - 5)       /* Detection failed */
 #define DPI_E_DPI_OVERFLOW  (DPI_ERR_DPI_BASE - 6)       /* Flow table full */
+#define DPI_E_DPI_FRAGMENT  (DPI_ERR_DPI_BASE - 7)       /* Absorbed by reassembly */
 
 /* ============================================================================
  * Metadata Errors (1300-1399)

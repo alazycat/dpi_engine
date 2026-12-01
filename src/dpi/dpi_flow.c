@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <netinet/in.h>
 
 #include <rte_ether.h>
 #include <rte_ip.h>
@@ -20,6 +21,7 @@
 #include "dpi_flow_shard.h"
 #include "dpi_engine.h"
 #include "dpdk/dpdk_mbuf.h"
+#include "dpdk/dpdk_reasm.h"
 #include "common/log.h"
 #include "common/utils.h"
 #include "metadata/metadata_handler.h"
@@ -225,26 +227,26 @@ int flow_table_delete(flow_table_t *table,
 /* Phase-1 minimal metadata wiring: incremental handler state is fed per
  * packet, final metadata is extracted once and logged. Structured output
  * channels come in phase 3. */
-static void flow_entry_extract_metadata(struct dpi_flow_entry *entry,
-                                         struct rte_mbuf *mbuf,
-                                         uint32_t worker_id,
-                                         const struct flow_key *key,
-                                         bool is_from_client)
+static void flow_entry_extract_metadata_buf(struct dpi_flow_entry *entry,
+                                            const uint8_t *payload,
+                                            uint32_t payload_len,
+                                            uint32_t worker_id,
+                                            const struct flow_key *key,
+                                            bool is_from_client)
 {
-    struct dpi_pkt_info info;
     metadata_result_t meta;
     char json[1024];
     char key_str[160];
     int ret;
 
-    if (dpi_mbuf_parse(mbuf, &info) != DPI_SUCCESS || info.payload_len == 0) {
+    if (payload == NULL || payload_len == 0) {
         return;
     }
 
     /* Feed incremental parsers */
     if (entry->meta_handler->process_packet != NULL && entry->meta_state != NULL) {
-        entry->meta_handler->process_packet(info.payload,
-                                             (uint16_t)info.payload_len,
+        entry->meta_handler->process_packet(payload,
+                                             (uint16_t)payload_len,
                                              is_from_client,
                                              entry->meta_state);
     }
@@ -282,10 +284,67 @@ static void flow_entry_extract_metadata(struct dpi_flow_entry *entry,
     }
 }
 
+static void flow_entry_extract_metadata(struct dpi_flow_entry *entry,
+                                         struct rte_mbuf *mbuf,
+                                         uint32_t worker_id,
+                                         const struct flow_key *key,
+                                         bool is_from_client)
+{
+    struct dpi_pkt_info info;
+
+    if (dpi_mbuf_parse(mbuf, &info) != DPI_SUCCESS || info.payload_len == 0) {
+        return;
+    }
+
+    flow_entry_extract_metadata_buf(entry, info.payload, info.payload_len,
+                                    worker_id, key, is_from_client);
+}
+
+/* Locate the L4 payload of an assembled datagram. UDP/TCP header lengths
+ * come from the reassembled bytes; other protocols expose the whole
+ * post-L3 part (metadata handlers and file detection are UDP/TCP only). */
+static void flow_assembled_l4_payload(const struct dpdk_reasm_result *rr,
+                                      const uint8_t *datagram,
+                                      const uint8_t **payload,
+                                      uint32_t *payload_len)
+{
+    uint32_t hdr_len = 0;
+    uint32_t total = rr->total_len;
+    uint32_t l3 = rr->l3_len;
+
+    if (rr->ip_proto == IPPROTO_UDP) {
+        hdr_len = 8;
+    } else if (rr->ip_proto == IPPROTO_TCP && total >= l3 + 20) {
+        uint32_t h = (uint32_t)(datagram[l3 + 12] >> 4) * 4;
+
+        hdr_len = (h >= 20 && h <= 60) ? h : 20;
+    }
+
+    if (l3 + hdr_len > total) {
+        hdr_len = (total > l3) ? total - l3 : 0;
+    }
+
+    *payload = datagram + l3 + hdr_len;
+    *payload_len = total - l3 - hdr_len;
+}
+
 int flow_table_process_packet(flow_table_t *table,
                                uint32_t shard_id,
                                struct rte_mbuf *mbuf,
                                struct dpi_flow_entry **flow)
+{
+    return flow_table_process_packet_ex(table, shard_id, mbuf, NULL,
+                                        NULL, 0, flow, NULL, NULL);
+}
+
+int flow_table_process_packet_ex(flow_table_t *table,
+                                 uint32_t shard_id,
+                                 struct rte_mbuf *mbuf,
+                                 struct dpdk_reasm_table *reasm,
+                                 uint8_t *scratch_buf, uint32_t scratch_cap,
+                                 struct dpi_flow_entry **flow,
+                                 const uint8_t **assembled_payload,
+                                 uint32_t *assembled_len)
 {
     struct flow_key key;
     struct flow_table_shard *shard;
@@ -305,6 +364,108 @@ int flow_table_process_packet(flow_table_t *table,
     shard = flow_table_get_shard(table, shard_id);
     if (shard == NULL) {
         return -DPI_EINVAL;
+    }
+
+    /* Fragment bypass: fragments are absorbed by the per-worker
+     * reassembly table and never open (fake) flows. With reasm == NULL
+     * the legacy path below is taken unchanged. */
+    if (reasm != NULL) {
+        struct dpi_pkt_info info;
+        struct dpdk_reasm_result rr;
+        bool is_from_initiator;
+        const uint8_t *l4_payload;
+        uint32_t l4_len;
+
+        ret = dpi_mbuf_parse(mbuf, &info);
+        if (ret != DPI_SUCCESS) {
+            return ret;
+        }
+
+        if (info.is_fragment) {
+            ret = dpdk_reasm_submit(reasm, &info, mbuf, scratch_buf,
+                                    scratch_cap, &rr);
+            if (ret == DPDK_REASM_PENDING || ret == DPDK_REASM_REJECTED) {
+                return -DPI_E_DPI_FRAGMENT;
+            }
+            if (ret < 0) {
+                return ret;  /* scratch too small or bad arguments */
+            }
+
+            /* COMPLETED: flow key from the first fragment's cached
+             * headers (real ports), then the normal detection pipeline
+             * on the whole assembled datagram. */
+            memset(&key, 0, sizeof(key));
+            key.src_ip = rr.src_ip;
+            key.dst_ip = rr.dst_ip;
+            key.src_port = rr.src_port;
+            key.dst_port = rr.dst_port;
+            key.protocol = rr.ip_proto;
+            key.vlan_id = rr.vlan_id;
+
+            entry = flow_shard_find_or_create(shard, &key, 0, true, &is_new);
+            if (entry == NULL) {
+                return -DPI_ENOMEM;
+            }
+
+            if (is_new) {
+                memcpy(&entry->init_src_ip, &key.src_ip,
+                       sizeof(struct dpi_ip_addr));
+                entry->init_src_port = key.src_port;
+            }
+
+            if (!entry->protocol_detected && table->dpi_ctx != NULL) {
+                ret = dpi_process_assembled(table->dpi_ctx,
+                                            entry->ndpi_flow, &rr,
+                                            scratch_buf, rr.total_len,
+                                            &result);
+                if (ret == DPI_SUCCESS && result.detected) {
+                    entry->protocol_id = result.protocol_id;
+                    entry->protocol_detected = 1;
+                    entry->detection_confidence = result.confidence;
+
+                    /* Attach the metadata handler registered for this
+                     * protocol */
+                    entry->meta_handler =
+                        metadata_handler_find(entry->protocol_id);
+                }
+            }
+
+            is_from_initiator =
+                (dpi_ip_addr_cmp(&key.src_ip, &entry->init_src_ip) == 0) &&
+                (key.src_port == entry->init_src_port);
+
+            flow_assembled_l4_payload(&rr, scratch_buf, &l4_payload, &l4_len);
+
+            if (entry->protocol_detected && entry->meta_handler != NULL &&
+                !entry->meta_complete) {
+                flow_entry_extract_metadata_buf(entry, l4_payload, l4_len,
+                                                shard_id, &key,
+                                                is_from_initiator);
+            }
+
+            /* One assembled datagram counts as one packet carrying the
+             * full datagram length (no L2 overhead; design 4.4) */
+            if (is_from_initiator) {
+                entry->packets_in++;
+                entry->bytes_in += rr.total_len;
+            } else {
+                entry->packets_out++;
+                entry->bytes_out += rr.total_len;
+            }
+
+            entry->last_seen = time(NULL);
+
+            if (assembled_payload != NULL) {
+                *assembled_payload = l4_payload;
+            }
+            if (assembled_len != NULL) {
+                *assembled_len = l4_len;
+            }
+
+            *flow = entry;
+            return DPI_SUCCESS;
+        }
+        /* atomic packet: falls through to the legacy path */
     }
 
     /* Extract flow key from packet */
