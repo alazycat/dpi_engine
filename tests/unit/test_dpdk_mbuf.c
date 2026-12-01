@@ -481,6 +481,43 @@ static uint16_t build_udp(uint8_t *p, uint16_t sport, uint16_t dport,
     return (uint16_t)sizeof(struct rte_udp_hdr);
 }
 
+/* Generic IPv6 extension header spanning exactly one 8-byte unit */
+static uint16_t build_ipv6_ext(uint8_t *p, uint8_t next_proto)
+{
+    memset(p, 0, 8);
+    p[0] = next_proto;
+    p[1] = 0; /* Hdr Ext Len: total = (0 + 1) * 8 = 8 */
+
+    return 8;
+}
+
+/* AH extension header spanning one minimal 12-byte unit */
+static uint16_t build_ipv6_ah(uint8_t *p, uint8_t next_proto)
+{
+    memset(p, 0, 12);
+    p[0] = next_proto;
+    p[1] = 1; /* length in 4-byte units: total = (1 + 2) * 4 = 12 */
+
+    return 12;
+}
+
+/* Fragment extension header (fixed 8 bytes) */
+static uint16_t build_ipv6_frag(uint8_t *p, uint8_t next_proto,
+                                uint16_t offset_units, bool more,
+                                uint32_t ident)
+{
+    uint16_t off_m;
+
+    memset(p, 0, 8);
+    p[0] = next_proto;
+    /* 13-bit offset (8-byte units) | 2 reserved bits | M flag */
+    off_m = (uint16_t)((offset_units << 3) | (more ? 1 : 0));
+    *(uint16_t *)(p + 2) = rte_cpu_to_be_16(off_m);
+    *(uint32_t *)(p + 4) = rte_cpu_to_be_32(ident);
+
+    return 8;
+}
+
 static void test_parse_ipv4_tcp_ok(void **state)
 {
     struct test_pkt pkt;
@@ -708,6 +745,355 @@ static void test_parse_ipv6_udp_bad_dgram_len(void **state)
     assert_int_equal(info.pkt_type, DPI_PKT_IPV6_UDP);
     assert_int_equal(info.payload_len, 0);
     assert_null(info.payload);
+}
+
+static void test_parse_ipv6_hbh_tcp(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    uint16_t off = 0;
+    int ret;
+
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_HOPOPTS, 8 + 20 + 5);
+    off += build_ipv6_ext(pkt.data + off, IPPROTO_TCP);
+    off += build_tcp(pkt.data + off, 443, 55555);
+    memcpy(pkt.data + off, "hello", 5);
+    off += 5;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(info.pkt_type, DPI_PKT_IPV6_TCP);
+    assert_int_equal(info.ip_proto, IPPROTO_TCP);
+    assert_int_equal(info.l3_len, 40 + 8);
+    assert_int_equal(info.src_port, rte_cpu_to_be_16(443));
+    assert_int_equal(info.payload_len, 5);
+    assert_memory_equal(info.payload, "hello", 5);
+}
+
+static void test_parse_ipv6_routing_udp(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    uint16_t off = 0;
+    int ret;
+
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_ROUTING, 8 + 8 + 4);
+    off += build_ipv6_ext(pkt.data + off, IPPROTO_UDP);
+    off += build_udp(pkt.data + off, 50000, 53, 8 + 4);
+    memcpy(pkt.data + off, "resp", 4);
+    off += 4;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(info.pkt_type, DPI_PKT_IPV6_UDP);
+    assert_int_equal(info.ip_proto, IPPROTO_UDP);
+    assert_int_equal(info.l3_len, 40 + 8);
+    assert_int_equal(info.payload_len, 4);
+}
+
+static void test_parse_ipv6_multi_ext_tcp(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    uint16_t off = 0;
+    int ret;
+
+    /* hop-by-hop -> destination options -> routing -> TCP */
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_HOPOPTS, 24 + 20 + 5);
+    off += build_ipv6_ext(pkt.data + off, IPPROTO_DSTOPTS);
+    off += build_ipv6_ext(pkt.data + off, IPPROTO_ROUTING);
+    off += build_ipv6_ext(pkt.data + off, IPPROTO_TCP);
+    off += build_tcp(pkt.data + off, 1234, 80);
+    memcpy(pkt.data + off, "hello", 5);
+    off += 5;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(info.pkt_type, DPI_PKT_IPV6_TCP);
+    assert_int_equal(info.l3_len, 40 + 24);
+    assert_int_equal(info.src_port, rte_cpu_to_be_16(1234));
+    assert_int_equal(info.payload_len, 5);
+    assert_false(info.is_fragment);
+}
+
+static void test_parse_ipv6_ah_tcp(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    uint16_t off = 0;
+    int ret;
+
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_AH, 12 + 20 + 5);
+    off += build_ipv6_ah(pkt.data + off, IPPROTO_TCP);
+    off += build_tcp(pkt.data + off, 1000, 2000);
+    memcpy(pkt.data + off, "hello", 5);
+    off += 5;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(info.pkt_type, DPI_PKT_IPV6_TCP);
+    assert_int_equal(info.l3_len, 40 + 12);
+    assert_int_equal(info.src_port, rte_cpu_to_be_16(1000));
+    assert_int_equal(info.payload_len, 5);
+}
+
+static void test_parse_ipv6_frag_first_tcp(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    uint16_t off = 0;
+    int ret;
+
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_FRAGMENT, 8 + 20 + 5);
+    off += build_ipv6_frag(pkt.data + off, IPPROTO_TCP, 0, true, 0xDEADBEEF);
+    off += build_tcp(pkt.data + off, 443, 55555);
+    memcpy(pkt.data + off, "hello", 5);
+    off += 5;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(info.pkt_type, DPI_PKT_IPV6_TCP);
+    assert_int_equal(info.ip_proto, IPPROTO_TCP);
+    assert_true(info.is_fragment);
+    assert_true(info.is_first_fragment);
+    assert_int_equal(info.ip_id, 0xDEADBEEF);
+    assert_int_equal(info.src_port, rte_cpu_to_be_16(443));
+    assert_int_equal(info.payload_len, 5);
+}
+
+static void test_parse_ipv6_frag_nonfirst_udp(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    uint16_t off = 0;
+    int ret;
+
+    /* Offset > 0: no L4 header in this packet, ports must stay 0 */
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_FRAGMENT, 8 + 8);
+    off += build_ipv6_frag(pkt.data + off, IPPROTO_UDP, 2, true, 7);
+    memcpy(pkt.data + off, "Residual", 8);
+    off += 8;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(info.pkt_type, DPI_PKT_IPV6_OTHER);
+    assert_int_equal(info.ip_proto, IPPROTO_UDP);
+    assert_true(info.is_fragment);
+    assert_false(info.is_first_fragment);
+    assert_int_equal(info.ip_id, 7);
+    assert_int_equal(info.src_port, 0);
+    assert_int_equal(info.dst_port, 0);
+    assert_null(info.l4_hdr);
+    assert_int_equal(info.payload_len, 8);
+    assert_memory_equal(info.payload, "Residual", 8);
+}
+
+static void test_parse_ipv6_frag_atomic(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    uint16_t off = 0;
+    int ret;
+
+    /* Offset == 0 and M == 0: atomic fragment, not a fragmented packet */
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_FRAGMENT, 8 + 20 + 5);
+    off += build_ipv6_frag(pkt.data + off, IPPROTO_TCP, 0, false, 42);
+    off += build_tcp(pkt.data + off, 8080, 22);
+    memcpy(pkt.data + off, "hello", 5);
+    off += 5;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_false(info.is_fragment);
+    assert_false(info.is_first_fragment);
+    assert_int_equal(info.ip_id, 42);
+    assert_int_equal(info.pkt_type, DPI_PKT_IPV6_TCP);
+}
+
+static void test_parse_ipv6_ext_truncated(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    uint16_t off = 0;
+    int ret;
+
+    /* Extension header chain announces 8-byte header, only 4 captured */
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_HOPOPTS, 4);
+    memcpy(pkt.data + off, "\x06\x00\x00\x00", 4);
+    off += 4;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, -DPI_E_DPDK_MBUF);
+}
+
+static void test_parse_ipv6_ext_chain_too_long(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    uint16_t off = 0;
+    int i;
+    int ret;
+
+    /* Nine chained extension headers exceed the walk limit */
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_HOPOPTS, 9 * 8);
+    for (i = 0; i < 9; i++) {
+        off += build_ipv6_ext(pkt.data + off, IPPROTO_HOPOPTS);
+    }
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, -DPI_E_DPDK_MBUF);
+}
+
+static void test_parse_ipv6_icmpv6(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    uint16_t off = 0;
+    int ret;
+
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_ICMPV6, 8 + 4);
+    /* Echo request: type=128, code=0 */
+    pkt.data[off] = 128;
+    off += 8;
+    memcpy(pkt.data + off, "ping", 4);
+    off += 4;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(info.pkt_type, DPI_PKT_IPV6_ICMPV6);
+    assert_int_equal(info.ip_proto, IPPROTO_ICMPV6);
+    assert_int_equal(info.payload_len, 4);
+    assert_memory_equal(info.payload, "ping", 4);
+}
+
+static void test_parse_ipv6_vlan_tcp(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    uint16_t off = 0;
+    int ret;
+
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_VLAN);
+    off += build_vlan(pkt.data + off, 100, RTE_ETHER_TYPE_IPV6);
+    off += build_ipv6(pkt.data + off, IPPROTO_TCP, 20 + 5);
+    off += build_tcp(pkt.data + off, 12345, 443);
+    memcpy(pkt.data + off, "hello", 5);
+    off += 5;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(info.pkt_type, DPI_PKT_IPV6_TCP);
+    assert_int_equal(info.vlan_id, 100);
+    assert_int_equal(info.payload_len, 5);
+}
+
+static void test_parse_ipv4_frag_nonfirst_tcp(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    struct rte_ipv4_hdr *ip4;
+    uint16_t off = 0;
+    int ret;
+
+    /* MF flag set with offset = 1 (units of 8 bytes): non-initial fragment */
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV4);
+    off += build_ipv4(pkt.data + off, IPPROTO_TCP, 20 + 8);
+    ip4 = (struct rte_ipv4_hdr *)(pkt.data + 14);
+    ip4->fragment_offset = rte_cpu_to_be_16(0x2001); /* MF | offset=1 */
+    memcpy(pkt.data + off, "Residual", 8);
+    off += 8;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(info.pkt_type, DPI_PKT_IPV4_OTHER);
+    assert_true(info.is_fragment);
+    assert_false(info.is_first_fragment);
+    assert_int_equal(info.src_port, 0);
+    assert_int_equal(info.dst_port, 0);
+    assert_null(info.l4_hdr);
+    assert_int_equal(info.payload_len, 8);
 }
 
 static void test_parse_multiseg_rejected(void **state)
@@ -1048,6 +1434,18 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_parse_ipv4_udp_bad_dgram_len, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_parse_ipv6_tcp_ok, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_parse_ipv6_udp_bad_dgram_len, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv6_hbh_tcp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv6_routing_udp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv6_multi_ext_tcp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv6_ah_tcp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv6_frag_first_tcp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv6_frag_nonfirst_udp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv6_frag_atomic, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv6_ext_truncated, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv6_ext_chain_too_long, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv6_icmpv6, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv6_vlan_tcp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv4_frag_nonfirst_tcp, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_parse_multiseg_rejected, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_parse_arp, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_parse_eth_only, test_setup, test_teardown),

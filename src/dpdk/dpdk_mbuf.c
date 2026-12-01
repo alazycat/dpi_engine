@@ -159,6 +159,28 @@ static int parse_ipv4(const struct rte_mbuf *mbuf, uint16_t l3_offset,
     /* Parse L4 */
     l4_offset = l3_offset + ip_hdr_len;
 
+    /* Non-initial fragments carry residual payload only: the L4 header
+     * lives in the first fragment, so ports must never be parsed from
+     * fragment data. */
+    if (info->is_fragment && !info->is_first_fragment) {
+        info->l4_hdr = NULL;
+        info->pkt_type = DPI_PKT_IPV4_OTHER;
+
+        if (l4_offset <= pkt_len) {
+            uint32_t claimed;
+            uint16_t avail = pkt_len - l4_offset;
+
+            claimed = (info->l3_total_len > ip_hdr_len)
+                          ? (uint32_t)(info->l3_total_len - ip_hdr_len) : 0;
+            info->payload_len = (claimed < avail) ? claimed : avail;
+            if (info->payload_len > 0) {
+                info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
+                                                          l4_offset);
+            }
+        }
+        return DPI_SUCCESS;
+    }
+
     switch (ip_hdr->next_proto_id) {
     case IPPROTO_TCP: {
         const struct rte_tcp_hdr *tcp_hdr;
@@ -274,14 +296,36 @@ static int parse_ipv4(const struct rte_mbuf *mbuf, uint16_t l3_offset,
     return DPI_SUCCESS;
 }
 
+/* Maximum number of extension headers to walk (loop protection) */
+#define IPV6_EXT_MAX_COUNT  8
+
 /**
- * @brief Parse IPv6 header
+ * @brief Check if the protocol number is an IPv6 extension header
+ */
+static bool is_ipv6_ext_header(uint8_t proto)
+{
+    switch (proto) {
+    case IPPROTO_HOPOPTS:
+    case IPPROTO_ROUTING:
+    case IPPROTO_FRAGMENT:
+    case IPPROTO_AH:
+    case IPPROTO_DSTOPTS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/**
+ * @brief Parse IPv6 header and extension header chain
  */
 static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
                        struct dpi_pkt_info *info)
 {
     const struct rte_ipv6_hdr *ip6_hdr;
     uint16_t pkt_len;
+    uint16_t ext_len;
+    uint16_t l4_offset;
 
     pkt_len = rte_pktmbuf_data_len(mbuf);
 
@@ -301,20 +345,97 @@ static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
     dpi_ip_addr_set_v6(&info->src_ip, ip6_hdr->src_addr.a);
     dpi_ip_addr_set_v6(&info->dst_ip, ip6_hdr->dst_addr.a);
 
-    info->ip_proto = ip6_hdr->proto;
     info->ip_ttl = ip6_hdr->hop_limits;
     info->ip_tos = (ip6_hdr->vtc_flow >> 20) & 0xFF;  /* Traffic class */
-    info->ip_id = 0;  /* IPv6 doesn't have IP ID */
+    info->ip_id = 0;
 
-    /* IPv6 doesn't have fragmentation in base header (extension headers handle it) */
     info->is_fragment = false;
     info->is_first_fragment = false;
 
+    /* Walk the extension-header chain to locate the real L4 protocol and
+     * the start of the transport header. All extension headers except the
+     * fragment header (fixed 8 bytes) and AH (4-byte length units) encode
+     * their length in 8-byte units. Bail out on truncation or oversized
+     * chains so we never read past the captured data. */
+    {
+        uint16_t ext_total = IPV6_HEADER_LEN;
+        uint8_t ext_count = 0;
+        uint8_t next_proto = ip6_hdr->proto;
+        uint32_t frag_id = 0;
+        uint16_t frag_off_units = 0;
+        bool frag_more = false;
+        bool has_frag = false;
+
+        while (is_ipv6_ext_header(next_proto)) {
+            const uint8_t *ext_hdr;
+            uint16_t hdr_len;
+            uint16_t off_m;
+
+            if (ext_count >= IPV6_EXT_MAX_COUNT ||
+                l3_offset + ext_total + 8 > pkt_len) {
+                return -DPI_E_DPDK_MBUF;
+            }
+
+            ext_hdr = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
+                                                l3_offset + ext_total);
+
+            if (next_proto == IPPROTO_FRAGMENT) {
+                off_m = rte_be_to_cpu_16(*(const uint16_t *)(ext_hdr + 2));
+
+                frag_off_units = off_m >> 3;
+                frag_more = (off_m & 0x1) != 0;
+                frag_id = rte_be_to_cpu_32(*(const uint32_t *)(ext_hdr + 4));
+                has_frag = true;
+                hdr_len = 8;
+            } else if (next_proto == IPPROTO_AH) {
+                hdr_len = ((uint16_t)ext_hdr[1] + 2) * 4;
+            } else {
+                hdr_len = ((uint16_t)ext_hdr[1] + 1) * 8;
+            }
+
+            ext_total += hdr_len;
+            ext_count++;
+            next_proto = ext_hdr[0];
+        }
+
+        info->ip_proto = next_proto;
+        info->l3_len = ext_total;
+
+        if (has_frag) {
+            info->ip_id = frag_id;
+            info->is_fragment = frag_off_units > 0 || frag_more;
+            info->is_first_fragment = info->is_fragment && frag_off_units == 0;
+        }
+
+        ext_len = (uint16_t)(ext_total - IPV6_HEADER_LEN);
+        l4_offset = l3_offset + ext_total;
+    }
+
+    /* Non-initial fragments carry residual payload only: the L4 header
+     * lives in the first fragment, so ports must never be parsed from
+     * fragment data. */
+    if (info->is_fragment && !info->is_first_fragment) {
+        info->l4_hdr = NULL;
+        info->pkt_type = DPI_PKT_IPV6_OTHER;
+
+        if (l4_offset <= pkt_len) {
+            uint32_t claimed = rte_be_to_cpu_16(ip6_hdr->payload_len);
+            uint16_t avail = pkt_len - l4_offset;
+
+            claimed = (claimed > ext_len) ? (claimed - ext_len) : 0;
+            info->payload_len = (claimed < avail) ? claimed : avail;
+            if (info->payload_len > 0) {
+                info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
+                                                          l4_offset);
+            }
+        }
+        return DPI_SUCCESS;
+    }
+
     /* Parse L4 */
-    switch (ip6_hdr->proto) {
+    switch (info->ip_proto) {
     case IPPROTO_TCP: {
         const struct rte_tcp_hdr *tcp_hdr;
-        uint16_t l4_offset = l3_offset + IPV6_HEADER_LEN;
         uint16_t tcp_hdr_len;
 
         if (l4_offset + TCP_HEADER_MIN > pkt_len) {
@@ -332,12 +453,14 @@ static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
         info->tcp_flags = tcp_hdr->tcp_flags;
         info->pkt_type = DPI_PKT_IPV6_TCP;
 
-        /* Calculate payload length, clamped to captured data */
+        /* Calculate payload length, clamped to captured data; the IPv6
+         * payload_len includes the extension headers too */
         if (l4_offset + tcp_hdr_len <= pkt_len) {
             uint32_t claimed = rte_be_to_cpu_16(ip6_hdr->payload_len);
+            uint32_t overhead = (uint32_t)ext_len + tcp_hdr_len;
             uint16_t avail = pkt_len - (l4_offset + tcp_hdr_len);
 
-            claimed = (claimed > tcp_hdr_len) ? (claimed - tcp_hdr_len) : 0;
+            claimed = (claimed > overhead) ? (claimed - overhead) : 0;
             info->payload_len = (claimed < avail) ? claimed : avail;
             if (info->payload_len > 0) {
                 info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
@@ -349,7 +472,6 @@ static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
 
     case IPPROTO_UDP: {
         const struct rte_udp_hdr *udp_hdr;
-        uint16_t l4_offset = l3_offset + IPV6_HEADER_LEN;
 
         if (l4_offset + UDP_HEADER_LEN > pkt_len) {
             info->pkt_type = DPI_PKT_IPV6_UDP;
@@ -380,38 +502,37 @@ static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
     }
 
     case IPPROTO_ICMPV6: {
-        uint16_t icmp_offset = l3_offset + IPV6_HEADER_LEN;
-
-        info->l4_hdr = rte_pktmbuf_mtod_offset(mbuf, const void *, icmp_offset);
+        info->l4_hdr = rte_pktmbuf_mtod_offset(mbuf, const void *, l4_offset);
         info->l4_len = ICMP_HEADER_LEN;
         info->pkt_type = DPI_PKT_IPV6_ICMPV6;
 
         /* Payload after the fixed ICMPv6 header, clamped to captured data */
-        if (icmp_offset + ICMP_HEADER_LEN <= pkt_len) {
+        if (l4_offset + ICMP_HEADER_LEN <= pkt_len) {
             uint32_t claimed = rte_be_to_cpu_16(ip6_hdr->payload_len);
-            uint16_t avail = pkt_len - (icmp_offset + ICMP_HEADER_LEN);
+            uint32_t overhead = (uint32_t)ext_len + ICMP_HEADER_LEN;
+            uint16_t avail = pkt_len - (l4_offset + ICMP_HEADER_LEN);
 
-            claimed = (claimed > ICMP_HEADER_LEN) ? (claimed - ICMP_HEADER_LEN) : 0;
+            claimed = (claimed > overhead) ? (claimed - overhead) : 0;
             info->payload_len = (claimed < avail) ? claimed : avail;
             if (info->payload_len > 0) {
                 info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
-                                                          icmp_offset + ICMP_HEADER_LEN);
+                                                          l4_offset + ICMP_HEADER_LEN);
             }
         }
         break;
     }
 
     default: {
-        uint16_t l4_offset = l3_offset + IPV6_HEADER_LEN;
-
         info->l4_hdr = NULL;
         info->pkt_type = DPI_PKT_IPV6_OTHER;
 
-        /* Unknown L4 protocol: expose everything after the IPv6 header */
+        /* Unknown L4 protocol: expose everything after the IPv6 and
+         * extension headers */
         if (l4_offset <= pkt_len) {
             uint32_t claimed = rte_be_to_cpu_16(ip6_hdr->payload_len);
             uint16_t avail = pkt_len - l4_offset;
 
+            claimed = (claimed > ext_len) ? (claimed - ext_len) : 0;
             info->payload_len = (claimed < avail) ? claimed : avail;
             if (info->payload_len > 0) {
                 info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
@@ -1075,7 +1196,7 @@ void dpi_mbuf_dump(const struct rte_mbuf *mbuf, const char *prefix)
                   dpi_pkt_type_str(info.pkt_type),
                   info.vlan_id);
 
-        if (info.l3_proto == 4) {
+        if (info.l3_proto == 4 || info.l3_proto == 6) {
             char src_ip[INET6_ADDRSTRLEN], dst_ip[INET6_ADDRSTRLEN];
             dpi_ip_addr_str(&info.src_ip, src_ip, sizeof(src_ip));
             dpi_ip_addr_str(&info.dst_ip, dst_ip, sizeof(dst_ip));

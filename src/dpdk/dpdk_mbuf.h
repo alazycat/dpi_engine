@@ -69,7 +69,7 @@ struct dpi_pkt_info {
     struct dpi_ip_addr dst_ip;              /**< Destination IP address */
 
     /* IP specific fields */
-    uint16_t ip_id;                         /**< IP identification (IPv4 only) */
+    uint32_t ip_id;                         /**< IP identification (IPv4 packet_id / IPv6 fragment ID) */
     uint8_t  ip_ttl;                        /**< TTL/HopLimit */
     uint8_t  ip_tos;                        /**< TOS/DSCP (IPv4) / Traffic class (IPv6) */
 
