@@ -15,19 +15,102 @@
 #include "common/utils.h"
 
 /* ============================================================================
+ * Incremental RESP Parser
+ * ============================================================================ */
+
+/* Merge fields decoded from a client command into the accumulated state. */
+static void redis_merge_command(meta_redis_state_t *st,
+                                const meta_redis_state_t *cmd)
+{
+    dpi_strlcpy(st->command, cmd->command, sizeof(st->command));
+    dpi_strlcpy(st->key, cmd->key, sizeof(st->key));
+    if (cmd->pattern[0] != '\0') {
+        dpi_strlcpy(st->pattern, cmd->pattern, sizeof(st->pattern));
+    }
+    if (cmd->db_index != 0) {
+        st->db_index = cmd->db_index;
+    }
+    st->op_type = cmd->op_type;
+    st->is_dangerous = cmd->is_dangerous;
+    st->key_count = cmd->key_count;
+}
+
+/* Merge fields decoded from a server response into the accumulated state. */
+static void redis_merge_response(meta_redis_state_t *st,
+                                 const meta_redis_state_t *resp)
+{
+    if (resp->auth_success != 0) {
+        st->auth_success = resp->auth_success;
+    }
+    if (resp->error_message[0] != '\0') {
+        dpi_strlcpy(st->error_message, resp->error_message,
+                    sizeof(st->error_message));
+        st->auth_success = 0;
+    }
+    if (resp->server_version[0] != '\0') {
+        dpi_strlcpy(st->server_version, resp->server_version,
+                    sizeof(st->server_version));
+    }
+    if (resp->value_size != 0) {
+        st->value_size = resp->value_size;
+    }
+}
+
+int meta_redis_process_packet(const uint8_t *payload, uint16_t payload_len,
+                              bool is_from_client, void *state)
+{
+    meta_redis_state_t *st = (meta_redis_state_t *)state;
+    meta_redis_state_t tmp;
+    int ret;
+
+    if (payload == NULL || st == NULL || payload_len == 0) {
+        return -DPI_EINVAL;
+    }
+
+    memset(&tmp, 0, sizeof(tmp));
+
+    if (is_from_client) {
+        ret = meta_redis_parse_command(payload, payload_len, &tmp);
+        if (ret == DPI_SUCCESS) {
+            redis_merge_command(st, &tmp);
+        }
+    } else {
+        ret = meta_redis_parse_response(payload, payload_len, &tmp);
+        if (ret == DPI_SUCCESS) {
+            redis_merge_response(st, &tmp);
+        }
+    }
+
+    /* Decoding failures leave the state untouched for later packets. */
+    return DPI_SUCCESS;
+}
+
+/* ============================================================================
  * Handler Interface Implementation
  * ============================================================================ */
 
 int meta_redis_extract(struct ndpi_flow_struct *ndpi_flow, void *output, void *state)
 {
-    meta_redis_state_t *redis = (meta_redis_state_t *)output;
-    (void)state;
+    meta_redis_state_t *out = (meta_redis_state_t *)output;
+    meta_redis_state_t *st = (meta_redis_state_t *)state;
 
-    if (ndpi_flow == NULL || redis == NULL) return -DPI_EINVAL;
-    memset(redis, 0, sizeof(meta_redis_state_t));
+    if (out == NULL) return -DPI_EINVAL;
 
-    if (ndpi_flow->host_server_name[0] != '\0') {
-        dpi_strlcpy(redis->server_version, ndpi_flow->host_server_name, sizeof(redis->server_version));
+    memset(out, 0, sizeof(meta_redis_state_t));
+
+    /* Prefer incrementally decoded state; keep the nDPI banner fallback
+     * for flows detected before the parser was wired in. */
+    if (st != NULL) {
+        memcpy(out, st, sizeof(meta_redis_state_t));
+    } else if (ndpi_flow != NULL && ndpi_flow->host_server_name[0] != '\0') {
+        dpi_strlcpy(out->server_version, ndpi_flow->host_server_name,
+                    sizeof(out->server_version));
+    }
+
+    if (out->command[0] == '\0' && out->server_version[0] == '\0' &&
+        out->error_message[0] == '\0' && out->auth_success == 0) {
+        /* Nothing useful yet; retry on later packets. */
+        return -DPI_EINVAL;
     }
 
     return DPI_SUCCESS;
@@ -340,8 +423,8 @@ static const metadata_handler_t redis_handler = {
     .protocol_id = PROTO_CUSTOM_REDIS,
     .metadata_type = META_TYPE_REDIS,
     .name = "Redis",
-    .state_size = 0,
-    .process_packet = NULL,
+    .state_size = sizeof(meta_redis_state_t),
+    .process_packet = meta_redis_process_packet,
     .extract = meta_redis_extract,
     .to_json = meta_redis_to_json,
 };

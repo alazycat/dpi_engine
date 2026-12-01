@@ -563,6 +563,76 @@ static void test_json_dangerous(void)
 }
 
 /* ============================================================================
+ * Incremental RESP Parser Tests (phase 7 wiring)
+ * ============================================================================ */
+
+static const char resp_get[] = "*2\r\n$3\r\nGET\r\n$4\r\nkey1\r\n";
+static const char resp_ok[] = "+OK\r\n";
+static const char resp_err[] = "-ERR unknown command\r\n";
+
+static void test_process_command(void)
+{
+    meta_redis_state_t st = {0}, out;
+
+    assert(meta_redis_process_packet((const uint8_t *)resp_get,
+                                     sizeof(resp_get) - 1, true, &st) == DPI_SUCCESS);
+    assert(strcmp(st.command, "GET") == 0);
+    assert(strcmp(st.key, "key1") == 0);
+    assert(st.op_type == REDIS_OP_READ);
+    assert(st.is_dangerous == 0);
+
+    assert(meta_redis_extract(NULL, &out, &st) == DPI_SUCCESS);
+    assert(strcmp(out.command, "GET") == 0);
+    test_pass("process_command");
+}
+
+static void test_process_response(void)
+{
+    meta_redis_state_t st = {0}, out;
+
+    assert(meta_redis_process_packet((const uint8_t *)resp_ok,
+                                     sizeof(resp_ok) - 1, false, &st) == DPI_SUCCESS);
+    assert(st.auth_success == 1);
+
+    assert(meta_redis_process_packet((const uint8_t *)resp_err,
+                                     sizeof(resp_err) - 1, false, &st) == DPI_SUCCESS);
+    assert(strcmp(st.error_message, "ERR unknown command") == 0);
+    assert(st.auth_success == 0);
+
+    assert(meta_redis_extract(NULL, &out, &st) == DPI_SUCCESS);
+    assert(strcmp(out.error_message, "ERR unknown command") == 0);
+    test_pass("process_response");
+}
+
+/* A later packet must merge into, not clear, the accumulated state
+ * (the underlying parsers memset their local output). */
+static void test_process_merges_not_clears(void)
+{
+    meta_redis_state_t st = {0}, out;
+
+    assert(meta_redis_process_packet((const uint8_t *)resp_get,
+                                     sizeof(resp_get) - 1, true, &st) == DPI_SUCCESS);
+    assert(meta_redis_process_packet((const uint8_t *)resp_ok,
+                                     sizeof(resp_ok) - 1, false, &st) == DPI_SUCCESS);
+
+    assert(strcmp(st.command, "GET") == 0);
+    assert(st.auth_success == 1);
+
+    assert(meta_redis_extract(NULL, &out, &st) == DPI_SUCCESS);
+    assert(strcmp(out.command, "GET") == 0);
+    assert(out.auth_success == 1);
+    test_pass("process_merges_not_clears");
+}
+
+static void test_process_empty_waits(void)
+{
+    meta_redis_state_t st = {0}, out;
+
+    assert(meta_redis_extract(NULL, &out, &st) == -DPI_EINVAL);
+    test_pass("process_empty_waits");
+}
+
+/* ============================================================================
  * Main Test Runner
  * ============================================================================ */
 
@@ -591,6 +661,12 @@ int main(void)
     test_response_ok();
     test_response_error();
     test_response_err_prefix();
+
+    /* Incremental parser tests */
+    test_process_command();
+    test_process_response();
+    test_process_merges_not_clears();
+    test_process_empty_waits();
 
     /* Dangerous command detection tests */
     test_dangerous_flushall();

@@ -239,6 +239,33 @@ static void flow_entry_attach_metadata(struct dpi_flow_entry *entry,
     }
 }
 
+/* Redis heuristic: nDPI 5.0 has no Redis dissector, so RESP traffic on
+ * the well-known port is identified here and mapped to PROTO_CUSTOM_REDIS.
+ * RESP messages start with one of the type bytes *, $, +, -, : */
+static bool redis_heuristic_match(uint16_t src_port, uint16_t dst_port,
+                                  const uint8_t *payload, uint16_t payload_len)
+{
+    uint16_t redis_port = htons(6379);
+
+    if (payload == NULL || payload_len == 0) {
+        return false;
+    }
+    if (src_port != redis_port && dst_port != redis_port) {
+        return false;
+    }
+
+    switch (payload[0]) {
+        case '*':
+        case '$':
+        case '+':
+        case '-':
+        case ':':
+            return true;
+        default:
+            return false;
+    }
+}
+
 /* Phase-1 minimal metadata wiring: incremental handler state is fed per
  * packet, final metadata is extracted once and logged. Structured output
  * channels come in phase 3. */
@@ -431,25 +458,37 @@ int flow_table_process_packet_ex(flow_table_t *table,
                 entry->init_src_port = rr.src_port;
             }
 
-            if (!entry->protocol_detected && table->dpi_ctx != NULL) {
-                ret = dpi_process_assembled(table->dpi_ctx,
-                                            entry->ndpi_flow, &rr,
-                                            scratch_buf, rr.total_len,
-                                            &result);
-                if (ret == DPI_SUCCESS && result.detected) {
-                    entry->protocol_id = result.protocol_id;
-                    entry->protocol_detected = 1;
-                    entry->detection_confidence = result.confidence;
-
-                    flow_entry_attach_metadata(entry, entry->protocol_id);
-                }
-            }
-
             is_from_initiator =
                 (dpi_ip_addr_cmp(&rr.src_ip, &entry->init_src_ip) == 0) &&
                 (rr.src_port == entry->init_src_port);
 
+            /* Assemble the L4 payload first: the Redis heuristic runs
+             * before nDPI detection (a RESP frame on 6379 is stronger
+             * evidence than an nDPI port guess). */
             flow_assembled_l4_payload(&rr, scratch_buf, &l4_payload, &l4_len);
+
+            if (!entry->protocol_detected) {
+                if (redis_heuristic_match(rr.src_port, rr.dst_port,
+                                          l4_payload, (uint16_t)l4_len)) {
+                    entry->protocol_id = PROTO_CUSTOM_REDIS;
+                    entry->protocol_detected = 1;
+                    entry->detection_confidence = 0; /* heuristic */
+
+                    flow_entry_attach_metadata(entry, entry->protocol_id);
+                } else if (table->dpi_ctx != NULL) {
+                    ret = dpi_process_assembled(table->dpi_ctx,
+                                                entry->ndpi_flow, &rr,
+                                                scratch_buf, rr.total_len,
+                                                &result);
+                    if (ret == DPI_SUCCESS && result.detected) {
+                        entry->protocol_id = result.protocol_id;
+                        entry->protocol_detected = 1;
+                        entry->detection_confidence = result.confidence;
+
+                        flow_entry_attach_metadata(entry, entry->protocol_id);
+                    }
+                }
+            }
 
             if (entry->protocol_detected && entry->meta_handler != NULL &&
                 !entry->meta_complete) {
@@ -510,15 +549,26 @@ int flow_table_process_packet_ex(flow_table_t *table,
         entry->init_src_port = pinfo.src_port;
     }
 
-    /* Process with DPI engine if not yet detected */
-    if (!entry->protocol_detected && table->dpi_ctx != NULL) {
-        ret = dpi_process_packet(table->dpi_ctx, entry->ndpi_flow, mbuf, &result);
-        if (ret == DPI_SUCCESS && result.detected) {
-            entry->protocol_id = result.protocol_id;
+    /* Process with DPI engine if not yet detected. The Redis heuristic
+     * runs first: RESP on the well-known port is a stronger signal than
+     * an nDPI port guess, which may map 6379 to an unrelated protocol. */
+    if (!entry->protocol_detected) {
+        if (redis_heuristic_match(pinfo.src_port, pinfo.dst_port,
+                                  pinfo.payload, pinfo.payload_len)) {
+            entry->protocol_id = PROTO_CUSTOM_REDIS;
             entry->protocol_detected = 1;
-            entry->detection_confidence = result.confidence;
+            entry->detection_confidence = 0; /* heuristic */
 
             flow_entry_attach_metadata(entry, entry->protocol_id);
+        } else if (table->dpi_ctx != NULL) {
+            ret = dpi_process_packet(table->dpi_ctx, entry->ndpi_flow, mbuf, &result);
+            if (ret == DPI_SUCCESS && result.detected) {
+                entry->protocol_id = result.protocol_id;
+                entry->protocol_detected = 1;
+                entry->detection_confidence = result.confidence;
+
+                flow_entry_attach_metadata(entry, entry->protocol_id);
+            }
         }
     }
 

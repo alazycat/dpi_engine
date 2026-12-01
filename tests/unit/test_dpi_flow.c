@@ -22,6 +22,7 @@
 #include "dpdk/dpdk_reasm.h"
 #include "metadata/metadata_handler.h"
 #include "metadata/meta_modbus.h"
+#include "metadata/meta_redis.h"
 #include "dpi_errno.h"
 
 /* ============================================================================
@@ -681,6 +682,70 @@ static void test_bidirectional_flow_same_entry(void **state)
     metadata_handlers_cleanup();
 }
 
+/* End-to-end: nDPI cannot detect Redis, so a RESP command on port 6379
+ * must be identified by the heuristic (PROTO_CUSTOM_REDIS), get the
+ * handler attached, and produce decoded metadata from the first packet. */
+static void test_metadata_redis_wiring(void **state)
+{
+    dpi_engine_config_t dcfg = {
+        .detection_tick_resolution = 1000,
+        .enable_protocol_guess = true,
+    };
+    dpi_engine_ctx_t *dctx = NULL;
+    flow_table_config_t config = {
+        .hash_size_per_shard = 1024,
+        .max_flows_per_shard = 100,
+        .num_shards = 1,
+        .timeout_tcp = 3600,
+    };
+    flow_table_t *table;
+    struct meta_test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct rte_tcp_hdr *tcp;
+    struct dpi_flow_entry *flow = NULL;
+    meta_redis_state_t *rd;
+    static const char resp[] = "*2\r\n$3\r\nGET\r\n$4\r\nkey1\r\n";
+    uint16_t off = 0;
+    int ret;
+
+    assert_int_equal(test_ensure_eal(), 0);
+    assert_int_equal(metadata_handlers_init(1000, -1), DPI_SUCCESS);
+    assert_int_equal(dpi_engine_init(&dcfg, &dctx), DPI_SUCCESS);
+    assert_non_null(dctx);
+
+    table = flow_table_create(&config, dctx);
+    assert_non_null(table);
+
+    /* RESP GET command: 10.0.0.1:40000 -> 10.0.0.2:6379 */
+    mbuf = meta_make_mbuf(&pkt, sizeof(pkt.data));
+    off += meta_build_eth(pkt.data);
+    off += meta_build_ipv4(pkt.data + off, 20 + 20 + sizeof(resp) - 1);
+    tcp = (struct rte_tcp_hdr *)(pkt.data + off);
+    off += meta_build_tcp(pkt.data + off);
+    tcp->dst_port = htons(6379);
+    memcpy(pkt.data + off, resp, sizeof(resp) - 1);
+    off += sizeof(resp) - 1;
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = flow_table_process_packet(table, 0, mbuf, &flow);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_non_null(flow);
+    assert_int_equal(flow->protocol_detected, 1);
+    assert_int_equal(flow->protocol_id, PROTO_CUSTOM_REDIS);
+    assert_non_null(flow->meta_handler);
+    assert_non_null(flow->meta_state);
+    assert_int_equal(flow->meta_complete, 1);
+
+    rd = (meta_redis_state_t *)flow->meta_state;
+    assert_string_equal(rd->command, "GET");
+    assert_string_equal(rd->key, "key1");
+
+    flow_table_destroy(table);
+    dpi_engine_cleanup(dctx);
+    metadata_handlers_cleanup();
+}
+
 /* ============================================================================
  * Fragment Reassembly Injection Tests (phase 4)
  * ============================================================================ */
@@ -1067,6 +1132,7 @@ int main(void)
         cmocka_unit_test(test_metadata_incremental_state),
         cmocka_unit_test(test_metadata_modbus_wiring),
         cmocka_unit_test(test_bidirectional_flow_same_entry),
+        cmocka_unit_test(test_metadata_redis_wiring),
         cmocka_unit_test(test_fragment_reasm_injection),
         cmocka_unit_test(test_fragment_reasm_disabled),
 
