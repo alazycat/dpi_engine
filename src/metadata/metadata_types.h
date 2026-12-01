@@ -361,6 +361,11 @@ typedef struct meta_mysql_state {
     uint8_t ssl_enabled;            /**< SSL/TLS connection flag */
     uint8_t is_admin;               /**< Admin command flag */
     uint8_t sensitive_op;           /**< Sensitive operation flag */
+
+    /* @internal Frame boundary state - do not use */
+    uint16_t pending_len;           /**< @internal Partial frame buffer length */
+    uint16_t frame_need;            /**< @internal Total bytes needed for current frame (0 = awaiting header) */
+    uint8_t pending[2048];          /**< @internal Partial frame buffer (4B header + truncated payload) */
 } meta_mysql_state_t;
 
 /* ============================================================================
@@ -388,6 +393,11 @@ typedef struct meta_postgres_state {
     uint8_t ssl_used;               /**< SSL connection flag */
     uint8_t is_prepared;            /**< Prepared statement flag */
     uint8_t sensitive_op;           /**< Sensitive operation flag */
+
+    /* @internal Frame boundary state - do not use */
+    uint16_t pending_len;           /**< @internal Partial frame buffer length */
+    uint16_t frame_need;            /**< @internal Total bytes needed for current message (0 = awaiting header) */
+    uint8_t pending[2048];          /**< @internal Partial message buffer */
 } meta_postgres_state_t;
 
 /* ============================================================================

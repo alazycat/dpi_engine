@@ -112,11 +112,18 @@ static void test_greeting_parse(void)
 {
     uint8_t buf[256];
     uint32_t len;
-    meta_mysql_state_t mysql = {0};
+    meta_mysql_state_t st = {0}, out;
 
     build_greeting_packet(buf, &len, "5.7.32-log", 12345);
 
-    /* Note: meta_mysql_parse_greeting is internal - test via meta_mysql_extract */
+    assert(meta_mysql_process_packet(buf, len, false, &st) == DPI_SUCCESS);
+    assert(strcmp(st.server_version, "5.7.32-log") == 0);
+    assert(st.connection_id == 12345);
+
+    assert(meta_mysql_extract(NULL, &out, &st) == DPI_SUCCESS);
+    assert(strcmp(out.server_version, "5.7.32-log") == 0);
+    assert(out.connection_id == 12345);
+
     test_pass("greeting_parse");
 }
 
@@ -124,9 +131,15 @@ static void test_greeting_mysql8(void)
 {
     uint8_t buf[256];
     uint32_t len;
+    meta_mysql_state_t st = {0}, out;
 
     build_greeting_packet(buf, &len, "8.0.26", 99999);
 
+    assert(meta_mysql_process_packet(buf, len, false, &st) == DPI_SUCCESS);
+    assert(strcmp(st.server_version, "8.0.26") == 0);
+    assert(st.connection_id == 99999);
+
+    assert(meta_mysql_extract(NULL, &out, &st) == DPI_SUCCESS);
     test_pass("greeting_mysql8");
 }
 
@@ -168,9 +181,16 @@ static void test_command_query(void)
 {
     uint8_t buf[1024];
     uint32_t len;
+    meta_mysql_state_t st = {0}, out;
+    const char *sql = "SELECT * FROM users WHERE id = 1";
 
-    build_command_packet(buf, &len, MYSQL_CMD_QUERY, "SELECT * FROM users WHERE id = 1");
+    build_command_packet(buf, &len, MYSQL_CMD_QUERY, sql);
+    assert(meta_mysql_process_packet(buf, len, true, &st) == DPI_SUCCESS);
+    assert(st.command == MYSQL_CMD_QUERY);
+    assert(strcmp(st.query, sql) == 0);
 
+    assert(meta_mysql_extract(NULL, &out, &st) == DPI_SUCCESS);
+    assert(strcmp(out.query, sql) == 0);
     test_pass("command_query");
 }
 
@@ -178,9 +198,11 @@ static void test_command_drop_table(void)
 {
     uint8_t buf[1024];
     uint32_t len;
+    meta_mysql_state_t st = {0};
 
     build_command_packet(buf, &len, MYSQL_CMD_QUERY, "DROP TABLE accounts");
-
+    assert(meta_mysql_process_packet(buf, len, true, &st) == DPI_SUCCESS);
+    assert(strcmp(st.query, "DROP TABLE accounts") == 0);
     test_pass("command_drop_table");
 }
 
@@ -188,9 +210,12 @@ static void test_command_delete(void)
 {
     uint8_t buf[1024];
     uint32_t len;
+    meta_mysql_state_t st = {0};
 
-    build_command_packet(buf, &len, MYSQL_CMD_QUERY, "DELETE FROM orders WHERE status = 'pending'");
-
+    build_command_packet(buf, &len, MYSQL_CMD_QUERY,
+                         "DELETE FROM orders WHERE status = 'pending'");
+    assert(meta_mysql_process_packet(buf, len, true, &st) == DPI_SUCCESS);
+    assert(strcmp(st.query, "DELETE FROM orders WHERE status = 'pending'") == 0);
     test_pass("command_delete");
 }
 
@@ -198,9 +223,12 @@ static void test_command_init_db(void)
 {
     uint8_t buf[256];
     uint32_t len;
+    meta_mysql_state_t st = {0};
 
     build_command_packet(buf, &len, MYSQL_CMD_INIT_DB, "testdb");
-
+    assert(meta_mysql_process_packet(buf, len, true, &st) == DPI_SUCCESS);
+    assert(st.command == MYSQL_CMD_INIT_DB);
+    assert(st.query[0] == '\0'); /* only COM_QUERY populates query */
     test_pass("command_init_db");
 }
 
@@ -208,10 +236,32 @@ static void test_command_ping(void)
 {
     uint8_t buf[64];
     uint32_t len;
+    meta_mysql_state_t st = {0};
 
     build_command_packet(buf, &len, MYSQL_CMD_PING, NULL);
-
+    assert(meta_mysql_process_packet(buf, len, true, &st) == DPI_SUCCESS);
+    assert(st.command == MYSQL_CMD_PING);
     test_pass("command_ping");
+}
+
+/* Frames straddling packet boundaries accumulate in the state buffer. */
+static void test_split_frame(void)
+{
+    uint8_t buf[1024];
+    uint32_t len;
+    meta_mysql_state_t st = {0}, out;
+    const char *sql = "UPDATE accounts SET balance = 0";
+
+    build_command_packet(buf, &len, MYSQL_CMD_QUERY, sql);
+    assert(meta_mysql_process_packet(buf, len / 2, true, &st) == DPI_SUCCESS);
+    assert(st.query[0] == '\0'); /* frame incomplete, nothing decoded yet */
+    assert(meta_mysql_extract(NULL, &out, &st) == -DPI_EINVAL);
+
+    assert(meta_mysql_process_packet(buf + len / 2, len - len / 2, true,
+                                     &st) == DPI_SUCCESS);
+    assert(strcmp(st.query, sql) == 0);
+    assert(meta_mysql_extract(NULL, &out, &st) == DPI_SUCCESS);
+    test_pass("split_frame");
 }
 
 /* ============================================================================
@@ -288,9 +338,13 @@ static void test_response_ok(void)
 {
     uint8_t buf[64];
     uint32_t len;
+    meta_mysql_state_t st = {0};
 
     build_response_ok(buf, &len);
-
+    /* Non-greeting server frames carry no slim-set fields: parsed and
+     * ignored without corrupting decoded state. */
+    assert(meta_mysql_process_packet(buf, len, false, &st) == DPI_SUCCESS);
+    assert(st.server_version[0] == '\0');
     test_pass("response_ok");
 }
 
@@ -298,9 +352,11 @@ static void test_response_error(void)
 {
     uint8_t buf[64];
     uint32_t len;
+    meta_mysql_state_t st = {0};
 
     build_response_error(buf, &len, 1045);  /* Access denied */
-
+    assert(meta_mysql_process_packet(buf, len, false, &st) == DPI_SUCCESS);
+    assert(st.server_version[0] == '\0');
     test_pass("response_error");
 }
 
@@ -443,13 +499,20 @@ static void test_handler_registration(void)
 
 static void test_extract_api(void)
 {
-    /* Test the extract API with a properly allocated output struct */
     struct ndpi_flow_struct ndpi_flow = {0};
-    meta_mysql_state_t mysql_state = {0};
+    meta_mysql_state_t state = {0};
+    meta_mysql_state_t out;
+    int ret;
 
-    int ret = meta_mysql_extract(&ndpi_flow, &mysql_state, NULL);
-    /* Without actual packet data, this should return success */
+    /* No greeting and no command seen yet: extraction keeps waiting. */
+    ret = meta_mysql_extract(&ndpi_flow, &out, &state);
+    assert(ret == -DPI_EINVAL);
+
+    /* nDPI banner fallback when no incremental state exists. */
+    strcpy(ndpi_flow.host_server_name, "5.7.32");
+    ret = meta_mysql_extract(&ndpi_flow, &out, NULL);
     assert(ret == DPI_SUCCESS);
+    assert(strcmp(out.server_version, "5.7.32") == 0);
     test_pass("extract_api");
 }
 
@@ -471,6 +534,7 @@ int main(void)
     test_command_delete();
     test_command_init_db();
     test_command_ping();
+    test_split_frame();
 
     /* Response tests */
     test_response_ok();
