@@ -8,10 +8,12 @@
 #define META_HTTP_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include <ndpi/ndpi_api.h>
 
-#include "dpi_types.h"
+#include "metadata_handler.h"
+#include "metadata_state.h"
 #include "dpi_errno.h"
 
 #ifdef __cplusplus
@@ -19,58 +21,26 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * HTTP Metadata Extraction
+ * HTTP Metadata Handler
  * ============================================================================ */
 
 /**
- * @brief Extract HTTP metadata from nDPI flow
- * @param ndpi_flow nDPI flow structure with detected HTTP data
- * @param http Output HTTP metadata structure
- * @return DPI_SUCCESS on success, negative error code on failure
- *
- * Extracts the following HTTP fields:
- * - Request method (GET, POST, PUT, DELETE, etc.)
- * - Full URL
- * - Host header
- * - User-Agent
- * - Content-Type
- * - Referer
- * - Response status code
+ * @brief Get HTTP metadata handler
+ * @return Pointer to HTTP handler definition
  */
-int meta_http_extract(struct ndpi_flow_struct *ndpi_flow,
-                       struct dpi_meta_http *http);
+const metadata_handler_t *meta_http_get_handler(void);
 
-/**
- * @brief Check if flow has HTTP metadata
- * @param ndpi_flow nDPI flow structure
- * @return true if HTTP data is available
- */
+/* ============================================================================
+ * HTTP-specific Functions
+ * ============================================================================ */
+
+int meta_http_extract(struct ndpi_flow_struct *ndpi_flow, void *output, void *state);
+
+int meta_http_to_json(const void *meta, char *buf, size_t size);
+
 bool meta_http_has_data(const struct ndpi_flow_struct *ndpi_flow);
 
-/**
- * @brief Get HTTP method string from nDPI enum
- * @param method nDPI HTTP method enum
- * @return Method string (GET, POST, etc.)
- */
 const char *meta_http_method_str(ndpi_http_method method);
-
-/**
- * @brief Format HTTP metadata as JSON
- * @param http HTTP metadata structure
- * @param buf Output buffer
- * @param size Buffer size
- * @return Number of characters written
- */
-int meta_http_to_json(const struct dpi_meta_http *http, char *buf, size_t size);
-
-/**
- * @brief Format HTTP metadata as log string
- * @param http HTTP metadata structure
- * @param buf Output buffer
- * @param size Buffer size
- * @return Number of characters written
- */
-int meta_http_to_log(const struct dpi_meta_http *http, char *buf, size_t size);
 
 #ifdef __cplusplus
 }

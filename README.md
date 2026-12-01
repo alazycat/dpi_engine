@@ -211,7 +211,7 @@ dpi_engine/
 │   │
 │   ├── dpdk/                  # DPDK 模块
 │   │   ├── dpdk_port.c/h      # 端口管理
-│   │   └── dpdk_ring.c/h      # Ring 队列封装
+│   │   └── dpdk_mbuf.c/h      # mbuf 处理
 │   │
 │   ├── dpi/                   # DPI 解析模块
 │   │   ├── dpi_engine.c/h     # nDPI 封装

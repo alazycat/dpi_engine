@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include <ndpi/ndpi_api.h>
+#include <ndpi/ndpi_protocol_ids.h>
 
 #include "meta_http.h"
 #include "../common/log.h"
@@ -31,107 +32,82 @@ static const char *http_method_strings[] = {
 };
 
 /* ============================================================================
- * Internal Functions
+ * Handler Interface Implementation
  * ============================================================================ */
 
-/**
- * @brief Safe string copy with length check
- */
-static void safe_strcpy(char *dest, const char *src, size_t dest_size)
+int meta_http_extract(struct ndpi_flow_struct *ndpi_flow, void *output, void *state)
 {
-    if (src == NULL || dest == NULL || dest_size == 0) {
-        return;
-    }
+    meta_http_state_t *http = (meta_http_state_t *)output;
 
-    size_t src_len = strlen(src);
-    if (src_len >= dest_size) {
-        src_len = dest_size - 1;
-    }
+    (void)state;  /* HTTP doesn't use incremental state */
 
-    memcpy(dest, src, src_len);
-    dest[src_len] = '\0';
-}
-
-/**
- * @brief Escape JSON string (basic implementation)
- */
-static int json_escape(const char *src, char *dest, size_t dest_size)
-{
-    size_t i, j;
-
-    if (src == NULL || dest == NULL || dest_size == 0) {
-        return 0;
-    }
-
-    for (i = 0, j = 0; src[i] != '\0' && j < dest_size - 1; i++) {
-        char c = src[i];
-        if (c == '"' || c == '\\') {
-            if (j + 1 < dest_size - 1) {
-                dest[j++] = '\\';
-                dest[j++] = c;
-            }
-        } else if (c >= 32 && c < 127) {
-            dest[j++] = c;
-        } else {
-            /* Skip non-printable characters */
-        }
-    }
-    dest[j] = '\0';
-
-    return (int)j;
-}
-
-/* ============================================================================
- * Public Functions
- * ============================================================================ */
-
-int meta_http_extract(struct ndpi_flow_struct *ndpi_flow,
-                       struct dpi_meta_http *http)
-{
     if (ndpi_flow == NULL || http == NULL) {
         return -DPI_EINVAL;
     }
 
-    memset(http, 0, sizeof(struct dpi_meta_http));
+    memset(http, 0, sizeof(meta_http_state_t));
 
-    /* Extract HTTP fields from nDPI 5.0 API (directly in flow struct) */
+    /* Extract HTTP fields from nDPI 5.0 API */
     if (ndpi_flow->http.url != NULL) {
-        safe_strcpy(http->url, ndpi_flow->http.url, sizeof(http->url));
+        dpi_strlcpy(http->url, ndpi_flow->http.url, sizeof(http->url));
     }
 
-    if (ndpi_flow->http.host != NULL) {
-        safe_strcpy(http->host, ndpi_flow->http.host, sizeof(http->host));
+    if (ndpi_flow->host_server_name[0] != '\0') {
+        dpi_strlcpy(http->host, ndpi_flow->host_server_name, sizeof(http->host));
     }
 
     if (ndpi_flow->http.user_agent != NULL) {
-        safe_strcpy(http->user_agent, ndpi_flow->http.user_agent,
-                    sizeof(http->user_agent));
+        dpi_strlcpy(http->user_agent, ndpi_flow->http.user_agent, sizeof(http->user_agent));
     }
 
     if (ndpi_flow->http.content_type != NULL) {
-        safe_strcpy(http->content_type, ndpi_flow->http.content_type,
-                    sizeof(http->content_type));
+        dpi_strlcpy(http->content_type, ndpi_flow->http.content_type, sizeof(http->content_type));
     }
 
     if (ndpi_flow->http.referer != NULL) {
-        safe_strcpy(http->referer, ndpi_flow->http.referer,
-                    sizeof(http->referer));
+        dpi_strlcpy(http->referer, ndpi_flow->http.referer, sizeof(http->referer));
     }
 
     http->status_code = ndpi_flow->http.response_status_code;
 
-    /* Convert method enum to string */
-    ndpi_http_method method = ndpi_flow->http.method;
-    if (method >= 0 && method < (ndpi_http_method)ARRAY_SIZE(http_method_strings)) {
-        strcpy(http->method, http_method_strings[method]);
-    } else {
-        strcpy(http->method, "UNKNOWN");
+    /* Extract method */
+    if (ndpi_flow->http.method != NDPI_HTTP_METHOD_UNKNOWN) {
+        dpi_strlcpy(http->method, http_method_strings[ndpi_flow->http.method],
+                    sizeof(http->method));
     }
 
-    LOG_DEBUG("HTTP extracted: method=%s, host=%s, status=%u",
-              http->method, http->host, http->status_code);
+    LOG_DEBUG("HTTP extracted: url=%s, host=%s, method=%s",
+              http->url, http->host, http->method);
 
     return DPI_SUCCESS;
+}
+
+int meta_http_to_json(const void *meta, char *buf, size_t size)
+{
+    const meta_http_state_t *http = (const meta_http_state_t *)meta;
+    char url_esc[2048], host_esc[512], ua_esc[1024];
+    char ct_esc[256], ref_esc[1024];
+    int n;
+
+    if (http == NULL || buf == NULL || size == 0) {
+        return -DPI_EINVAL;
+    }
+
+    dpi_json_escape(http->url, url_esc, sizeof(url_esc));
+    dpi_json_escape(http->host, host_esc, sizeof(host_esc));
+    dpi_json_escape(http->user_agent, ua_esc, sizeof(ua_esc));
+    dpi_json_escape(http->content_type, ct_esc, sizeof(ct_esc));
+    dpi_json_escape(http->referer, ref_esc, sizeof(ref_esc));
+
+    n = snprintf(buf, size,
+                 "{\"type\":\"HTTP\","
+                 "\"method\":\"%s\",\"url\":\"%s\",\"host\":\"%s\","
+                 "\"user_agent\":\"%s\",\"content_type\":\"%s\","
+                 "\"referer\":\"%s\",\"status_code\":%u}",
+                 http->method, url_esc, host_esc,
+                 ua_esc, ct_esc, ref_esc, http->status_code);
+
+    return n;
 }
 
 bool meta_http_has_data(const struct ndpi_flow_struct *ndpi_flow)
@@ -139,73 +115,33 @@ bool meta_http_has_data(const struct ndpi_flow_struct *ndpi_flow)
     if (ndpi_flow == NULL) {
         return false;
     }
-
-    /* Check if any HTTP field is populated */
     return (ndpi_flow->http.url != NULL ||
-            ndpi_flow->http.host != NULL ||
-            ndpi_flow->http.user_agent != NULL ||
-            ndpi_flow->http.content_type != NULL ||
-            ndpi_flow->http.method != NDPI_HTTP_METHOD_UNKNOWN);
+            ndpi_flow->host_server_name[0] != '\0');
 }
 
 const char *meta_http_method_str(ndpi_http_method method)
 {
-    if (method >= 0 && method < (ndpi_http_method)ARRAY_SIZE(http_method_strings)) {
+    if (method >= 0 && method < (int)(sizeof(http_method_strings) / sizeof(http_method_strings[0]))) {
         return http_method_strings[method];
     }
     return "UNKNOWN";
 }
 
-int meta_http_to_json(const struct dpi_meta_http *http, char *buf, size_t size)
+/* ============================================================================
+ * Handler Registration
+ * ============================================================================ */
+
+static const metadata_handler_t http_handler = {
+    .protocol_id = NDPI_PROTOCOL_HTTP,
+    .metadata_type = META_TYPE_HTTP,
+    .name = "HTTP",
+    .state_size = 0,  /* No incremental state */
+    .process_packet = NULL,
+    .extract = meta_http_extract,
+    .to_json = meta_http_to_json,
+};
+
+const metadata_handler_t *meta_http_get_handler(void)
 {
-    char url_esc[2048], host_esc[512], ua_esc[1024], ct_esc[256];
-    int n;
-
-    if (http == NULL || buf == NULL || size == 0) {
-        return -DPI_EINVAL;
-    }
-
-    json_escape(http->url, url_esc, sizeof(url_esc));
-    json_escape(http->host, host_esc, sizeof(host_esc));
-    json_escape(http->user_agent, ua_esc, sizeof(ua_esc));
-    json_escape(http->content_type, ct_esc, sizeof(ct_esc));
-
-    n = snprintf(buf, size,
-                 "{\"type\":\"HTTP\",\"timestamp\":%lu,"
-                 "\"method\":\"%s\",\"url\":\"%s\",\"host\":\"%s\","
-                 "\"user_agent\":\"%s\",\"content_type\":\"%s\","
-                 "\"referer\":\"%s\",\"status_code\":%u}",
-                 http->hdr.timestamp,
-                 http->method,
-                 url_esc,
-                 host_esc,
-                 ua_esc,
-                 ct_esc,
-                 http->referer,
-                 http->status_code);
-
-    return n;
-}
-
-int meta_http_to_log(const struct dpi_meta_http *http, char *buf, size_t size)
-{
-    char ts_buf[32];
-    int n;
-
-    if (http == NULL || buf == NULL || size == 0) {
-        return -DPI_EINVAL;
-    }
-
-    dpi_time_format(http->hdr.timestamp, ts_buf, sizeof(ts_buf));
-
-    n = snprintf(buf, size,
-                 "[%s] HTTP %s %s host=%s ua=\"%s\" status=%u",
-                 ts_buf,
-                 http->method,
-                 http->url,
-                 http->host,
-                 http->user_agent,
-                 http->status_code);
-
-    return n;
+    return &http_handler;
 }

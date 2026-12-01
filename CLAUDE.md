@@ -47,7 +47,6 @@ dpi_engine/
 │   │
 │   ├── dpdk/                      # DPDK收发包模块
 │   │   ├── dpdk_port.c/h          # 端口初始化与管理
-│   │   ├── dpdk_ring.c/h          # Ring队列封装
 │   │   └── dpdk_mbuf.c/h          # mbuf处理
 │   │
 │   ├── dpi/                       # DPI解析模块

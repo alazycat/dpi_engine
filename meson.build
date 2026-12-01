@@ -46,7 +46,6 @@ common_deps = [pthread_dep]
 # DPDK module sources
 dpdk_sources = files(
   'src/dpdk/dpdk_port.c',
-  'src/dpdk/dpdk_ring.c',
   'src/dpdk/dpdk_mbuf.c',
   'src/dpdk/dpdk_hash.c',
 )
@@ -57,8 +56,10 @@ dpdk_deps = [dpdk_dep]
 dpi_sources = files(
   'src/dpi/dpi_engine.c',
   'src/dpi/dpi_flow.c',
+  'src/dpi/dpi_flow_shard.c',
   'src/dpi/file_detector.c',
   'src/dpi/file_magic.c',
+  'src/dpi/http_file_handler.c',
   'src/dpi/protocols/proto_parser.c',
   'src/dpi/protocols/proto_mysql.c',
   'src/dpi/protocols/proto_redis.c',
@@ -77,7 +78,8 @@ ipc_sources = files(
 
 # Metadata module sources
 metadata_sources = files(
-  'src/metadata/metadata_extract.c',
+  'src/metadata/metadata_handler.c',
+  'src/metadata/proto_http.c',
   'src/metadata/meta_http.c',
   'src/metadata/meta_tls.c',
   'src/metadata/meta_dns.c',

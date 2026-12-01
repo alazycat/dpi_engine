@@ -22,7 +22,6 @@ simple_test_sources = [
 dpdk_test_sources = [
   'unit/test_dpi_engine.c',
   'unit/test_dpi_flow.c',
-  'unit/test_metadata_extract.c',
   'unit/test_dpdk_mbuf.c',
   'unit/test_meta_http.c',
   'unit/test_meta_tls.c',
@@ -37,6 +36,7 @@ dpdk_test_sources = [
   'unit/test_fr_stream.c',
   'unit/test_file_magic.c',
   'unit/test_file_detector.c',
+  'unit/test_http_file_handler.c',
 ]
 
 # Common test dependencies

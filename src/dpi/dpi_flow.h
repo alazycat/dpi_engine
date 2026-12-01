@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-3.0
  * Copyright (C) 2026 DPI Engine Authors
  *
- * dpi_flow.h - Flow Management Interface
+ * dpi_flow.h - Sharded Flow Table Interface
  */
 
 #ifndef DPI_FLOW_H
@@ -13,9 +13,8 @@
 
 #include <rte_mbuf.h>
 
-#include "dpi_types.h"
+#include "dpi_flow_types.h"
 #include "dpi_errno.h"
-#include "../common/hash.h"
 #include "dpi_engine.h"
 
 #ifdef __cplusplus
@@ -23,101 +22,19 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * Flow State
- * ============================================================================ */
-
-/**
- * @brief Flow state enumeration
- */
-typedef enum flow_state {
-    FLOW_STATE_NEW = 0,
-    FLOW_STATE_ESTABLISHED,
-    FLOW_STATE_CLOSING,
-    FLOW_STATE_CLOSED,
-    FLOW_STATE_TIMEOUT,
-} flow_state_t;
-
-/**
- * @brief Flow direction
- */
-typedef enum flow_dir {
-    FLOW_DIR_UNKNOWN = 0,
-    FLOW_DIR_CLIENT_TO_SERVER,
-    FLOW_DIR_SERVER_TO_CLIENT,
-} flow_dir_t;
-
-/* ============================================================================
- * Flow Structure
- * ============================================================================ */
-
-/**
- * @brief Flow entry structure
- */
-struct dpi_flow_entry {
-    struct flow_key key;            /**< Flow identifier */
-    struct ndpi_flow_struct *ndpi_flow; /**< nDPI flow state */
-
-    /* Protocol detection */
-    uint16_t protocol_id;           /**< Detected protocol ID */
-    uint8_t protocol_detected;      /**< Protocol detection flag */
-    uint8_t detection_confidence;   /**< Detection confidence */
-
-    /* Flow state */
-    flow_state_t state;             /**< Flow state */
-    flow_dir_t direction;           /**< Flow direction */
-
-    /* Initial packet info for direction detection */
-    struct dpi_ip_addr init_src_ip; /**< Initial packet source IP */
-    uint16_t init_src_port;         /**< Initial packet source port */
-
-    /* Statistics */
-    uint64_t bytes_in;              /**< Bytes from client */
-    uint64_t bytes_out;             /**< Bytes from server */
-    uint32_t packets_in;            /**< Packets from client */
-    uint32_t packets_out;           /**< Packets from server */
-
-    /* Timing */
-    time_t create_time;             /**< Flow creation time */
-    time_t last_seen;               /**< Last packet time */
-    time_t timeout_at;              /**< Timeout timestamp */
-
-    /* Metadata */
-    uint64_t flow_id;               /**< Unique flow ID */
-    uint8_t tcp_state;              /**< TCP state machine */
-
-    /* File transfer tracking */
-    uint64_t file_id;               /**< Current file ID */
-    uint8_t file_direction;         /**< File transfer direction */
-    uint8_t file_detected;          /**< File transfer detected flag */
-
-    /* Protocol-specific metadata state */
-    union {
-        struct dpi_meta_smtp smtp;   /**< SMTP metadata state */
-        struct dpi_meta_ftp ftp;    /**< FTP metadata state */
-        struct dpi_meta_ssh ssh;    /**< SSH metadata state */
-    } meta;
-
-    uint8_t meta_type;              /**< Active metadata type (0=none, SMTP=1, FTP=2, SSH=3) */
-    uint8_t meta_complete;          /**< Metadata extraction complete flag */
-
-    /* Hash entry */
-    struct dpi_flow_entry *next;    /**< Collision chain */
-};
-
-/* ============================================================================
  * Flow Table Configuration
  * ============================================================================ */
 
 /**
- * @brief Flow table configuration
+ * @brief Sharded flow table configuration
  */
 typedef struct flow_table_config {
-    uint32_t max_flows;             /**< Maximum concurrent flows */
-    uint32_t hash_size;             /**< Hash table size */
+    uint32_t max_flows_per_shard;   /**< Maximum concurrent flows per shard */
+    uint32_t hash_size_per_shard;   /**< Hash table size per shard */
+    uint32_t num_shards;            /**< Number of shards (worker cores) */
     uint32_t timeout_tcp;           /**< TCP flow timeout (seconds) */
     uint32_t timeout_udp;           /**< UDP flow timeout (seconds) */
     uint32_t timeout_icmp;          /**< ICMP flow timeout (seconds) */
-    uint32_t cleanup_interval;      /**< Cleanup interval (seconds) */
     int socket_id;                  /**< NUMA socket ID */
 } flow_table_config_t;
 
@@ -126,16 +43,16 @@ typedef struct flow_table_config {
  * ============================================================================ */
 
 /**
- * @brief Flow table handle (opaque)
+ * @brief Flow table handle (opaque, sharded)
  */
-typedef struct flow_table flow_table_t;
+typedef struct sharded_flow_table flow_table_t;
 
 /* ============================================================================
  * Initialization and Cleanup
  * ============================================================================ */
 
 /**
- * @brief Create flow table
+ * @brief Create sharded flow table
  * @param config Configuration
  * @param dpi_ctx DPI engine context
  * @return Flow table handle or NULL on failure
@@ -156,54 +73,71 @@ void flow_table_destroy(flow_table_t *table);
 void flow_table_clear(flow_table_t *table);
 
 /* ============================================================================
- * Flow Operations
+ * Flow Operations (Lock-Free, Local Shard Only)
  * ============================================================================ */
 
 /**
- * @brief Find or create flow
+ * @brief Find or create flow in local shard
+ *
+ * This function operates on the current core's shard only.
+ * Uses RSS hash from mbuf for optimal performance.
+ *
  * @param table Flow table handle
  * @param key Flow key
+ * @param rss_hash RSS hash value from packet (0 to compute internally)
  * @param create Create if not found
  * @param is_new Output flag indicating new flow
  * @return Flow entry or NULL
  */
 struct dpi_flow_entry *flow_table_find_or_create(flow_table_t *table,
                                                    const struct flow_key *key,
-                                                   bool create, bool *is_new);
+                                                   uint32_t rss_hash,
+                                                   bool create,
+                                                   bool *is_new);
 
 /**
- * @brief Find flow by key
+ * @brief Find flow by key in local shard
  * @param table Flow table handle
  * @param key Flow key
+ * @param rss_hash RSS hash value from packet
  * @return Flow entry or NULL if not found
  */
 struct dpi_flow_entry *flow_table_find(flow_table_t *table,
-                                        const struct flow_key *key);
+                                        const struct flow_key *key,
+                                        uint32_t rss_hash);
 
 /**
- * @brief Delete flow
+ * @brief Delete flow from local shard
  * @param table Flow table handle
  * @param key Flow key
+ * @param rss_hash RSS hash value from packet
  * @return DPI_SUCCESS on success, negative error code on failure
  */
-int flow_table_delete(flow_table_t *table, const struct flow_key *key);
+int flow_table_delete(flow_table_t *table,
+                      const struct flow_key *key,
+                      uint32_t rss_hash);
 
 /**
  * @brief Process packet and update flow
+ *
+ * Extracts flow key, RSS hash, and performs DPI processing.
+ * Operates on local shard only.
+ *
  * @param table Flow table handle
- * @param mbuf Packet mbuf
+ * @param mbuf Packet mbuf (contains RSS hash)
  * @param flow Output flow entry
  * @return DPI_SUCCESS on success, negative error code on failure
  */
-int flow_table_process_packet(flow_table_t *table, struct rte_mbuf *mbuf,
+int flow_table_process_packet(flow_table_t *table,
+                               struct rte_mbuf *mbuf,
                                struct dpi_flow_entry **flow);
 
 /* ============================================================================
- * Flow Timeout Management
+ * Flow Timeout Management (Per-Core)
  * ============================================================================ */
 
 /**
- * @brief Check flow timeout
+ * @brief Check flow timeouts in local shard
  * @param table Flow table handle
  * @param now Current time
  * @return Number of timed out flows
@@ -226,25 +160,29 @@ void flow_set_timeout(struct dpi_flow_entry *flow, uint32_t timeout_seconds);
 bool flow_is_expired(const struct dpi_flow_entry *flow, time_t now);
 
 /* ============================================================================
- * Flow Statistics
+ * Flow Statistics (Global Aggregate)
  * ============================================================================ */
 
 /**
- * @brief Flow table statistics
+ * @brief Flow table statistics (aggregated across all shards)
  */
 typedef struct flow_table_stats {
-    uint32_t active_flows;          /**< Current active flows */
-    uint32_t max_flows;             /**< Maximum flows */
-    uint32_t flows_created;         /**< Total flows created */
-    uint32_t flows_destroyed;       /**< Total flows destroyed */
-    uint32_t flows_timed_out;       /**< Flows timed out */
-    uint32_t hash_collisions;       /**< Hash collisions */
-    uint32_t lookup_hits;           /**< Lookup hits */
-    uint32_t lookup_misses;         /**< Lookup misses */
+    uint32_t active_flows;          /**< Current active flows (all shards) */
+    uint32_t max_flows;             /**< Maximum flows (all shards) */
+    uint64_t flows_created;         /**< Total flows created */
+    uint64_t flows_destroyed;       /**< Total flows destroyed */
+    uint64_t flows_timed_out;       /**< Flows timed out */
+    uint64_t hash_collisions;       /**< Hash collisions */
+    uint64_t lookup_hits;           /**< Lookup hits */
+    uint64_t lookup_misses;         /**< Lookup misses */
 } flow_table_stats_t;
 
 /**
- * @brief Get flow table statistics
+ * @brief Get flow table statistics (aggregated)
+ *
+ * Note: Statistics are aggregated from all shards.
+ * Values may not be atomically consistent across shards.
+ *
  * @param table Flow table handle
  * @param stats Output statistics
  * @return DPI_SUCCESS on success, negative error code on failure
@@ -252,14 +190,28 @@ typedef struct flow_table_stats {
 int flow_table_get_stats(flow_table_t *table, flow_table_stats_t *stats);
 
 /**
- * @brief Get active flow count
+ * @brief Get active flow count (aggregated)
  * @param table Flow table handle
- * @return Active flow count
+ * @return Total active flows across all shards
  */
 uint32_t flow_table_count(flow_table_t *table);
 
+/**
+ * @brief Check if flow table is empty
+ * @param table Flow table handle
+ * @return true if all shards are empty
+ */
+bool flow_table_is_empty(flow_table_t *table);
+
+/**
+ * @brief Check if flow table is full
+ * @param table Flow table handle
+ * @return true if any shard is full
+ */
+bool flow_table_is_full(flow_table_t *table);
+
 /* ============================================================================
- * Flow Iteration
+ * Flow Iteration (Cross-Core, Requires Coordination)
  * ============================================================================ */
 
 /**
@@ -268,7 +220,11 @@ uint32_t flow_table_count(flow_table_t *table);
 typedef void (*flow_iterator_cb)(struct dpi_flow_entry *flow, void *arg);
 
 /**
- * @brief Iterate over all flows
+ * @brief Iterate over all flows (across all shards)
+ *
+ * WARNING: This operation iterates across all shards.
+ * Should only be called when workers are paused or during shutdown.
+ *
  * @param table Flow table handle
  * @param callback Callback function
  * @param arg User argument
@@ -290,6 +246,17 @@ uint32_t flow_table_foreach(flow_table_t *table,
 int flow_key_from_packet(struct rte_mbuf *mbuf, struct flow_key *key);
 
 /**
+ * @brief Get RSS hash from packet
+ *
+ * Returns the hardware-computed RSS hash from mbuf.
+ * This is used for O(1) hash table lookup.
+ *
+ * @param mbuf Packet mbuf
+ * @return RSS hash value (0 if not available)
+ */
+uint32_t flow_key_get_rss_hash(struct rte_mbuf *mbuf);
+
+/**
  * @brief Print flow key
  * @param key Flow key
  * @param buf Output buffer
@@ -299,11 +266,34 @@ int flow_key_from_packet(struct rte_mbuf *mbuf, struct flow_key *key);
 char *flow_key_to_string(const struct flow_key *key, char *buf, size_t size);
 
 /**
- * @brief Calculate flow key hash
+ * @brief Calculate flow key hash (fallback if RSS not available)
  * @param key Flow key
  * @return Hash value
  */
 uint32_t flow_key_hash(const struct flow_key *key);
+
+/* ============================================================================
+ * Shard Management (Internal)
+ * ============================================================================ */
+
+/**
+ * @brief Get local shard for current core
+ *
+ * This function returns the shard assigned to the current lcore.
+ * Used for lock-free operations.
+ *
+ * @param table Flow table handle
+ * @return Local shard pointer
+ */
+struct flow_table_shard *flow_table_get_local_shard(flow_table_t *table);
+
+/**
+ * @brief Get shard by ID
+ * @param table Flow table handle
+ * @param shard_id Shard ID (0 to num_shards-1)
+ * @return Shard pointer or NULL
+ */
+struct flow_table_shard *flow_table_get_shard(flow_table_t *table, uint32_t shard_id);
 
 #ifdef __cplusplus
 }

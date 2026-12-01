@@ -1,66 +1,75 @@
 /* SPDX-License-Identifier: LGPL-3.0
  * Copyright (C) 2026 DPI Engine Authors
  *
- * ipc_ring.c - IPC Ring Implementation
+ * ipc_ring.c - Multi-Ring IPC Implementation
+ *
+ * Per-core SPSC rings for lock-free worker-to-file-restore communication.
  */
 
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <rte_ring.h>
+#include <rte_errno.h>
 #include <rte_malloc.h>
 #include <rte_pause.h>
 #include <rte_cycles.h>
 #include <rte_mempool.h>
+#include <rte_lcore.h>
 
 #include "ipc_ring.h"
-#include "../dpdk/dpdk_ring.h"
 #include "../common/log.h"
 #include "../common/utils.h"
 
 /* ============================================================================
- * IPC Context Structure
- * ============================================================================ */
-
-struct ipc_ctx {
-    dpdk_ring_t *request_ring;  /**< Request ring (primary->secondary) */
-    dpdk_ring_t *response_ring; /**< Response ring (secondary->primary) */
-    struct rte_mempool *msg_pool; /**< Message pool for zero-copy allocation */
-    bool is_primary;            /**< Primary process flag */
-    uint64_t msg_id_counter;    /**< Message ID counter */
-};
-
-/* ============================================================================
- * Default Configuration
- * ============================================================================ */
-
-static const ipc_ring_config_t default_config = {
-    .request_ring_name = "dpi_file_request",
-    .response_ring_name = "dpi_file_response",
-    .request_ring_size = DPI_IPC_RING_SIZE,
-    .response_ring_size = DPI_IPC_RING_SIZE,
-    .socket_id = -1,
-};
-
-/* Message pool configuration */
-#define MSG_POOL_CACHE_SIZE     256
-#define MSG_POOL_DEFAULT_SIZE   DPI_IPC_MEMPOOL_SIZE
-
-/* ============================================================================
- * Internal Functions
+ * Internal Structures
  * ============================================================================ */
 
 /**
- * @brief Wait with timeout and adaptive backoff
+ * @brief Single-ring context (used by each worker)
  */
-static bool wait_for_ring(dpdk_ring_t *ring, uint32_t timeout_ms, bool wait_for_data)
+struct ipc_ctx {
+    struct rte_ring *ring;          /**< Request ring (worker -> file restore) */
+    struct rte_mempool *msg_pool;   /**< Shared message pool */
+    uint32_t worker_id;             /**< Worker ID */
+    bool is_primary;                /**< Primary process flag */
+};
+
+/**
+ * @brief Multi-ring context (primary/secondary process view)
+ */
+struct ipc_multi_ctx {
+    struct rte_ring *request_rings[IPC_MAX_WORKERS];  /**< Request rings per worker */
+    struct rte_mempool *msg_pool;                       /**< Shared message pool */
+    uint32_t num_workers;                               /**< Number of workers */
+    bool is_primary;                                    /**< Primary process flag */
+    uint64_t msg_id_counter;                            /**< Message ID counter */
+
+    /* Per-worker contexts (for legacy API compatibility) */
+    struct ipc_ctx worker_ctxs[IPC_MAX_WORKERS];
+};
+
+/* ============================================================================
+ * Defaults
+ * ============================================================================ */
+
+#define DEFAULT_RING_SIZE       4096
+#define MSG_POOL_CACHE_SIZE     256
+#define MSG_POOL_SIZE           (IPC_MAX_WORKERS * DEFAULT_RING_SIZE)
+
+/* ============================================================================
+ * Internal Helpers
+ * ============================================================================ */
+
+static bool wait_for_ring_data(struct rte_ring *ring, uint32_t timeout_ms)
 {
     uint64_t start, elapsed;
     uint32_t spin_count = 0;
-    const uint32_t spin_limit = 1000;  /* Spin for ~1us before yielding */
+    const uint32_t spin_limit = 1000;
 
     if (timeout_ms == 0) {
-        return true; /* No wait, just try */
+        return !rte_ring_empty(ring);
     }
 
     start = dpi_mono_ms();
@@ -68,66 +77,103 @@ static bool wait_for_ring(dpdk_ring_t *ring, uint32_t timeout_ms, bool wait_for_
     do {
         elapsed = dpi_mono_ms() - start;
 
-        if (wait_for_data) {
-            if (!dpdk_ring_is_empty(ring)) {
-                return true;
-            }
-        } else {
-            if (!dpdk_ring_is_full(ring)) {
-                return true;
-            }
+        if (!rte_ring_empty(ring)) {
+            return true;
         }
 
         if (elapsed >= timeout_ms) {
             return false;
         }
 
-        /* Adaptive backoff: spin briefly, then yield */
         if (spin_count < spin_limit) {
-            /* Busy spin for low latency */
             spin_count++;
             rte_pause();
         } else {
-            /* Yield CPU after spin limit */
             rte_delay_us(1);
         }
+    } while (true);
+}
 
+static bool wait_for_ring_space(struct rte_ring *ring, uint32_t timeout_ms)
+{
+    uint64_t start, elapsed;
+    uint32_t spin_count = 0;
+    const uint32_t spin_limit = 1000;
+
+    if (timeout_ms == 0) {
+        return !rte_ring_full(ring);
+    }
+
+    start = dpi_mono_ms();
+
+    do {
+        elapsed = dpi_mono_ms() - start;
+
+        if (!rte_ring_full(ring)) {
+            return true;
+        }
+
+        if (elapsed >= timeout_ms) {
+            return false;
+        }
+
+        if (spin_count < spin_limit) {
+            spin_count++;
+            rte_pause();
+        } else {
+            rte_delay_us(1);
+        }
     } while (true);
 }
 
 /* ============================================================================
- * Public Functions
+ * Primary Process Initialization
  * ============================================================================ */
 
-int ipc_ring_init_primary(const ipc_ring_config_t *config, ipc_ctx_t **ctx)
+int ipc_multi_ring_init_primary(const ipc_ring_config_t *config,
+                                  ipc_multi_ctx_t **ctx)
 {
-    ipc_ctx_t *ipc;
-    dpdk_ring_config_t ring_config;
-    int ret;
+    ipc_multi_ctx_t *ipc;
+    uint32_t i;
     int socket_id;
+    char name[64];
 
     if (ctx == NULL) {
         return -DPI_EINVAL;
     }
 
     if (config == NULL) {
-        config = &default_config;
+        config = &(ipc_ring_config_t){
+            .num_workers = 1,
+            .ring_size = DEFAULT_RING_SIZE,
+            .socket_id = -1,
+        };
+    }
+
+    if (config->num_workers == 0 || config->num_workers > IPC_MAX_WORKERS) {
+        LOG_ERROR("Invalid num_workers: %u", config->num_workers);
+        return -DPI_EINVAL;
     }
 
     socket_id = (config->socket_id < 0) ? rte_socket_id() : config->socket_id;
 
-    ipc = rte_zmalloc("ipc_ctx", sizeof(ipc_ctx_t), RTE_CACHE_LINE_SIZE);
+    ipc = rte_zmalloc_socket("ipc_multi_ctx",
+                              sizeof(ipc_multi_ctx_t),
+                              RTE_CACHE_LINE_SIZE,
+                              socket_id);
     if (ipc == NULL) {
-        LOG_ERROR("Failed to allocate IPC context");
+        LOG_ERROR("Failed to allocate multi-ring context");
         return -DPI_ENOMEM;
     }
 
     ipc->is_primary = true;
+    ipc->num_workers = config->num_workers;
     ipc->msg_id_counter = 1;
 
-    /* Create message pool for zero-copy allocation */
-    ipc->msg_pool = rte_mempool_create("dpi_ipc_msg_pool",
-                                        MSG_POOL_DEFAULT_SIZE,
+    /* Create shared message pool */
+    snprintf(name, sizeof(name), "dpi_ipc_msg_pool");
+    ipc->msg_pool = rte_mempool_create(name,
+                                        MSG_POOL_SIZE,
                                         DPI_IPC_MAX_MSG_SIZE,
                                         MSG_POOL_CACHE_SIZE,
                                         0,
@@ -143,65 +189,73 @@ int ipc_ring_init_primary(const ipc_ring_config_t *config, ipc_ctx_t **ctx)
         return -DPI_ENOMEM;
     }
 
-    /* Create request ring */
-    memset(&ring_config, 0, sizeof(ring_config));
-    ring_config.name = config->request_ring_name;
-    ring_config.size = config->request_ring_size;
-    ring_config.socket_id = config->socket_id;
-    ring_config.flags = RING_F_SP_ENQ | RING_F_SC_DEQ;
+    /* Create per-worker request rings */
+    for (i = 0; i < config->num_workers; i++) {
+        snprintf(name, sizeof(name), "dpi_req_ring_%u", i);
+        ipc->request_rings[i] = rte_ring_create(name,
+                                                 config->ring_size,
+                                                 socket_id,
+                                                 RING_F_SP_ENQ | RING_F_SC_DEQ);
+        if (ipc->request_rings[i] == NULL) {
+            LOG_ERROR("Failed to create request ring %u: %s",
+                      i, rte_strerror(rte_errno));
+            /* Cleanup created rings */
+            while (i > 0) {
+                rte_ring_free(ipc->request_rings[--i]);
+            }
+            rte_mempool_free(ipc->msg_pool);
+            rte_free(ipc);
+            return -DPI_E_IPC_RING;
+        }
 
-    ipc->request_ring = dpdk_ring_create(&ring_config);
-    if (ipc->request_ring == NULL) {
-        LOG_ERROR("Failed to create request ring '%s'", config->request_ring_name);
-        rte_mempool_free(ipc->msg_pool);
-        rte_free(ipc);
-        return -DPI_E_IPC_RING;
-    }
-
-    /* Create response ring */
-    ring_config.name = config->response_ring_name;
-    ring_config.size = config->response_ring_size;
-
-    ipc->response_ring = dpdk_ring_create(&ring_config);
-    if (ipc->response_ring == NULL) {
-        LOG_ERROR("Failed to create response ring '%s'", config->response_ring_name);
-        dpdk_ring_destroy(ipc->request_ring);
-        rte_mempool_free(ipc->msg_pool);
-        rte_free(ipc);
-        return -DPI_E_IPC_RING;
+        /* Initialize worker context */
+        ipc->worker_ctxs[i].ring = ipc->request_rings[i];
+        ipc->worker_ctxs[i].msg_pool = ipc->msg_pool;
+        ipc->worker_ctxs[i].worker_id = i;
+        ipc->worker_ctxs[i].is_primary = true;
     }
 
     *ctx = ipc;
 
-    LOG_INFO("IPC initialized as PRIMARY: request=%s, response=%s, pool_size=%u",
-             config->request_ring_name, config->response_ring_name,
-             MSG_POOL_DEFAULT_SIZE);
+    LOG_INFO("Multi-ring IPC initialized (PRIMARY): %u workers, ring_size=%u",
+             config->num_workers, config->ring_size);
 
     return DPI_SUCCESS;
 }
 
-int ipc_ring_init_secondary(const ipc_ring_config_t *config, ipc_ctx_t **ctx)
+int ipc_multi_ring_init_secondary(const ipc_ring_config_t *config,
+                                   ipc_multi_ctx_t **ctx)
 {
-    ipc_ctx_t *ipc;
+    ipc_multi_ctx_t *ipc;
+    uint32_t i;
+    char name[64];
 
     if (ctx == NULL) {
         return -DPI_EINVAL;
     }
 
     if (config == NULL) {
-        config = &default_config;
+        config = &(ipc_ring_config_t){
+            .num_workers = 1,
+            .ring_size = DEFAULT_RING_SIZE,
+            .socket_id = -1,
+        };
     }
 
-    ipc = rte_zmalloc("ipc_ctx", sizeof(ipc_ctx_t), RTE_CACHE_LINE_SIZE);
+    ipc = rte_zmalloc_socket("ipc_multi_ctx",
+                              sizeof(ipc_multi_ctx_t),
+                              RTE_CACHE_LINE_SIZE,
+                              rte_socket_id());
     if (ipc == NULL) {
-        LOG_ERROR("Failed to allocate IPC context");
+        LOG_ERROR("Failed to allocate multi-ring context");
         return -DPI_ENOMEM;
     }
 
     ipc->is_primary = false;
+    ipc->num_workers = config->num_workers;
     ipc->msg_id_counter = 1;
 
-    /* Lookup message pool created by primary */
+    /* Lookup message pool */
     ipc->msg_pool = rte_mempool_lookup("dpi_ipc_msg_pool");
     if (ipc->msg_pool == NULL) {
         LOG_ERROR("Failed to lookup IPC message pool");
@@ -209,42 +263,46 @@ int ipc_ring_init_secondary(const ipc_ring_config_t *config, ipc_ctx_t **ctx)
         return -DPI_E_IPC_RING;
     }
 
-    /* Lookup request ring */
-    ipc->request_ring = dpdk_ring_lookup(config->request_ring_name);
-    if (ipc->request_ring == NULL) {
-        LOG_ERROR("Failed to lookup request ring '%s'", config->request_ring_name);
-        rte_free(ipc);
-        return -DPI_E_IPC_RING;
-    }
+    /* Lookup per-worker request rings */
+    for (i = 0; i < config->num_workers; i++) {
+        snprintf(name, sizeof(name), "dpi_req_ring_%u", i);
+        ipc->request_rings[i] = rte_ring_lookup(name);
+        if (ipc->request_rings[i] == NULL) {
+            LOG_ERROR("Failed to lookup request ring %u", i);
+            rte_free(ipc);
+            return -DPI_E_IPC_RING;
+        }
 
-    /* Lookup response ring */
-    ipc->response_ring = dpdk_ring_lookup(config->response_ring_name);
-    if (ipc->response_ring == NULL) {
-        LOG_ERROR("Failed to lookup response ring '%s'", config->response_ring_name);
-        rte_free(ipc);
-        return -DPI_E_IPC_RING;
+        /* Initialize worker context */
+        ipc->worker_ctxs[i].ring = ipc->request_rings[i];
+        ipc->worker_ctxs[i].msg_pool = ipc->msg_pool;
+        ipc->worker_ctxs[i].worker_id = i;
+        ipc->worker_ctxs[i].is_primary = false;
     }
 
     *ctx = ipc;
 
-    LOG_INFO("IPC initialized as SECONDARY: request=%s, response=%s",
-             config->request_ring_name, config->response_ring_name);
+    LOG_INFO("Multi-ring IPC initialized (SECONDARY): %u workers",
+             config->num_workers);
 
     return DPI_SUCCESS;
 }
 
-void ipc_ring_cleanup(ipc_ctx_t *ctx)
+void ipc_multi_ring_cleanup(ipc_multi_ctx_t *ctx)
 {
+    uint32_t i;
+
     if (ctx == NULL) {
         return;
     }
 
-    LOG_DEBUG("IPC cleanup");
-
-    /* Primary process should free rings and pool */
     if (ctx->is_primary) {
-        dpdk_ring_destroy(ctx->request_ring);
-        dpdk_ring_destroy(ctx->response_ring);
+        /* Primary frees rings and pool */
+        for (i = 0; i < ctx->num_workers; i++) {
+            if (ctx->request_rings[i] != NULL) {
+                rte_ring_free(ctx->request_rings[i]);
+            }
+        }
         if (ctx->msg_pool != NULL) {
             rte_mempool_free(ctx->msg_pool);
         }
@@ -253,7 +311,116 @@ void ipc_ring_cleanup(ipc_ctx_t *ctx)
     rte_free(ctx);
 }
 
-int ipc_ring_send(ipc_ctx_t *ctx, const struct ipc_msg_header *msg, uint32_t timeout_ms)
+/* ============================================================================
+ * Ring Access
+ * ============================================================================ */
+
+ipc_ctx_t *ipc_multi_ring_get_local(ipc_multi_ctx_t *ctx)
+{
+    uint32_t lcore_id;
+
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    lcore_id = rte_lcore_id();
+    if (lcore_id >= ctx->num_workers) {
+        LOG_WARN("lcore_id %u >= num_workers %u", lcore_id, ctx->num_workers);
+        return NULL;
+    }
+
+    return &ctx->worker_ctxs[lcore_id];
+}
+
+ipc_ctx_t *ipc_multi_ring_get(ipc_multi_ctx_t *ctx, uint32_t worker_id)
+{
+    if (ctx == NULL || worker_id >= ctx->num_workers) {
+        return NULL;
+    }
+
+    return &ctx->worker_ctxs[worker_id];
+}
+
+uint32_t ipc_multi_ring_num_workers(ipc_multi_ctx_t *ctx)
+{
+    return ctx != NULL ? ctx->num_workers : 0;
+}
+
+/* ============================================================================
+ * Multi-Ring Receive (Secondary Process)
+ * ============================================================================ */
+
+int ipc_multi_ring_recv_any(ipc_multi_ctx_t *ctx,
+                             struct ipc_msg_header *msg,
+                             uint32_t timeout_ms)
+{
+    uint32_t i;
+    void *obj;
+    int ret;
+
+    if (ctx == NULL || msg == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    /* Round-robin poll all rings */
+    for (i = 0; i < ctx->num_workers; i++) {
+        ret = rte_ring_sc_dequeue(ctx->request_rings[i], &obj);
+        if (ret == 0) {
+            struct ipc_msg_header *src = (struct ipc_msg_header *)obj;
+            memcpy(msg, src, src->length);
+            return DPI_SUCCESS;
+        }
+    }
+
+    /* If timeout specified, wait and retry */
+    if (timeout_ms > 0) {
+        uint64_t start = dpi_mono_ms();
+        do {
+            for (i = 0; i < ctx->num_workers; i++) {
+                ret = rte_ring_sc_dequeue(ctx->request_rings[i], &obj);
+                if (ret == 0) {
+                    struct ipc_msg_header *src = (struct ipc_msg_header *)obj;
+                    memcpy(msg, src, src->length);
+                    return DPI_SUCCESS;
+                }
+            }
+
+            rte_pause();
+        } while ((dpi_mono_ms() - start) < timeout_ms);
+    }
+
+    return -DPI_E_IPC_TIMEOUT;
+}
+
+uint32_t ipc_multi_ring_recv_bulk(ipc_multi_ctx_t *ctx,
+                                   struct ipc_msg_header **msgs,
+                                   uint32_t max_count)
+{
+    uint32_t i;
+    uint32_t total = 0;
+    uint32_t n;
+
+    if (ctx == NULL || msgs == NULL || max_count == 0) {
+        return 0;
+    }
+
+    for (i = 0; i < ctx->num_workers && total < max_count; i++) {
+        n = rte_ring_sc_dequeue_burst(ctx->request_rings[i],
+                                       (void **)&msgs[total],
+                                       max_count - total,
+                                       NULL);
+        total += n;
+    }
+
+    return total;
+}
+
+/* ============================================================================
+ * Single-Ring Operations
+ * ============================================================================ */
+
+int ipc_ring_send(ipc_ctx_t *ctx, const struct ipc_msg_header *msg,
+                   uint32_t timeout_ms)
 {
     int ret;
 
@@ -261,14 +428,13 @@ int ipc_ring_send(ipc_ctx_t *ctx, const struct ipc_msg_header *msg, uint32_t tim
         return -DPI_EINVAL;
     }
 
-    /* Primary sends to request ring */
-    if (!wait_for_ring(ctx->request_ring, timeout_ms, false)) {
+    if (!wait_for_ring_space(ctx->ring, timeout_ms)) {
         return -DPI_E_IPC_TIMEOUT;
     }
 
-    ret = dpdk_ring_sp_enqueue(ctx->request_ring, (void *)msg);
-    if (ret != DPI_SUCCESS) {
-        LOG_WARN("Failed to send message: %s", dpi_strerror(ret));
+    ret = rte_ring_sp_enqueue(ctx->ring, (void *)msg);
+    if (ret != 0) {
+        LOG_WARN("Failed to send message: ring full");
         return -DPI_E_IPC_SEND;
     }
 
@@ -278,7 +444,8 @@ int ipc_ring_send(ipc_ctx_t *ctx, const struct ipc_msg_header *msg, uint32_t tim
     return DPI_SUCCESS;
 }
 
-int ipc_ring_recv(ipc_ctx_t *ctx, struct ipc_msg_header *msg, uint32_t timeout_ms)
+int ipc_ring_recv(ipc_ctx_t *ctx, struct ipc_msg_header *msg,
+                   uint32_t timeout_ms)
 {
     int ret;
     void *obj;
@@ -287,17 +454,16 @@ int ipc_ring_recv(ipc_ctx_t *ctx, struct ipc_msg_header *msg, uint32_t timeout_m
         return -DPI_EINVAL;
     }
 
-    /* Secondary receives from request ring */
-    if (!wait_for_ring(ctx->request_ring, timeout_ms, true)) {
+    if (!wait_for_ring_data(ctx->ring, timeout_ms)) {
         return -DPI_E_IPC_TIMEOUT;
     }
 
-    ret = dpdk_ring_sc_dequeue(ctx->request_ring, &obj);
-    if (ret != DPI_SUCCESS) {
+    ret = rte_ring_sc_dequeue(ctx->ring, &obj);
+    if (ret != 0) {
         return -DPI_E_IPC_RECV;
     }
 
-    memcpy(msg, obj, msg->length);
+    memcpy(msg, obj, ((struct ipc_msg_header *)obj)->length);
 
     LOG_DEBUG("Received message: type=%s, msg_id=%lu",
               ipc_msg_type_name(msg->type), msg->msg_id);
@@ -305,126 +471,21 @@ int ipc_ring_recv(ipc_ctx_t *ctx, struct ipc_msg_header *msg, uint32_t timeout_m
     return DPI_SUCCESS;
 }
 
-int ipc_ring_send_response(ipc_ctx_t *ctx, const struct ipc_msg_header *msg, uint32_t timeout_ms)
+bool ipc_ring_empty(ipc_ctx_t *ctx)
 {
-    int ret;
-
-    if (ctx == NULL || msg == NULL) {
-        return -DPI_EINVAL;
-    }
-
-    /* Secondary sends response to response ring */
-    if (!wait_for_ring(ctx->response_ring, timeout_ms, false)) {
-        return -DPI_E_IPC_TIMEOUT;
-    }
-
-    ret = dpdk_ring_sp_enqueue(ctx->response_ring, (void *)msg);
-    if (ret != DPI_SUCCESS) {
-        LOG_WARN("Failed to send response: %s", dpi_strerror(ret));
-        return -DPI_E_IPC_SEND;
-    }
-
-    LOG_DEBUG("Sent response: type=%s, msg_id=%lu",
-              ipc_msg_type_name(msg->type), msg->msg_id);
-
-    return DPI_SUCCESS;
+    return ctx != NULL ? rte_ring_empty(ctx->ring) : true;
 }
 
-int ipc_ring_recv_response(ipc_ctx_t *ctx, struct ipc_msg_header *msg, uint32_t timeout_ms)
+uint32_t ipc_ring_count(ipc_ctx_t *ctx)
 {
-    int ret;
-    void *obj;
-
-    if (ctx == NULL || msg == NULL) {
-        return -DPI_EINVAL;
-    }
-
-    /* Primary receives response from response ring */
-    if (!wait_for_ring(ctx->response_ring, timeout_ms, true)) {
-        return -DPI_E_IPC_TIMEOUT;
-    }
-
-    ret = dpdk_ring_sc_dequeue(ctx->response_ring, &obj);
-    if (ret != DPI_SUCCESS) {
-        return -DPI_E_IPC_RECV;
-    }
-
-    memcpy(msg, obj, msg->length);
-
-    LOG_DEBUG("Received response: type=%s, msg_id=%lu",
-              ipc_msg_type_name(msg->type), msg->msg_id);
-
-    return DPI_SUCCESS;
-}
-
-uint32_t ipc_ring_send_bulk(ipc_ctx_t *ctx, struct ipc_msg_header **msgs, uint32_t count)
-{
-    uint32_t sent;
-
-    if (ctx == NULL || msgs == NULL || count == 0) {
-        return 0;
-    }
-
-    sent = dpdk_ring_sp_enqueue_bulk(ctx->request_ring, (void **)msgs, count);
-
-    LOG_DEBUG("Sent %u/%u messages", sent, count);
-
-    return sent;
-}
-
-uint32_t ipc_ring_recv_bulk(ipc_ctx_t *ctx, struct ipc_msg_header **msgs, uint32_t max_count)
-{
-    uint32_t received;
-
-    if (ctx == NULL || msgs == NULL || max_count == 0) {
-        return 0;
-    }
-
-    received = dpdk_ring_sc_dequeue_bulk(ctx->request_ring, (void **)msgs, max_count);
-
-    LOG_DEBUG("Received %u messages", received);
-
-    return received;
-}
-
-bool ipc_ring_is_initialized(ipc_ctx_t *ctx)
-{
-    return ctx != NULL && ctx->request_ring != NULL && ctx->response_ring != NULL;
-}
-
-uint32_t ipc_ring_pending_count(ipc_ctx_t *ctx)
-{
-    if (ctx == NULL) {
-        return 0;
-    }
-
-    return dpdk_ring_count(ctx->request_ring);
-}
-
-bool ipc_ring_request_empty(ipc_ctx_t *ctx)
-{
-    return ctx != NULL ? dpdk_ring_is_empty(ctx->request_ring) : true;
-}
-
-bool ipc_ring_response_empty(ipc_ctx_t *ctx)
-{
-    return ctx != NULL ? dpdk_ring_is_empty(ctx->response_ring) : true;
-}
-
-uint64_t ipc_ring_next_msg_id(ipc_ctx_t *ctx)
-{
-    if (ctx == NULL) {
-        return 0;
-    }
-
-    return ctx->msg_id_counter++;
+    return ctx != NULL ? rte_ring_count(ctx->ring) : 0;
 }
 
 /* ============================================================================
- * Message Pool Functions
+ * Message Pool
  * ============================================================================ */
 
-int ipc_ring_msg_alloc(ipc_ctx_t *ctx, struct ipc_msg_header **msg)
+int ipc_msg_alloc(ipc_multi_ctx_t *ctx, struct ipc_msg_header **msg)
 {
     if (ctx == NULL || msg == NULL) {
         return -DPI_EINVAL;
@@ -439,13 +500,12 @@ int ipc_ring_msg_alloc(ipc_ctx_t *ctx, struct ipc_msg_header **msg)
         return -DPI_ENOMEM;
     }
 
-    /* Zero the message */
     memset(*msg, 0, DPI_IPC_MAX_MSG_SIZE);
 
     return DPI_SUCCESS;
 }
 
-void ipc_ring_msg_free(ipc_ctx_t *ctx, struct ipc_msg_header *msg)
+void ipc_msg_free(ipc_multi_ctx_t *ctx, struct ipc_msg_header *msg)
 {
     if (ctx == NULL || msg == NULL) {
         return;
@@ -454,4 +514,65 @@ void ipc_ring_msg_free(ipc_ctx_t *ctx, struct ipc_msg_header *msg)
     if (ctx->msg_pool != NULL) {
         rte_mempool_put(ctx->msg_pool, msg);
     }
+}
+
+uint64_t ipc_next_msg_id(ipc_multi_ctx_t *ctx)
+{
+    if (ctx == NULL) {
+        return 0;
+    }
+
+    return ctx->msg_id_counter++;
+}
+
+/* ============================================================================
+ * Legacy API Compatibility
+ * ============================================================================ */
+
+int ipc_ring_init_primary(const ipc_ring_config_legacy_t *config, ipc_ctx_t **ctx)
+{
+    ipc_ring_config_t multi_config = {
+        .num_workers = 1,
+        .ring_size = config ? config->request_ring_size : DEFAULT_RING_SIZE,
+        .socket_id = config ? config->socket_id : -1,
+    };
+
+    ipc_multi_ctx_t *multi_ctx;
+    int ret = ipc_multi_ring_init_primary(&multi_config, &multi_ctx);
+    if (ret != DPI_SUCCESS) {
+        return ret;
+    }
+
+    *ctx = &multi_ctx->worker_ctxs[0];
+    return DPI_SUCCESS;
+}
+
+int ipc_ring_init_secondary(const ipc_ring_config_legacy_t *config, ipc_ctx_t **ctx)
+{
+    ipc_ring_config_t multi_config = {
+        .num_workers = 1,
+        .ring_size = config ? config->request_ring_size : DEFAULT_RING_SIZE,
+        .socket_id = config ? config->socket_id : -1,
+    };
+
+    ipc_multi_ctx_t *multi_ctx;
+    int ret = ipc_multi_ring_init_secondary(&multi_config, &multi_ctx);
+    if (ret != DPI_SUCCESS) {
+        return ret;
+    }
+
+    *ctx = &multi_ctx->worker_ctxs[0];
+    return DPI_SUCCESS;
+}
+
+void ipc_ring_cleanup(ipc_ctx_t *ctx)
+{
+    if (ctx == NULL) {
+        return;
+    }
+
+    /* For legacy API, we don't have the multi_ctx pointer.
+     * This is a no-op in legacy mode - cleanup should be done
+     * via multi-ring API when available. */
+    LOG_DEBUG("Legacy ipc_ring_cleanup called - no-op");
 }

@@ -12,7 +12,34 @@
 #include <cmocka.h>
 
 #include "metadata/meta_dns.h"
+#include "metadata/metadata_types.h"
 #include "include/dpi_errno.h"
+
+/* ============================================================================
+ * DNS Type Constants (Standard DNS Values)
+ * ============================================================================ */
+
+#define DNS_TYPE_A      1
+#define DNS_TYPE_NS     2
+#define DNS_TYPE_CNAME  5
+#define DNS_TYPE_SOA    6
+#define DNS_TYPE_PTR    12
+#define DNS_TYPE_MX     15
+#define DNS_TYPE_TXT    16
+#define DNS_TYPE_AAAA   28
+#define DNS_TYPE_SRV    33
+#define DNS_TYPE_ANY    255
+
+/* ============================================================================
+ * DNS RCODE Constants (Standard DNS Values)
+ * ============================================================================ */
+
+#define DNS_RCODE_NOERROR   0
+#define DNS_RCODE_FORMERR   1
+#define DNS_RCODE_SERVFAIL  2
+#define DNS_RCODE_NXDOMAIN  3
+#define DNS_RCODE_NOTIMP    4
+#define DNS_RCODE_REFUSED   5
 
 /* ============================================================================
  * Test Setup/Teardown
@@ -34,10 +61,10 @@ static int test_teardown(void **state)
 
 static void test_extract_null_flow(void **state)
 {
-    struct dpi_meta_dns dns;
+    meta_dns_state_t dns;
     int ret;
 
-    ret = meta_dns_extract(NULL, &dns);
+    ret = meta_dns_extract(NULL, &dns, NULL);
 
     assert_int_equal(ret, -DPI_EINVAL);
 }
@@ -47,7 +74,7 @@ static void test_extract_null_dns(void **state)
     struct ndpi_flow_struct flow = {0};
     int ret;
 
-    ret = meta_dns_extract(&flow, NULL);
+    ret = meta_dns_extract(&flow, NULL, NULL);
 
     assert_int_equal(ret, -DPI_EINVAL);
 }
@@ -73,30 +100,10 @@ static void test_to_json_null_dns(void **state)
 
 static void test_to_json_null_buf(void **state)
 {
-    struct dpi_meta_dns dns = {0};
+    meta_dns_state_t dns = {0};
     int ret;
 
     ret = meta_dns_to_json(&dns, NULL, 256);
-
-    assert_int_equal(ret, -DPI_EINVAL);
-}
-
-static void test_to_log_null_dns(void **state)
-{
-    char buf[256];
-    int ret;
-
-    ret = meta_dns_to_log(NULL, buf, sizeof(buf));
-
-    assert_int_equal(ret, -DPI_EINVAL);
-}
-
-static void test_to_log_null_buf(void **state)
-{
-    struct dpi_meta_dns dns = {0};
-    int ret;
-
-    ret = meta_dns_to_log(&dns, NULL, 256);
 
     assert_int_equal(ret, -DPI_EINVAL);
 }
@@ -151,10 +158,10 @@ static void test_rcode_str_unknown(void **state)
 static void test_extract_empty_flow(void **state)
 {
     struct ndpi_flow_struct flow = {0};
-    struct dpi_meta_dns dns;
+    meta_dns_state_t dns;
     int ret;
 
-    ret = meta_dns_extract(&flow, &dns);
+    ret = meta_dns_extract(&flow, &dns, NULL);
 
     assert_int_equal(ret, DPI_SUCCESS);
     assert_string_equal(dns.query_name, "");
@@ -183,8 +190,6 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_has_data_null, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_to_json_null_dns, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_to_json_null_buf, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_to_log_null_dns, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_to_log_null_buf, test_setup, test_teardown),
 
         /* Type string tests */
         cmocka_unit_test_setup_teardown(test_type_str_valid, test_setup, test_teardown),

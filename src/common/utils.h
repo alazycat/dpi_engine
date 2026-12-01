@@ -11,7 +11,7 @@
 #include <stdbool.h>
 #include <time.h>
 
-#include "dpi_types.h"
+#include "dpi_flow_types.h"
 #include "dpi_errno.h"
 
 #ifdef __cplusplus
@@ -27,9 +27,24 @@ extern "C" {
  * @param dest Destination buffer
  * @param src Source string
  * @param size Destination buffer size
- * @return Pointer to destination
+ * @return Pointer to destination, or NULL if dest/src is NULL (sets errno=EINVAL)
  */
 char *dpi_strlcpy(char *dest, const char *src, size_t size);
+
+/**
+ * @brief JSON string escape
+ * @param src Source string
+ * @param dest Destination buffer
+ * @param dest_size Destination buffer size
+ * @return Pointer to destination, or NULL on error
+ *
+ * Escape rules:
+ * - " -> \"
+ * - \ -> \\
+ * - Control chars: \n -> \\n, \t -> \\t, \r -> \\r, \b -> \\b, \f -> \\f
+ * - Non-printable and non-ASCII characters are filtered out
+ */
+char *dpi_json_escape(const char *src, char *dest, size_t dest_size);
 
 /**
  * @brief Safe string concatenation

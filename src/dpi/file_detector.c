@@ -2,6 +2,9 @@
  * Copyright (C) 2026 DPI Engine Authors
  *
  * file_detector.c - File Transfer Detection Implementation
+ *
+ * Protocol-agnostic file transfer detection. Delegates protocol-specific
+ * parsing to registered file_protocol_handler instances.
  */
 
 #include <stdio.h>
@@ -10,16 +13,21 @@
 #include <time.h>
 
 #include "file_detector.h"
+#include "file_protocol_handler.h"
 #include "file_magic.h"
 #include "../common/log.h"
 #include "../common/utils.h"
 #include "../common/hash.h"
 #include "../ipc/ipc_msg.h"
 #include "dpi_flow.h"
+#include "dpi_flow_shard.h"
 
 /* ============================================================================
  * Internal Definitions
  * ============================================================================ */
+
+/* Forward declaration for global detector instance */
+static file_detector_ctx_t *g_default_detector = NULL;
 
 /** Default chunk size for IPC data messages */
 #define DEFAULT_CHUNK_SIZE      (32 * 1024)  /* 32KB chunks */
@@ -33,6 +41,9 @@
 /** Minimum file size to detect (bytes) */
 #define MIN_FILE_SIZE           1024
 
+/** Maximum registered protocol handlers */
+#define MAX_PROTOCOL_HANDLERS   16
+
 /**
  * @brief Active file transfer tracking
  */
@@ -42,11 +53,22 @@ struct active_transfer {
     struct file_transfer_info info;
     uint8_t in_use;
     uint8_t magic_checked;              /**< Magic number already checked */
-    uint8_t chunked_transfer;           /**< Using chunked encoding */
-    uint32_t chunk_remaining;           /**< Bytes remaining in current chunk */
     uint8_t magic_buffer[MAGIC_BUFFER_SIZE]; /**< Buffer for magic detection */
     uint32_t magic_buffer_len;          /**< Bytes in magic buffer */
     const file_type_info_t *detected_type; /**< Detected file type */
+
+    /* Protocol handler state (opaque) */
+    void *protocol_state;               /**< Handler-specific state */
+    const file_protocol_handler_t *handler; /**< Associated handler */
+    bool is_chunked;                    /**< Cached from response info */
+};
+
+/**
+ * @brief Protocol handler registry entry
+ */
+struct handler_entry {
+    const file_protocol_handler_t *handler;
+    uint8_t registered;
 };
 
 /**
@@ -59,7 +81,11 @@ struct file_detector_ctx {
     dpi_hash_t *file_hash;      /**< file_id -> transfer index */
     dpi_hash_t *flow_hash;      /**< flow_id -> transfer index */
 
-    ipc_ctx_t *ipc;
+    /* Protocol handler registry */
+    struct handler_entry handlers[MAX_PROTOCOL_HANDLERS];
+    uint32_t handler_count;
+
+    ipc_multi_ctx_t *ipc;       /**< Multi-ring IPC context */
 
     /* Configuration */
     uint32_t chunk_size;
@@ -83,214 +109,95 @@ struct file_detector_ctx {
 
     /* Next file ID */
     uint64_t next_file_id;
+
+    /* Callback state (for protocol handler callbacks) */
+    struct active_transfer *callback_transfer;  /**< Current transfer for callback */
 };
 
 /* ============================================================================
- * HTTP Parsing Helpers
+ * Handler Registry Implementation
  * ============================================================================ */
 
-/**
- * @brief Find HTTP body offset
- * @param data HTTP response data
- * @param len Data length
- * @param body_offset Output: offset to body start
- * @return DPI_SUCCESS if body found, error code otherwise
- */
-static int find_http_body(const uint8_t *data, uint32_t len, uint32_t *body_offset)
+int file_detector_register_handler(const file_protocol_handler_t *handler)
 {
-    const char *ptr = (const char *)data;
-    const char *header_end;
-    uint32_t offset;
+    uint32_t i;
 
-    if (len < 4) {
+    if (handler == NULL) {
         return -DPI_EINVAL;
     }
 
-    /* Find end of headers (\r\n\r\n or \n\n) */
-    header_end = strstr(ptr, "\r\n\r\n");
-    if (header_end != NULL) {
-        offset = (header_end - ptr) + 4;
-    } else {
-        header_end = strstr(ptr, "\n\n");
-        if (header_end != NULL) {
-            offset = (header_end - ptr) + 2;
-        } else {
-            /* No body separator found */
-            return -DPI_EINVAL;
+    /* Check if already registered */
+    for (i = 0; i < MAX_PROTOCOL_HANDLERS; i++) {
+        if (g_default_detector != NULL &&
+            g_default_detector->handlers[i].registered &&
+            g_default_detector->handlers[i].handler->protocol_id == handler->protocol_id) {
+            return -DPI_EEXIST;
         }
     }
 
-    if (offset >= len) {
-        return -DPI_EINVAL;
+    /* Find free slot */
+    for (i = 0; i < MAX_PROTOCOL_HANDLERS; i++) {
+        if (g_default_detector == NULL || !g_default_detector->handlers[i].registered) {
+            g_default_detector->handlers[i].handler = handler;
+            g_default_detector->handlers[i].registered = 1;
+            g_default_detector->handler_count++;
+            LOG_INFO("Registered file handler: %s (protocol=%u)",
+                     handler->name, handler->protocol_id);
+            return DPI_SUCCESS;
+        }
     }
 
-    *body_offset = offset;
-    return DPI_SUCCESS;
+    return -DPI_ENOSPC;
 }
 
-/**
- * @brief Parse chunked encoding size line
- * @param data Data starting after body offset
- * @param len Remaining data length
- * @param chunk_size Output: chunk size (0 = last chunk)
- * @param line_len Output: length of chunk size line
- * @return DPI_SUCCESS on success
- */
-static int parse_chunk_size(const uint8_t *data, uint32_t len,
-                             uint32_t *chunk_size, uint32_t *line_len)
+int file_detector_unregister_handler(uint16_t protocol_id)
 {
-    const char *ptr = (const char *)data;
-    const char *end;
-    char size_str[16];
-    size_t str_len;
+    uint32_t i;
 
-    if (len < 1) {
-        return -DPI_EINVAL;
+    if (g_default_detector == NULL) {
+        return -DPI_ENOENT;
     }
 
-    /* Find end of chunk size line */
-    end = memchr(ptr, '\n', len);
-    if (end == NULL) {
-        return -DPI_EINVAL;
+    for (i = 0; i < MAX_PROTOCOL_HANDLERS; i++) {
+        if (g_default_detector->handlers[i].registered &&
+            g_default_detector->handlers[i].handler->protocol_id == protocol_id) {
+            g_default_detector->handlers[i].handler = NULL;
+            g_default_detector->handlers[i].registered = 0;
+            g_default_detector->handler_count--;
+            LOG_INFO("Unregistered file handler for protocol %u", protocol_id);
+            return DPI_SUCCESS;
+        }
     }
 
-    /* Extract size string (before \r\n or \n) */
-    str_len = end - ptr;
-    if (str_len > 0 && ptr[str_len - 1] == '\r') {
-        str_len--;
-    }
-
-    if (str_len >= sizeof(size_str)) {
-        str_len = sizeof(size_str) - 1;
-    }
-
-    memcpy(size_str, ptr, str_len);
-    size_str[str_len] = '\0';
-
-    /* Parse hex chunk size */
-    *chunk_size = (uint32_t)strtoul(size_str, NULL, 16);
-    *line_len = (end - ptr) + 1;  /* Include \n */
-
-    return DPI_SUCCESS;
+    return -DPI_ENOENT;
 }
 
-/**
- * @brief Parse HTTP response header to extract file info
- */
-static int parse_http_response(const uint8_t *data, uint32_t len,
-                                char *filename, size_t filename_size,
-                                char *content_type, size_t ct_size,
-                                uint64_t *content_length,
-                                bool *chunked,
-                                uint32_t *body_offset)
+const file_protocol_handler_t *file_detector_find_handler(uint16_t protocol_id)
 {
-    const char *ptr = (const char *)data;
-    const char *end = ptr + len;
-    const char *line_start, *line_end;
-    char line[512];
-    int ret;
+    uint32_t i;
 
-    if (len < 16) {
-        return -DPI_EINVAL;
+    if (g_default_detector == NULL) {
+        return NULL;
     }
 
-    /* Initialize outputs */
-    *content_length = 0;
-    *chunked = false;
-    if (filename_size > 0) *filename = '\0';
-    if (ct_size > 0) *content_type = '\0';
-
-    /* Skip status line */
-    line_end = memchr(ptr, '\n', len);
-    if (line_end == NULL) {
-        return -DPI_EINVAL;
+    for (i = 0; i < MAX_PROTOCOL_HANDLERS; i++) {
+        if (g_default_detector->handlers[i].registered &&
+            g_default_detector->handlers[i].handler->protocol_id == protocol_id) {
+            return g_default_detector->handlers[i].handler;
+        }
     }
 
-    ptr = line_end + 1;
-
-    /* Parse headers */
-    while (ptr < end) {
-        line_start = ptr;
-        line_end = memchr(ptr, '\n', end - ptr);
-        if (line_end == NULL) {
-            break;
-        }
-
-        /* Extract line (skip \r\n) */
-        size_t line_len = line_end - line_start;
-        if (line_len > 0 && line_start[line_len - 1] == '\r') {
-            line_len--;
-        }
-
-        if (line_len == 0) {
-            /* End of headers */
-            break;
-        }
-
-        /* Copy line and null-terminate */
-        if (line_len >= sizeof(line)) {
-            line_len = sizeof(line) - 1;
-        }
-        memcpy(line, line_start, line_len);
-        line[line_len] = '\0';
-
-        /* Parse Content-Length */
-        if (strncasecmp(line, "Content-Length:", 15) == 0) {
-            *content_length = strtoull(line + 15, NULL, 10);
-        }
-        /* Parse Content-Type */
-        else if (strncasecmp(line, "Content-Type:", 13) == 0 && ct_size > 0) {
-            char *start = line + 13;
-            while (*start == ' ') start++;
-            dpi_strlcpy(content_type, start, ct_size);
-            /* Remove trailing parameters */
-            char *semi = strchr(content_type, ';');
-            if (semi) *semi = '\0';
-        }
-        /* Parse Content-Disposition for filename */
-        else if (strncasecmp(line, "Content-Disposition:", 20) == 0 && filename_size > 0) {
-            const char *fn = strstr(line, "filename=");
-            if (fn != NULL) {
-                fn += 9;  /* Skip "filename=" */
-                if (*fn == '"') {
-                    fn++;
-                    char *end_quote = strchr((char *)fn, '"');
-                    if (end_quote) {
-                        size_t fn_len = end_quote - fn;
-                        dpi_strlcpy(filename, fn, fn_len + 1 < filename_size ? fn_len + 1 : filename_size);
-                    }
-                } else {
-                    /* No quotes, take until space or end */
-                    char *end_fn = strchr((char *)fn, ' ');
-                    if (end_fn == NULL) {
-                        end_fn = strchr((char *)fn, ';');
-                    }
-                    if (end_fn) {
-                        dpi_strlcpy(filename, fn, (end_fn - fn) + 1 < (int)filename_size ? (end_fn - fn) + 1 : filename_size);
-                    } else {
-                        dpi_strlcpy(filename, fn, filename_size);
-                    }
-                }
-            }
-        }
-        /* Check for Transfer-Encoding: chunked */
-        else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
-            if (strcasestr(line + 18, "chunked") != NULL) {
-                *chunked = true;
-            }
-        }
-
-        ptr = line_end + 1;
-    }
-
-    /* Find body offset */
-    ret = find_http_body(data, len, body_offset);
-    if (ret != DPI_SUCCESS) {
-        return ret;
-    }
-
-    return DPI_SUCCESS;
+    return NULL;
 }
+
+bool file_detector_has_handler(uint16_t protocol_id)
+{
+    return file_detector_find_handler(protocol_id) != NULL;
+}
+
+/* ============================================================================
+ * File Download Detection
+ * ============================================================================ */
 
 /**
  * @brief Check if HTTP response indicates file download
@@ -387,7 +294,8 @@ static struct active_transfer *find_transfer_by_flow(struct file_detector_ctx *c
  * @brief Allocate new transfer entry
  */
 static struct active_transfer *alloc_transfer(struct file_detector_ctx *ctx,
-                                               uint64_t flow_id)
+                                               uint64_t flow_id,
+                                               const file_protocol_handler_t *handler)
 {
     int slot;
     struct active_transfer *entry;
@@ -404,6 +312,17 @@ static struct active_transfer *alloc_transfer(struct file_detector_ctx *ctx,
     entry->file_id = ctx->next_file_id++;
     entry->flow_id = flow_id;
     entry->in_use = 1;
+    entry->handler = handler;
+
+    /* Create protocol state */
+    if (handler != NULL && handler->create_state != NULL) {
+        entry->protocol_state = handler->create_state();
+        if (entry->protocol_state == NULL) {
+            LOG_ERROR("%s", "Failed to create protocol state");
+            entry->in_use = 0;
+            return NULL;
+        }
+    }
 
     /* Add to hash tables */
     dpi_hash_add(ctx->file_hash, &entry->file_id, (void *)(uintptr_t)slot);
@@ -424,11 +343,18 @@ static void free_transfer(struct file_detector_ctx *ctx,
         return;
     }
 
+    /* Destroy protocol state */
+    if (entry->handler != NULL && entry->handler->destroy_state != NULL) {
+        entry->handler->destroy_state(entry->protocol_state);
+    }
+
     /* Remove from hash tables */
     dpi_hash_del(ctx->file_hash, &entry->file_id);
     dpi_hash_del(ctx->flow_hash, &entry->flow_id);
 
     entry->in_use = 0;
+    entry->handler = NULL;
+    entry->protocol_state = NULL;
     ctx->transfer_count--;
 }
 
@@ -444,6 +370,7 @@ static int send_file_start(struct file_detector_ctx *ctx,
 {
     struct ipc_msg_file_start msg;
     struct flow_key key = {0};  /* TODO: Get from flow */
+    ipc_ctx_t *local_ring;
 
     /* Skip if no IPC context (unit testing mode) */
     if (ctx->ipc == NULL) {
@@ -451,8 +378,14 @@ static int send_file_start(struct file_detector_ctx *ctx,
         return DPI_SUCCESS;
     }
 
+    local_ring = ipc_multi_ring_get_local(ctx->ipc);
+    if (local_ring == NULL) {
+        LOG_ERROR("%s", "Failed to get local IPC ring");
+        return -DPI_EINVAL;
+    }
+
     ipc_msg_file_start_init(&msg,
-                             ipc_ring_next_msg_id(ctx->ipc),
+                             ipc_next_msg_id(ctx->ipc),
                              transfer->flow_id,
                              &key,
                              transfer->info.filename,
@@ -466,7 +399,7 @@ static int send_file_start(struct file_detector_ctx *ctx,
              transfer->file_id, transfer->flow_id,
              transfer->info.filename, transfer->info.expected_size);
 
-    return ipc_ring_send(ctx->ipc, &msg.hdr, 1000);
+    return ipc_ring_send(local_ring, &msg.hdr, 1000);
 }
 
 /**
@@ -480,11 +413,18 @@ static int send_file_data(struct file_detector_ctx *ctx,
      * For simplicity, we send data in fixed-size chunks. */
     struct ipc_msg_file_data *msg;
     size_t msg_size;
+    ipc_ctx_t *local_ring;
     int ret;
 
     /* Skip if no IPC context (unit testing mode) */
     if (ctx->ipc == NULL) {
         return DPI_SUCCESS;
+    }
+
+    local_ring = ipc_multi_ring_get_local(ctx->ipc);
+    if (local_ring == NULL) {
+        LOG_ERROR("%s", "Failed to get local IPC ring");
+        return -DPI_EINVAL;
     }
 
     msg_size = sizeof(struct ipc_msg_file_data) + len;
@@ -495,13 +435,13 @@ static int send_file_data(struct file_detector_ctx *ctx,
     }
 
     ipc_msg_file_data_init(msg,
-                            ipc_ring_next_msg_id(ctx->ipc),
+                            ipc_next_msg_id(ctx->ipc),
                             transfer->flow_id,
                             transfer->file_id,
                             transfer->info.seq_num++,
                             data, len);
 
-    ret = ipc_ring_send(ctx->ipc, &msg->hdr, 1000);
+    ret = ipc_ring_send(local_ring, &msg->hdr, 1000);
 
     free(msg);
 
@@ -516,6 +456,7 @@ static int send_file_end(struct file_detector_ctx *ctx,
                           uint8_t success)
 {
     struct ipc_msg_file_end msg;
+    ipc_ctx_t *local_ring;
 
     /* Skip if no IPC context (unit testing mode) */
     if (ctx->ipc == NULL) {
@@ -523,8 +464,14 @@ static int send_file_end(struct file_detector_ctx *ctx,
         return DPI_SUCCESS;
     }
 
+    local_ring = ipc_multi_ring_get_local(ctx->ipc);
+    if (local_ring == NULL) {
+        LOG_ERROR("%s", "Failed to get local IPC ring");
+        return -DPI_EINVAL;
+    }
+
     ipc_msg_file_end_init(&msg,
-                           ipc_ring_next_msg_id(ctx->ipc),
+                           ipc_next_msg_id(ctx->ipc),
                            transfer->flow_id,
                            transfer->file_id,
                            success);
@@ -532,7 +479,7 @@ static int send_file_end(struct file_detector_ctx *ctx,
     LOG_INFO("File end: file_id=%lu success=%u bytes=%lu",
              transfer->file_id, success, transfer->info.bytes_received);
 
-    return ipc_ring_send(ctx->ipc, &msg.hdr, 1000);
+    return ipc_ring_send(local_ring, &msg.hdr, 1000);
 }
 
 /* ============================================================================
@@ -540,7 +487,7 @@ static int send_file_end(struct file_detector_ctx *ctx,
  * ============================================================================ */
 
 int file_detector_init(const file_detector_config_t *config,
-                        ipc_ctx_t *ipc_ctx,
+                        ipc_multi_ctx_t *ipc_ctx,
                         file_detector_ctx_t **ctx)
 {
     struct file_detector_ctx *internal;
@@ -604,6 +551,9 @@ int file_detector_init(const file_detector_config_t *config,
     internal->verify_content_type = true;
     internal->filter_enabled = false;
 
+    /* Set as default for handler registry */
+    g_default_detector = internal;
+
     *ctx = internal;
 
     LOG_INFO("File detector initialized: chunk_size=%u timeout=%us magic=%s",
@@ -619,6 +569,11 @@ void file_detector_cleanup(file_detector_ctx_t *ctx)
 
     if (ctx == NULL) {
         return;
+    }
+
+    /* Clear default detector reference */
+    if (g_default_detector == ctx) {
+        g_default_detector = NULL;
     }
 
     /* Cleanup any active transfers */
@@ -648,6 +603,28 @@ void file_detector_cleanup(file_detector_ctx_t *ctx)
 
     /* Cleanup magic detection */
     file_magic_cleanup();
+}
+
+/**
+ * @brief Callback for processing file data
+ */
+static int process_file_data_callback(const uint8_t *data, uint32_t len, void *user)
+{
+    struct file_detector_ctx *ctx = (struct file_detector_ctx *)user;
+    struct active_transfer *transfer;
+
+    if (ctx == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    /* Find current active transfer - we need to pass this differently */
+    /* For now, we'll use a thread-local or context approach */
+    transfer = ctx->callback_transfer;
+    if (transfer == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    return send_file_data(ctx, transfer, data, len);
 }
 
 /**
@@ -711,80 +688,18 @@ static int process_file_data(struct file_detector_ctx *ctx,
     return send_file_data(ctx, transfer, data, len);
 }
 
-/**
- * @brief Process chunked transfer encoding
- */
-static int process_chunked_data(struct file_detector_ctx *ctx,
-                                  struct active_transfer *transfer,
-                                  const uint8_t *data, uint32_t len)
-{
-    const uint8_t *ptr = data;
-    const uint8_t *end = data + len;
-    uint32_t chunk_size, line_len;
-    int ret;
-
-    while (ptr < end) {
-        if (transfer->chunk_remaining == 0) {
-            /* Parse next chunk size */
-            ret = parse_chunk_size(ptr, end - ptr,
-                                    &chunk_size, &line_len);
-            if (ret != DPI_SUCCESS) {
-                /* Need more data */
-                break;
-            }
-
-            ptr += line_len;
-            transfer->chunk_remaining = chunk_size;
-
-            if (chunk_size == 0) {
-                /* Last chunk */
-                return DPI_SUCCESS;
-            }
-        }
-
-        /* Process chunk data */
-        uint32_t available = end - ptr;
-        uint32_t to_process = transfer->chunk_remaining;
-        if (to_process > available) {
-            to_process = available;
-        }
-
-        if (to_process > 0) {
-            ret = process_file_data(ctx, transfer, ptr, to_process);
-            if (ret != DPI_SUCCESS) {
-                return ret;
-            }
-
-            ptr += to_process;
-            transfer->chunk_remaining -= to_process;
-            transfer->info.bytes_received += to_process;
-
-            /* Skip trailing \r\n after chunk data */
-            if (transfer->chunk_remaining == 0 && ptr + 2 <= end) {
-                if (ptr[0] == '\r' && ptr[1] == '\n') {
-                    ptr += 2;
-                }
-            }
-        }
-    }
-
-    return DPI_SUCCESS;
-}
-
 int file_detector_check(file_detector_ctx_t *ctx,
                          struct dpi_flow_entry *flow,
                          const uint8_t *payload,
                          uint32_t payload_len)
 {
     struct active_transfer *transfer;
-    char filename[DPI_MAX_FILENAME_LEN] = {0};
-    char content_type[DPI_MAX_CONTENT_TYPE_LEN] = {0};
-    uint64_t content_length = 0;
-    bool chunked = false;
-    uint32_t body_offset = 0;
+    const file_protocol_handler_t *handler;
+    file_transfer_response_info_t resp_info;
     const uint8_t *body_data;
     uint32_t body_len;
     int ret;
+    file_process_result_t process_ret;
 
     if (ctx == NULL || flow == NULL ||
         payload == NULL || payload_len == 0) {
@@ -796,115 +711,137 @@ int file_detector_check(file_detector_ctx_t *ctx,
         return DPI_SUCCESS;
     }
 
-    /* Check if this is an HTTP response with file download */
-    if (flow->protocol_id == NDPI_PROTOCOL_HTTP) {
-        /* Parse HTTP response headers */
-        if (payload_len > 4 && memcmp(payload, "HTTP", 4) == 0) {
-            ret = parse_http_response(payload, payload_len,
-                                       filename, sizeof(filename),
-                                       content_type, sizeof(content_type),
-                                       &content_length, &chunked, &body_offset);
+    /* Find handler for this protocol */
+    handler = file_detector_find_handler(flow->protocol_id);
+    if (handler == NULL) {
+        /* No handler registered for this protocol */
+        return DPI_SUCCESS;
+    }
 
-            if (ret == DPI_SUCCESS) {
-                body_data = payload + body_offset;
-                body_len = payload_len - body_offset;
+    /* Check if this is a file transfer response start */
+    if (handler->is_file_response_start != NULL &&
+        handler->is_file_response_start(payload, payload_len)) {
 
-                if (is_file_download(content_type, content_length,
-                                      body_data, body_len, ctx)) {
-                    /* Check if we already have a transfer for this flow */
-                    transfer = find_transfer_by_flow(ctx, flow->flow_id);
+        /* Parse response to extract file info */
+        ret = handler->parse_file_response(payload, payload_len, &resp_info);
+        if (ret == DPI_SUCCESS) {
+            body_data = payload + resp_info.body_offset;
+            body_len = payload_len - resp_info.body_offset;
 
+            if (is_file_download(resp_info.content_type, resp_info.expected_size,
+                                  body_data, body_len, ctx)) {
+
+                /* Check if we already have a transfer for this flow */
+                transfer = find_transfer_by_flow(ctx, flow->flow_id);
+
+                if (transfer == NULL) {
+                    /* Start new file transfer */
+                    transfer = alloc_transfer(ctx, flow->flow_id, handler);
                     if (transfer == NULL) {
-                        /* Start new file transfer */
-                        transfer = alloc_transfer(ctx, flow->flow_id);
-                        if (transfer == NULL) {
-                            return -DPI_ENOMEM;
-                        }
+                        return -DPI_ENOMEM;
+                    }
 
-                        /* Fill transfer info */
-                        transfer->info.file_id = transfer->file_id;
-                        transfer->info.flow_id = flow->flow_id;
-                        transfer->info.expected_size = content_length;
-                        transfer->info.direction = FILE_DIR_DOWNLOAD;
-                        transfer->info.state = FILE_STATE_STARTED;
-                        transfer->info.start_time = time(NULL);
-                        transfer->chunked_transfer = chunked;
+                    /* Fill transfer info */
+                    transfer->info.file_id = transfer->file_id;
+                    transfer->info.flow_id = flow->flow_id;
+                    transfer->info.expected_size = resp_info.expected_size;
+                    transfer->info.direction = resp_info.direction;
+                    transfer->info.state = FILE_STATE_STARTED;
+                    transfer->info.start_time = time(NULL);
+                    transfer->is_chunked = resp_info.is_chunked;
 
-                        dpi_strlcpy(transfer->info.filename,
-                                    filename[0] ? filename : "download.dat",
-                                    sizeof(transfer->info.filename));
-                        dpi_strlcpy(transfer->info.content_type,
-                                    content_type[0] ? content_type : "application/octet-stream",
-                                    sizeof(transfer->info.content_type));
+                    dpi_strlcpy(transfer->info.filename, resp_info.filename,
+                                sizeof(transfer->info.filename));
+                    dpi_strlcpy(transfer->info.content_type, resp_info.content_type,
+                                sizeof(transfer->info.content_type));
 
-                        /* Send file start message */
-                        ret = send_file_start(ctx, transfer);
-                        if (ret != DPI_SUCCESS) {
-                            LOG_ERROR("Failed to send file start: %s", dpi_strerror(ret));
-                            free_transfer(ctx, transfer);
-                            ctx->files_failed++;
-                            return ret;
-                        }
+                    /* Send file start message */
+                    ret = send_file_start(ctx, transfer);
+                    if (ret != DPI_SUCCESS) {
+                        LOG_ERROR("Failed to send file start: %s", dpi_strerror(ret));
+                        free_transfer(ctx, transfer);
+                        ctx->files_failed++;
+                        return ret;
+                    }
 
-                        ctx->files_started++;
-                        transfer->info.state = FILE_STATE_DATA;
+                    ctx->files_started++;
+                    transfer->info.state = FILE_STATE_DATA;
 
-                        LOG_INFO("Detected file download: %s (%lu bytes, %s)",
-                                 transfer->info.filename, content_length,
-                                 chunked ? "chunked" : "fixed-length");
+                    LOG_INFO("Detected file download: %s (%lu bytes, %s)",
+                             transfer->info.filename, resp_info.expected_size,
+                             resp_info.is_chunked ? "chunked" : "fixed-length");
 
-                        /* Process initial body data */
-                        if (body_len > 0) {
-                            if (chunked) {
-                                ret = process_chunked_data(ctx, transfer,
-                                                            body_data, body_len);
-                            } else {
-                                ret = process_file_data(ctx, transfer,
-                                                         body_data, body_len);
-                                transfer->info.bytes_received += body_len;
+                    /* Process initial body data */
+                    if (body_len > 0) {
+                        if (resp_info.is_chunked && handler->process_data != NULL) {
+                            ctx->callback_transfer = transfer;
+                            process_ret = handler->process_data(transfer->protocol_state,
+                                                                 body_data, body_len,
+                                                                 process_file_data_callback, ctx);
+                            ctx->callback_transfer = NULL;
+
+                            if (process_ret == FILE_PROCESS_ERROR) {
+                                LOG_ERROR("%s", "Failed to process chunked data");
                             }
-
+                        } else {
+                            ret = process_file_data(ctx, transfer, body_data, body_len);
                             if (ret != DPI_SUCCESS) {
                                 LOG_ERROR("Failed to process file data: %s",
                                           dpi_strerror(ret));
                             }
+                            transfer->info.bytes_received += body_len;
                         }
                     }
                 }
             }
-        } else {
-            /* Not an HTTP response header, might be data packet */
-            transfer = find_transfer_by_flow(ctx, flow->flow_id);
-            if (transfer != NULL && transfer->info.state == FILE_STATE_DATA) {
-                /* Process data */
-                if (transfer->chunked_transfer) {
-                    ret = process_chunked_data(ctx, transfer, payload, payload_len);
-                } else {
-                    ret = process_file_data(ctx, transfer, payload, payload_len);
-                    transfer->info.bytes_received += payload_len;
-                }
+        }
+    } else {
+        /* Not a response start, might be data packet */
+        transfer = find_transfer_by_flow(ctx, flow->flow_id);
+        if (transfer != NULL && transfer->info.state == FILE_STATE_DATA) {
+            /* Process data using handler */
+            if (transfer->is_chunked && handler->process_data != NULL) {
+                ctx->callback_transfer = transfer;
+                process_ret = handler->process_data(transfer->protocol_state,
+                                                     payload, payload_len,
+                                                     process_file_data_callback, ctx);
+                ctx->callback_transfer = NULL;
 
+                if (process_ret == FILE_PROCESS_ERROR) {
+                    LOG_ERROR("%s", "Failed to process chunked data");
+                } else if (process_ret == FILE_PROCESS_COMPLETE) {
+                    /* Transfer complete */
+                    send_file_end(ctx, transfer, 1);
+                    ctx->files_completed++;
+                    ctx->bytes_transferred += transfer->info.bytes_received;
+                    free_transfer(ctx, transfer);
+                    return DPI_SUCCESS;
+                }
+            } else {
+                /* Non-chunked: direct processing */
+                ret = process_file_data(ctx, transfer, payload, payload_len);
                 if (ret != DPI_SUCCESS) {
                     LOG_ERROR("Failed to process file data: %s", dpi_strerror(ret));
                 }
-
-                transfer->info.last_activity = time(NULL);
+                transfer->info.bytes_received += payload_len;
             }
+
+            transfer->info.last_activity = time(NULL);
         }
+    }
 
-        /* Check for existing transfer - check completion */
-        transfer = find_transfer_by_flow(ctx, flow->flow_id);
-        if (transfer != NULL && transfer->info.state == FILE_STATE_DATA) {
-            /* Check if complete */
-            if (!transfer->chunked_transfer &&
-                transfer->info.expected_size > 0 &&
-                transfer->info.bytes_received >= transfer->info.expected_size) {
-                /* Send file end */
-                send_file_end(ctx, transfer, 1);
-                ctx->files_completed++;
-                ctx->bytes_transferred += transfer->info.bytes_received;
-                free_transfer(ctx, transfer);
-            }
+    /* Check for existing transfer - check completion */
+    transfer = find_transfer_by_flow(ctx, flow->flow_id);
+    if (transfer != NULL && transfer->info.state == FILE_STATE_DATA) {
+        /* Check if complete (non-chunked) */
+        if (!transfer->is_chunked &&
+            transfer->info.expected_size > 0 &&
+            transfer->info.bytes_received >= transfer->info.expected_size) {
+            /* Send file end */
+            send_file_end(ctx, transfer, 1);
+            ctx->files_completed++;
+            ctx->bytes_transferred += transfer->info.bytes_received;
+            free_transfer(ctx, transfer);
         }
     }
 

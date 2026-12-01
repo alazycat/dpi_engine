@@ -37,6 +37,9 @@
 /** Maximum concurrent files being processed */
 #define MAX_ACTIVE_FILES    DPI_FILE_MAX_CONCURRENT
 
+/** Local message ID counter for responses */
+static uint64_t s_next_msg_id = 1;
+
 /**
  * @brief Active file entry
  */
@@ -317,7 +320,7 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
 
     /* Send completion response */
     ipc_msg_file_complete_init(&response,
-                                ipc_ring_next_msg_id(ctx->ipc),
+                                s_next_msg_id++,
                                 entry->flow_id,
                                 msg->file_id,
                                 filepath ? filepath : "",
@@ -325,7 +328,7 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
                                 success,
                                 integrity_ok);
 
-    ret = ipc_ring_send_response(ctx->ipc, &response.hdr, 1000);
+    ret = ipc_ring_send(ctx->ipc, &response.hdr, 1000);
     if (ret != DPI_SUCCESS) {
         LOG_WARN("Failed to send completion response: %s", dpi_strerror(ret));
     }
@@ -406,7 +409,7 @@ static void check_timeouts(struct fr_internal_ctx *ctx)
 
             /* Send failure response */
             ipc_msg_file_complete_init(&response,
-                                        ipc_ring_next_msg_id(ctx->ipc),
+                                        s_next_msg_id++,
                                         entry->flow_id,
                                         entry->file_id,
                                         "",
@@ -414,7 +417,7 @@ static void check_timeouts(struct fr_internal_ctx *ctx)
                                         0,  /* success=0 */
                                         0); /* integrity_ok=0 */
 
-            ipc_ring_send_response(ctx->ipc, &response.hdr, 1000);
+            ipc_ring_send(ctx->ipc, &response.hdr, 1000);
 
             ctx->files_failed++;
             free_file_entry(ctx, entry);

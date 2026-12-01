@@ -1,7 +1,13 @@
 /* SPDX-License-Identifier: LGPL-3.0
  * Copyright (C) 2026 DPI Engine Authors
  *
- * dpi_main.c - DPI Main Process Entry Point
+ * dpi_main.c - DPI Main Process Entry Point (Multi-Core)
+ *
+ * Architecture:
+ *   - Primary process creates sharded flow table and multi-ring IPC
+ *   - Worker cores process packets from dedicated RX queues
+ *   - RSS hardware distributes flows to specific cores (lock-free)
+ *   - File restore runs on dedicated core, polls all IPC rings
  */
 
 #include <stdio.h>
@@ -12,39 +18,52 @@
 #include <getopt.h>
 
 #include <rte_eal.h>
+#include <rte_lcore.h>
 
 #include <ndpi/ndpi_protocol_ids.h>
 
-#include "dpi_types.h"
 #include "dpi_const.h"
 #include "dpi_errno.h"
 #include "../common/log.h"
 #include "../common/config.h"
 #include "../common/utils.h"
 #include "../dpdk/dpdk_port.h"
-#include "../dpdk/dpdk_ring.h"
 #include "../dpdk/dpdk_mbuf.h"
 #include "../dpi/dpi_engine.h"
 #include "../dpi/dpi_flow.h"
+#include "../dpi/dpi_flow_shard.h"
 #include "../dpi/file_detector.h"
 #include "../ipc/ipc_ring.h"
-#include "../metadata/metadata_extract.h"
-#include "../metadata/meta_smtp.h"
-#include "../metadata/meta_ftp.h"
-#include "../metadata/meta_ssh.h"
+#include "../metadata/metadata_handler.h"
 
 /* Global state */
 static volatile int g_running = 1;
 
-/* Configuration */
+/* Configuration defaults */
+#define DEFAULT_NUM_WORKERS     4
+#define DEFAULT_FLOWS_PER_CORE  250000
+#define DEFAULT_HASH_SIZE       (DEFAULT_FLOWS_PER_CORE * 2)
+
+/* Application configuration */
 static struct {
     char config_file[256];
     char log_path[256];
     log_level_t log_level;
+    uint32_t num_workers;
 } g_app_config = {
     .config_file = "config/dpi_engine.conf",
     .log_path = "",
     .log_level = LOG_LEVEL_INFO,
+    .num_workers = DEFAULT_NUM_WORKERS,
+};
+
+/* Worker thread context */
+struct worker_context {
+    uint32_t worker_id;
+    struct dpdk_port_ctx *port_ctx;
+    struct sharded_flow_table *flow_table;
+    struct ipc_multi_ctx *ipc_ctx;
+    struct file_detector_ctx *file_detector;
 };
 
 /* Signal handler */
@@ -62,28 +81,31 @@ static void print_usage(const char *prog)
     printf("Usage: %s [DPDK EAL options] -- [options]\n", prog);
     printf("\nDPI Engine - High Performance Deep Packet Inspection\n");
     printf("\nOptions:\n");
-    printf("  -c, --config <file>   Configuration file (default: %s)\n",
+    printf("  -c, --config <file>     Configuration file (default: %s)\n",
            g_app_config.config_file);
-    printf("  -l, --log-level <lvl> Log level: debug/info/warn/error\n");
-    printf("  -o, --log-path <dir>  Log directory path\n");
-    printf("  -v, --version         Show version\n");
-    printf("  -h, --help            Show this help\n");
+    printf("  -l, --log-level <lvl>   Log level: debug/info/warn/error\n");
+    printf("  -o, --log-path <dir>    Log directory path\n");
+    printf("  -n, --num-workers <N>   Number of worker cores (default: %u)\n",
+           g_app_config.num_workers);
+    printf("  -v, --version           Show version\n");
+    printf("  -h, --help              Show this help\n");
 }
 
 /* Parse command line arguments */
 static int parse_args(int argc, char **argv)
 {
     static struct option long_options[] = {
-        {"config",    required_argument, 0, 'c'},
-        {"log-level", required_argument, 0, 'l'},
-        {"log-path",  required_argument, 0, 'o'},
-        {"version",   no_argument,       0, 'v'},
-        {"help",      no_argument,       0, 'h'},
+        {"config",      required_argument, 0, 'c'},
+        {"log-level",   required_argument, 0, 'l'},
+        {"log-path",    required_argument, 0, 'o'},
+        {"num-workers", required_argument, 0, 'n'},
+        {"version",     no_argument,       0, 'v'},
+        {"help",        no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
     int opt;
 
-    while ((opt = getopt_long(argc, argv, "c:l:o:vh", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:l:o:n:vh", long_options, NULL)) != -1) {
         switch (opt) {
         case 'c':
             dpi_strlcpy(g_app_config.config_file, optarg,
@@ -95,6 +117,15 @@ static int parse_args(int argc, char **argv)
         case 'o':
             dpi_strlcpy(g_app_config.log_path, optarg,
                         sizeof(g_app_config.log_path));
+            break;
+        case 'n':
+            g_app_config.num_workers = atoi(optarg);
+            if (g_app_config.num_workers < 1 ||
+                g_app_config.num_workers > IPC_MAX_WORKERS) {
+                fprintf(stderr, "Invalid num-workers: %s (1-%u)\n",
+                        optarg, IPC_MAX_WORKERS);
+                return -DPI_EINVAL;
+            }
             break;
         case 'v':
             printf("DPI Engine version %s\n", DPI_VERSION_STRING);
@@ -111,12 +142,10 @@ static int parse_args(int argc, char **argv)
     return DPI_SUCCESS;
 }
 
-/* Main packet processing loop */
-static void packet_processing_loop(struct dpdk_port_ctx *port_ctx,
-                                    dpi_engine_ctx_t *dpi_ctx,
-                                    flow_table_t *flow_table,
-                                    file_detector_ctx_t *file_detector)
+/* Worker thread main loop */
+static int worker_loop(void *arg)
 {
+    struct worker_context *ctx = (struct worker_context *)arg;
     struct rte_mbuf *mbufs[DPI_DEFAULT_BURST_SIZE];
     uint16_t nb_rx;
     uint16_t i;
@@ -126,77 +155,38 @@ static void packet_processing_loop(struct dpdk_port_ctx *port_ctx,
     uint64_t now;
     uint64_t packets_processed = 0;
     uint64_t last_stats_time = 0;
-    struct ipc_msg_header ipc_response;
 
-    LOG_INFO("Starting packet processing loop on port %u", port_ctx->port_id);
+    LOG_INFO("Worker %u started on lcore %u",
+             ctx->worker_id, rte_lcore_id());
 
     while (g_running) {
-        /* Receive packets */
-        nb_rx = dpdk_rx_burst(port_ctx, 0, mbufs, DPI_DEFAULT_BURST_SIZE);
+        /* Receive packets from dedicated RX queue */
+        nb_rx = dpdk_rx_burst(ctx->port_ctx, ctx->worker_id,
+                              mbufs, DPI_DEFAULT_BURST_SIZE);
         if (nb_rx == 0) {
-            /* Small delay if no packets */
             usleep(1000);
             continue;
         }
 
         /* Process each packet */
         for (i = 0; i < nb_rx; i++) {
-            ret = flow_table_process_packet(flow_table, mbufs[i], &flow);
+            /* Process packet through sharded flow table */
+            ret = flow_table_process_packet(ctx->flow_table, mbufs[i], &flow);
 
             if (ret == DPI_SUCCESS) {
                 packets_processed++;
 
                 /* Check if protocol was detected */
                 if (flow->protocol_detected) {
-                    /* Extract metadata if needed */
-                    if (metadata_has_extractable(flow->protocol_id)) {
+                    /* Metadata extraction is handled in flow_table_process_packet */
+
+                    /* File transfer detection */
+                    if (ctx->file_detector != NULL) {
                         struct dpi_pkt_info pkt_info;
                         ret = dpi_mbuf_parse(mbufs[i], &pkt_info);
-
                         if (ret == DPI_SUCCESS && pkt_info.payload_len > 0) {
-                            /* Determine packet direction:
-                             * Compare with initial packet's source to determine
-                             * if this packet is from the client (initiator) */
-                            bool is_from_client = (dpi_ip_addr_cmp(&pkt_info.src_ip, &flow->init_src_ip) == 0) &&
-                                                   (pkt_info.src_port == flow->init_src_port);
-
-                            /* Process SMTP metadata */
-                            if (flow->protocol_id == NDPI_PROTOCOL_MAIL_SMTP) {
-                                if (flow->meta_type == 0) {
-                                    /* Initialize SMTP metadata on first packet */
-                                    memset(&flow->meta.smtp, 0, sizeof(flow->meta.smtp));
-                                    flow->meta_type = 1; /* SMTP */
-                                }
-                                meta_smtp_process_packet(pkt_info.payload, pkt_info.payload_len,
-                                                          is_from_client, &flow->meta.smtp);
-                            }
-                            /* Process FTP metadata */
-                            else if (flow->protocol_id == NDPI_PROTOCOL_FTP_CONTROL) {
-                                if (flow->meta_type == 0) {
-                                    /* Initialize FTP metadata on first packet */
-                                    memset(&flow->meta.ftp, 0, sizeof(flow->meta.ftp));
-                                    flow->meta_type = 2; /* FTP */
-                                }
-                                meta_ftp_process_packet(pkt_info.payload, pkt_info.payload_len,
-                                                         is_from_client, &flow->meta.ftp);
-                            }
-                            /* Process SSH metadata */
-                            else if (flow->protocol_id == NDPI_PROTOCOL_SSH) {
-                                if (flow->meta_type == 0) {
-                                    /* Initialize SSH metadata on first packet */
-                                    memset(&flow->meta.ssh, 0, sizeof(flow->meta.ssh));
-                                    flow->meta_type = 3; /* SSH */
-                                }
-                                meta_ssh_process_packet(pkt_info.payload, pkt_info.payload_len,
-                                                         is_from_client, &flow->meta.ssh);
-                            }
-
-                            /* Check for file transfer if detector is enabled */
-                            if (file_detector != NULL) {
-                                file_detector_check(file_detector, flow,
-                                                     pkt_info.payload,
-                                                     pkt_info.payload_len);
-                            }
+                            file_detector_check(ctx->file_detector, flow,
+                                                pkt_info.payload, pkt_info.payload_len);
                         }
                     }
                 }
@@ -209,9 +199,10 @@ static void packet_processing_loop(struct dpdk_port_ctx *port_ctx,
         /* Periodic cleanup */
         now = dpi_mono_ms();
         if (now - last_cleanup > DPI_CLEANUP_INTERVAL * 1000) {
-            uint32_t timed_out = flow_table_check_timeouts(flow_table, time(NULL));
+            uint32_t timed_out = flow_table_check_timeouts(ctx->flow_table, time(NULL));
             if (timed_out > 0) {
-                LOG_DEBUG("Timed out %u flows", timed_out);
+                LOG_DEBUG("Worker %u: timed out %u flows",
+                          ctx->worker_id, timed_out);
             }
             last_cleanup = now;
         }
@@ -219,33 +210,66 @@ static void packet_processing_loop(struct dpdk_port_ctx *port_ctx,
         /* Periodic statistics */
         if (now - last_stats_time > DPI_STATS_INTERVAL * 1000) {
             uint32_t rx_pps = packets_processed / DPI_STATS_INTERVAL;
-            uint32_t active_files = file_detector ? file_detector_active_count(file_detector) : 0;
-            LOG_INFO("Processed %lu packets (%u pps), %u active flows, %u file transfers",
-                     packets_processed, rx_pps,
-                     flow_table_count(flow_table), active_files);
-
-            /* Reset counter */
+            LOG_INFO("Worker %u: %u pps, %u active flows",
+                     ctx->worker_id, rx_pps,
+                     flow_table_count(ctx->flow_table));
             packets_processed = 0;
             last_stats_time = now;
         }
     }
 
-    LOG_INFO("Packet processing loop stopped");
+    LOG_INFO("Worker %u stopped", ctx->worker_id);
+
+    return 0;
+}
+
+/* File restore thread (runs on dedicated core) */
+static int file_restore_loop(void *arg)
+{
+    struct ipc_multi_ctx *ipc_ctx = (struct ipc_multi_ctx *)arg;
+    struct ipc_msg_header *msg;
+    uint32_t num_msgs;
+    uint32_t i;
+
+    LOG_INFO("File restore thread started on lcore %u", rte_lcore_id());
+
+    while (g_running) {
+        /* Poll all worker rings */
+        if (ipc_multi_ring_recv_any(ipc_ctx, msg, 0) == DPI_SUCCESS) {
+            /* Process file transfer message */
+            /* File restore logic would be here */
+            LOG_DEBUG("File restore: received message type=%s",
+                      ipc_msg_type_name(msg->type));
+        }
+
+        /* Small delay when no messages */
+        if (ipc_ring_empty(ipc_multi_ring_get_local(ipc_ctx))) {
+            usleep(1000);
+        }
+    }
+
+    LOG_INFO("File restore thread stopped");
+
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
     int ret;
+    uint32_t i;
+    uint32_t lcore_id;
     dpdk_port_config_t port_config = {0};
     dpdk_port_ctx_t *port_ctx = NULL;
     dpi_engine_config_t dpi_config = {0};
     dpi_engine_ctx_t *dpi_ctx = NULL;
     flow_table_config_t flow_config = {0};
     flow_table_t *flow_table = NULL;
-    ipc_ctx_t *ipc_ctx = NULL;
-    file_detector_ctx_t *file_detector = NULL;
-    file_detector_config_t fd_config = {0};
+    ipc_ring_config_t ipc_config = {0};
+    ipc_multi_ctx_t *ipc_ctx = NULL;
+    struct file_detector_ctx *file_detector = NULL;
+    struct file_detector_config fd_config = {0};
     log_config_t log_config = {0};
+    struct worker_context *worker_ctxs = NULL;
 
     /* Setup signal handlers */
     signal(SIGINT, signal_handler);
@@ -282,6 +306,7 @@ int main(int argc, char **argv)
     }
 
     LOG_INFO("DPI Engine v%s starting...", DPI_VERSION_STRING);
+    LOG_INFO("Configuration: %u worker cores", g_app_config.num_workers);
 
     /* Load configuration */
     ret = config_init();
@@ -297,6 +322,10 @@ int main(int argc, char **argv)
         LOG_WARN("Failed to load config file, using defaults");
     }
 
+    /* Override config from command line */
+    g_app_config.num_workers = config_get_uint("dpi", "num_workers",
+                                                g_app_config.num_workers);
+
     /* Initialize DPI engine */
     dpi_config.detection_tick_resolution = 1000;
     ret = dpi_engine_init(&dpi_config, &dpi_ctx);
@@ -308,12 +337,16 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* Initialize flow table */
-    flow_config.max_flows = config_get_uint("dpi", "max_flows", DPI_DEFAULT_MAX_FLOWS);
-    flow_config.hash_size = config_get_uint("dpi", "flow_table_size", DPI_DEFAULT_FLOW_TABLE_SIZE);
-    flow_config.timeout_tcp = config_get_uint("dpi", "flow_timeout", DPI_DEFAULT_FLOW_TIMEOUT);
+    /* Initialize sharded flow table */
+    flow_config.max_flows_per_shard = config_get_uint("dpi", "max_flows_per_core",
+                                                       DEFAULT_FLOWS_PER_CORE);
+    flow_config.hash_size_per_shard = flow_config.max_flows_per_shard * 2;
+    flow_config.num_shards = g_app_config.num_workers;
+    flow_config.timeout_tcp = config_get_uint("dpi", "flow_timeout",
+                                               DPI_DEFAULT_FLOW_TIMEOUT);
     flow_config.timeout_udp = DPI_UDP_FLOW_TIMEOUT;
     flow_config.timeout_icmp = DPI_ICMP_FLOW_TIMEOUT;
+    flow_config.socket_id = -1;
 
     flow_table = flow_table_create(&flow_config, dpi_ctx);
     if (flow_table == NULL) {
@@ -325,44 +358,52 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* Initialize IPC (primary) - check if file restore is enabled */
-    if (config_get_bool("file_restore", "enabled", true)) {
-        ipc_ring_config_t ipc_config = {
-            .request_ring_name = "dpi_file_request",
-            .response_ring_name = "dpi_file_response",
-            .request_ring_size = DPI_IPC_RING_SIZE,
-            .response_ring_size = DPI_IPC_RING_SIZE,
-            .socket_id = -1,
-        };
+    LOG_INFO("Flow table created: %u shards, %u flows/shard",
+             flow_config.num_shards, flow_config.max_flows_per_shard);
 
-        ret = ipc_ring_init_primary(&ipc_config, &ipc_ctx);
+    /* Initialize metadata handlers */
+    uint32_t state_pool_size = config_get_uint("metadata", "state_pool_size", 50000);
+    ret = metadata_handlers_init(state_pool_size, -1);
+    if (ret != DPI_SUCCESS) {
+        LOG_WARN("Failed to initialize metadata handlers: %s", dpi_strerror(ret));
+    }
+
+    /* Initialize multi-ring IPC */
+    if (config_get_bool("file_restore", "enabled", true)) {
+        ipc_config.num_workers = g_app_config.num_workers;
+        ipc_config.ring_size = config_get_uint("ipc", "ring_size", DPI_IPC_RING_SIZE);
+        ipc_config.socket_id = -1;
+
+        ret = ipc_multi_ring_init_primary(&ipc_config, &ipc_ctx);
         if (ret != DPI_SUCCESS) {
-            LOG_WARN("Failed to initialize IPC: %s", dpi_strerror(ret));
-            /* Continue without IPC */
+            LOG_WARN("Failed to initialize multi-ring IPC: %s", dpi_strerror(ret));
         } else {
-            /* Initialize file detector */
             fd_config.max_concurrent = DPI_FILE_MAX_CONCURRENT;
-            fd_config.chunk_size = 32 * 1024;  /* 32KB chunks */
+            fd_config.chunk_size = 32 * 1024;
             fd_config.timeout = DPI_FILE_TRANSFER_TIMEOUT;
             fd_config.enabled = true;
 
             ret = file_detector_init(&fd_config, ipc_ctx, &file_detector);
             if (ret != DPI_SUCCESS) {
                 LOG_WARN("Failed to initialize file detector: %s", dpi_strerror(ret));
-                /* Continue without file detection */
             }
         }
+
+        LOG_INFO("IPC initialized: %u worker rings", ipc_config.num_workers);
     }
 
-    /* Initialize DPDK port */
+    /* Initialize DPDK port with multiple RX queues */
     port_config.port_id = config_get_uint("dpdk", "port_id", 0);
-    port_config.nb_rx_queues = config_get_uint("dpdk", "nb_rx_queues", 1);
+    port_config.nb_rx_queues = g_app_config.num_workers;
     port_config.nb_tx_queues = config_get_uint("dpdk", "nb_tx_queues", 1);
     port_config.rx_desc = config_get_uint("dpdk", "rx_desc", DPI_DEFAULT_RX_DESC);
     port_config.tx_desc = config_get_uint("dpdk", "tx_desc", DPI_DEFAULT_TX_DESC);
-    port_config.mbuf_pool_size = config_get_uint("dpdk", "mbuf_pool_size", DPI_DEFAULT_MEMPOOL_SIZE);
-    port_config.mbuf_cache_size = config_get_uint("dpdk", "mbuf_cache_size", DPI_DEFAULT_CACHE_SIZE);
-    port_config.mbuf_data_size = config_get_uint("dpdk", "mbuf_data_size", DPI_DEFAULT_MBUF_SIZE);
+    port_config.mbuf_pool_size = config_get_uint("dpdk", "mbuf_pool_size",
+                                                  DPI_DEFAULT_MEMPOOL_SIZE);
+    port_config.mbuf_cache_size = config_get_uint("dpdk", "mbuf_cache_size",
+                                                    DPI_DEFAULT_CACHE_SIZE);
+    port_config.mbuf_data_size = config_get_uint("dpdk", "mbuf_data_size",
+                                                   DPI_DEFAULT_MBUF_SIZE);
     port_config.socket_id = -1;
     port_config.promiscuous = true;
     port_config.rss_enable = true;
@@ -370,7 +411,7 @@ int main(int argc, char **argv)
     ret = dpdk_port_init(&port_config, &port_ctx);
     if (ret != DPI_SUCCESS) {
         LOG_ERROR("Failed to initialize port: %s", dpi_strerror(ret));
-        if (ipc_ctx) ipc_ring_cleanup(ipc_ctx);
+        if (ipc_ctx) ipc_multi_ring_cleanup(ipc_ctx);
         flow_table_destroy(flow_table);
         dpi_engine_cleanup(dpi_ctx);
         config_cleanup();
@@ -384,7 +425,7 @@ int main(int argc, char **argv)
     if (ret != DPI_SUCCESS) {
         LOG_ERROR("Failed to start port: %s", dpi_strerror(ret));
         dpdk_port_close(port_ctx);
-        if (ipc_ctx) ipc_ring_cleanup(ipc_ctx);
+        if (ipc_ctx) ipc_multi_ring_cleanup(ipc_ctx);
         flow_table_destroy(flow_table);
         dpi_engine_cleanup(dpi_ctx);
         config_cleanup();
@@ -393,20 +434,73 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* Configure RSS RETA to distribute flows across queues */
+    ret = dpdk_port_setup_rss_reta(port_ctx, g_app_config.num_workers);
+    if (ret != DPI_SUCCESS) {
+        LOG_WARN("Failed to setup RSS RETA: %s", dpi_strerror(ret));
+        /* Continue anyway - RSS may still work with default config */
+    }
+
     /* Print port info */
     dpdk_port_print_info(port_ctx);
 
-    /* Main loop */
-    packet_processing_loop(port_ctx, dpi_ctx, flow_table, file_detector);
+    /* Allocate worker contexts */
+    worker_ctxs = calloc(g_app_config.num_workers, sizeof(struct worker_context));
+    if (worker_ctxs == NULL) {
+        LOG_ERROR("Failed to allocate worker contexts");
+        dpdk_port_stop(port_ctx);
+        dpdk_port_close(port_ctx);
+        if (ipc_ctx) ipc_multi_ring_cleanup(ipc_ctx);
+        flow_table_destroy(flow_table);
+        dpi_engine_cleanup(dpi_ctx);
+        config_cleanup();
+        log_cleanup();
+        dpdk_eal_cleanup();
+        return 1;
+    }
+
+    /* Initialize worker contexts */
+    for (i = 0; i < g_app_config.num_workers; i++) {
+        worker_ctxs[i].worker_id = i;
+        worker_ctxs[i].port_ctx = port_ctx;
+        worker_ctxs[i].flow_table = flow_table;
+        worker_ctxs[i].ipc_ctx = ipc_ctx;
+        worker_ctxs[i].file_detector = file_detector;
+    }
+
+    /* Launch worker threads on available lcores */
+    i = 0;
+    RTE_LCORE_FOREACH_WORKER(lcore_id) {
+        if (i >= g_app_config.num_workers) {
+            break;
+        }
+        rte_eal_remote_launch(worker_loop, &worker_ctxs[i], lcore_id);
+        i++;
+    }
+
+    /* Run file restore on main lcore if available */
+    if (ipc_ctx != NULL) {
+        file_restore_loop(ipc_ctx);
+    } else {
+        /* Wait for signal if no file restore */
+        while (g_running) {
+            sleep(1);
+        }
+    }
+
+    /* Wait for all workers to complete */
+    rte_eal_mp_wait_lcore();
 
     /* Cleanup */
     LOG_INFO("Shutting down...");
 
+    free(worker_ctxs);
     if (file_detector) file_detector_cleanup(file_detector);
     dpdk_port_stop(port_ctx);
     dpdk_port_close(port_ctx);
-    if (ipc_ctx) ipc_ring_cleanup(ipc_ctx);
+    if (ipc_ctx) ipc_multi_ring_cleanup(ipc_ctx);
     flow_table_destroy(flow_table);
+    metadata_handlers_cleanup();
     dpi_engine_cleanup(dpi_ctx);
     config_cleanup();
     log_cleanup();

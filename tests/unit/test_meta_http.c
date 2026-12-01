@@ -12,6 +12,7 @@
 #include <cmocka.h>
 
 #include "metadata/meta_http.h"
+#include "metadata/metadata_types.h"
 #include "include/dpi_errno.h"
 
 /* ============================================================================
@@ -34,10 +35,10 @@ static int test_teardown(void **state)
 
 static void test_extract_null_flow(void **state)
 {
-    struct dpi_meta_http http;
+    meta_http_state_t http;
     int ret;
 
-    ret = meta_http_extract(NULL, &http);
+    ret = meta_http_extract(NULL, &http, NULL);
 
     assert_int_equal(ret, -DPI_EINVAL);
 }
@@ -47,7 +48,7 @@ static void test_extract_null_http(void **state)
     struct ndpi_flow_struct flow = {0};
     int ret;
 
-    ret = meta_http_extract(&flow, NULL);
+    ret = meta_http_extract(&flow, NULL, NULL);
 
     assert_int_equal(ret, -DPI_EINVAL);
 }
@@ -73,30 +74,10 @@ static void test_to_json_null_http(void **state)
 
 static void test_to_json_null_buf(void **state)
 {
-    struct dpi_meta_http http = {0};
+    meta_http_state_t http = {0};
     int ret;
 
     ret = meta_http_to_json(&http, NULL, 256);
-
-    assert_int_equal(ret, -DPI_EINVAL);
-}
-
-static void test_to_log_null_http(void **state)
-{
-    char buf[256];
-    int ret;
-
-    ret = meta_http_to_log(NULL, buf, sizeof(buf));
-
-    assert_int_equal(ret, -DPI_EINVAL);
-}
-
-static void test_to_log_null_buf(void **state)
-{
-    struct dpi_meta_http http = {0};
-    int ret;
-
-    ret = meta_http_to_log(&http, NULL, 256);
 
     assert_int_equal(ret, -DPI_EINVAL);
 }
@@ -131,13 +112,13 @@ static void test_method_str_unknown(void **state)
 static void test_extract_empty_flow(void **state)
 {
     struct ndpi_flow_struct flow = {0};
-    struct dpi_meta_http http;
+    meta_http_state_t http;
     int ret;
 
-    ret = meta_http_extract(&flow, &http);
+    ret = meta_http_extract(&flow, &http, NULL);
 
     assert_int_equal(ret, DPI_SUCCESS);
-    assert_string_equal(http.method, "UNKNOWN");
+    assert_string_equal(http.method, "");
     assert_int_equal(http.status_code, 0);
 }
 
@@ -146,6 +127,29 @@ static void test_has_data_empty(void **state)
     struct ndpi_flow_struct flow = {0};
 
     assert_false(meta_http_has_data(&flow));
+}
+
+/* ============================================================================
+ * JSON Output Tests
+ * ============================================================================ */
+
+static void test_to_json_basic(void **state)
+{
+    meta_http_state_t http = {0};
+    char buf[512];
+    int ret;
+
+    strncpy(http.method, "GET", sizeof(http.method) - 1);
+    strncpy(http.url, "/api/test", sizeof(http.url) - 1);
+    strncpy(http.host, "example.com", sizeof(http.host) - 1);
+    http.status_code = 200;
+
+    ret = meta_http_to_json(&http, buf, sizeof(buf));
+
+    assert_true(ret > 0);
+    assert_string_equal(http.method, "GET");
+    assert_string_equal(http.url, "/api/test");
+    assert_string_equal(http.host, "example.com");
 }
 
 /* ============================================================================
@@ -161,8 +165,6 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_has_data_null, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_to_json_null_http, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_to_json_null_buf, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_to_log_null_http, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_to_log_null_buf, test_setup, test_teardown),
 
         /* Method string tests */
         cmocka_unit_test_setup_teardown(test_method_str_valid, test_setup, test_teardown),
@@ -171,6 +173,9 @@ int main(void)
         /* Empty flow tests */
         cmocka_unit_test_setup_teardown(test_extract_empty_flow, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_has_data_empty, test_setup, test_teardown),
+
+        /* JSON output tests */
+        cmocka_unit_test_setup_teardown(test_to_json_basic, test_setup, test_teardown),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

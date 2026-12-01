@@ -20,6 +20,7 @@
 #include <cmocka.h>
 
 #include "include/dpi_types.h"
+#include "metadata/metadata_types.h"
 #include "metadata/meta_smtp.h"
 #include "include/dpi_errno.h"
 
@@ -47,31 +48,31 @@ static int test_teardown(void **state)
 
 static void test_auth_method_str_plain(void **state)
 {
-    const char *str = meta_smtp_auth_method_str(DPI_SMTP_AUTH_PLAIN);
+    const char *str = meta_smtp_auth_method_str(SMTP_AUTH_PLAIN);
     assert_string_equal(str, "PLAIN");
 }
 
 static void test_auth_method_str_login(void **state)
 {
-    const char *str = meta_smtp_auth_method_str(DPI_SMTP_AUTH_LOGIN);
+    const char *str = meta_smtp_auth_method_str(SMTP_AUTH_LOGIN);
     assert_string_equal(str, "LOGIN");
 }
 
 static void test_auth_method_str_cram_md5(void **state)
 {
-    const char *str = meta_smtp_auth_method_str(DPI_SMTP_AUTH_CRAM_MD5);
+    const char *str = meta_smtp_auth_method_str(SMTP_AUTH_CRAM_MD5);
     assert_string_equal(str, "CRAM-MD5");
 }
 
 static void test_auth_method_str_none(void **state)
 {
-    const char *str = meta_smtp_auth_method_str(DPI_SMTP_AUTH_NONE);
+    const char *str = meta_smtp_auth_method_str(SMTP_AUTH_NONE);
     assert_string_equal(str, "NONE");
 }
 
 static void test_auth_method_str_unknown(void **state)
 {
-    const char *str = meta_smtp_auth_method_str((enum dpi_smtp_auth_method)99);
+    const char *str = meta_smtp_auth_method_str((smtp_auth_method_t)99);
     assert_string_equal(str, "UNKNOWN");
 }
 
@@ -81,10 +82,10 @@ static void test_auth_method_str_unknown(void **state)
 
 static void test_smtp_extract_null_flow(void **state)
 {
-    struct dpi_meta_smtp smtp;
+    meta_smtp_state_t smtp;
     int ret;
 
-    ret = meta_smtp_extract(NULL, &smtp);
+    ret = meta_smtp_extract(NULL, &smtp, NULL);
     assert_int_equal(ret, -DPI_EINVAL);
 }
 
@@ -94,46 +95,19 @@ static void test_smtp_extract_null_output(void **state)
     int ret;
 
     memset(&flow, 0, sizeof(flow));
-    ret = meta_smtp_extract(&flow, NULL);
+    ret = meta_smtp_extract(&flow, NULL, NULL);
     assert_int_equal(ret, -DPI_EINVAL);
 }
 
 static void test_smtp_extract_empty_flow(void **state)
 {
     struct ndpi_flow_struct flow;
-    struct dpi_meta_smtp smtp;
+    meta_smtp_state_t smtp;
     int ret;
 
     memset(&flow, 0, sizeof(flow));
-    ret = meta_smtp_extract(&flow, &smtp);
+    ret = meta_smtp_extract(&flow, &smtp, NULL);
     assert_int_equal(ret, DPI_SUCCESS);
-}
-
-static void test_smtp_has_data_null(void **state)
-{
-    bool has = meta_smtp_has_data(NULL);
-    assert_false(has);
-}
-
-static void test_smtp_has_data_empty(void **state)
-{
-    struct ndpi_flow_struct flow;
-    bool has;
-
-    memset(&flow, 0, sizeof(flow));
-    has = meta_smtp_has_data(&flow);
-    assert_false(has);
-}
-
-static void test_smtp_has_data_with_server_name(void **state)
-{
-    struct ndpi_flow_struct flow;
-
-    memset(&flow, 0, sizeof(flow));
-    strcpy(flow.host_server_name, "mail.example.com");
-
-    bool has = meta_smtp_has_data(&flow);
-    assert_true(has);
 }
 
 /* ============================================================================
@@ -142,7 +116,7 @@ static void test_smtp_has_data_with_server_name(void **state)
 
 static void test_smtp_to_json_basic(void **state)
 {
-    struct dpi_meta_smtp smtp;
+    meta_smtp_state_t smtp;
     char buf[1024];
     int ret;
 
@@ -150,9 +124,9 @@ static void test_smtp_to_json_basic(void **state)
     strcpy(smtp.mail_from, "sender@example.com");
     strcpy(smtp.rcpt_to, "recipient@example.com");
     strcpy(smtp.subject, "Test Subject");
-    smtp.auth_method = DPI_SMTP_AUTH_LOGIN;
+    smtp.auth_method = SMTP_AUTH_LOGIN;
     smtp.use_tls = 1;
-    smtp.hdr.timestamp = 1700000000;
+    smtp.parse_state = 0;
 
     ret = meta_smtp_to_json(&smtp, buf, sizeof(buf));
     assert_true(ret > 0);
@@ -174,7 +148,7 @@ static void test_smtp_to_json_null(void **state)
 
 static void test_smtp_to_json_null_buf(void **state)
 {
-    struct dpi_meta_smtp smtp;
+    meta_smtp_state_t smtp;
     int ret;
 
     memset(&smtp, 0, sizeof(smtp));
@@ -183,36 +157,12 @@ static void test_smtp_to_json_null_buf(void **state)
 }
 
 /* ============================================================================
- * Log Output Tests
- * ============================================================================ */
-
-static void test_smtp_to_log_basic(void **state)
-{
-    struct dpi_meta_smtp smtp;
-    char buf[1024];
-    int ret;
-
-    memset(&smtp, 0, sizeof(smtp));
-    strcpy(smtp.mail_from, "sender@example.com");
-    strcpy(smtp.rcpt_to, "recipient@example.com");
-    strcpy(smtp.subject, "Test Subject");
-    smtp.auth_method = DPI_SMTP_AUTH_PLAIN;
-    smtp.hdr.timestamp = 1700000000;
-
-    ret = meta_smtp_to_log(&smtp, buf, sizeof(buf));
-    assert_true(ret > 0);
-    assert_non_null(strstr(buf, "SMTP"));
-    assert_non_null(strstr(buf, "sender@example.com"));
-    assert_non_null(strstr(buf, "recipient@example.com"));
-}
-
-/* ============================================================================
  * Process Packet Tests
  * ============================================================================ */
 
 static void test_smtp_process_server_greeting(void **state)
 {
-    struct dpi_meta_smtp smtp;
+    meta_smtp_state_t smtp;
     const char *greeting = "220 mail.example.com ESMTP Postfix\r\n";
     int ret;
 
@@ -225,7 +175,7 @@ static void test_smtp_process_server_greeting(void **state)
 
 static void test_smtp_process_ehlo(void **state)
 {
-    struct dpi_meta_smtp smtp;
+    meta_smtp_state_t smtp;
     const char *ehlo = "EHLO client.example.com\r\n";
     int ret;
 
@@ -238,7 +188,7 @@ static void test_smtp_process_ehlo(void **state)
 
 static void test_smtp_process_mail_from(void **state)
 {
-    struct dpi_meta_smtp smtp;
+    meta_smtp_state_t smtp;
     const char *mail_from = "MAIL FROM:<sender@example.com>\r\n";
     int ret;
 
@@ -251,7 +201,7 @@ static void test_smtp_process_mail_from(void **state)
 
 static void test_smtp_process_rcpt_to(void **state)
 {
-    struct dpi_meta_smtp smtp;
+    meta_smtp_state_t smtp;
     const char *rcpt_to = "RCPT TO:<recipient@example.com>\r\n";
     int ret;
 
@@ -264,7 +214,7 @@ static void test_smtp_process_rcpt_to(void **state)
 
 static void test_smtp_process_auth(void **state)
 {
-    struct dpi_meta_smtp smtp;
+    meta_smtp_state_t smtp;
     const char *auth = "AUTH LOGIN\r\n";
     int ret;
 
@@ -272,12 +222,12 @@ static void test_smtp_process_auth(void **state)
     ret = meta_smtp_process_packet((const uint8_t *)auth, strlen(auth),
                                     true, &smtp);
     assert_int_equal(ret, DPI_SUCCESS);
-    assert_int_equal(smtp.auth_method, DPI_SMTP_AUTH_LOGIN);
+    assert_int_equal(smtp.auth_method, SMTP_AUTH_LOGIN);
 }
 
 static void test_smtp_process_auth_success(void **state)
 {
-    struct dpi_meta_smtp smtp;
+    meta_smtp_state_t smtp;
     const char *response = "235 2.7.0 Authentication successful\r\n";
     int ret;
 
@@ -290,7 +240,7 @@ static void test_smtp_process_auth_success(void **state)
 
 static void test_smtp_process_starttls(void **state)
 {
-    struct dpi_meta_smtp smtp;
+    meta_smtp_state_t smtp;
     const char *starttls = "STARTTLS\r\n";
     int ret;
 
@@ -303,7 +253,7 @@ static void test_smtp_process_starttls(void **state)
 
 static void test_smtp_process_null_payload(void **state)
 {
-    struct dpi_meta_smtp smtp;
+    meta_smtp_state_t smtp;
     int ret;
 
     memset(&smtp, 0, sizeof(smtp));
@@ -329,17 +279,11 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_smtp_extract_null_flow, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_smtp_extract_null_output, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_smtp_extract_empty_flow, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_smtp_has_data_null, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_smtp_has_data_empty, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_smtp_has_data_with_server_name, test_setup, test_teardown),
 
         /* JSON output tests */
         cmocka_unit_test_setup_teardown(test_smtp_to_json_basic, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_smtp_to_json_null, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_smtp_to_json_null_buf, test_setup, test_teardown),
-
-        /* Log output tests */
-        cmocka_unit_test_setup_teardown(test_smtp_to_log_basic, test_setup, test_teardown),
 
         /* Process packet tests */
         cmocka_unit_test_setup_teardown(test_smtp_process_server_greeting, test_setup, test_teardown),

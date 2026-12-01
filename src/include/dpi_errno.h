@@ -43,6 +43,7 @@ extern "C" {
 #define DPI_ENOTSUP         (DPI_ERR_COMMON_BASE - 9)    /* Not supported */
 #define DPI_EIO             (DPI_ERR_COMMON_BASE - 10)   /* I/O error */
 #define DPI_EACCES          (DPI_ERR_COMMON_BASE - 11)   /* Permission denied */
+#define DPI_ENOSPC          (DPI_ERR_COMMON_BASE - 12)   /* No space left */
 
 /* ============================================================================
  * DPDK Errors (1100-1199)

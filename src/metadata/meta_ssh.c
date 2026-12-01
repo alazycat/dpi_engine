@@ -7,8 +7,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
+#include <time.h>
+#include <arpa/inet.h>
 
 #include <ndpi/ndpi_api.h>
+#include <ndpi/ndpi_protocol_ids.h>
 
 #include "meta_ssh.h"
 #include "../common/log.h"
@@ -19,13 +22,13 @@
  * ============================================================================ */
 
 static const char *ssh_auth_strings[] = {
-    [DPI_SSH_AUTH_UNKNOWN]   = "UNKNOWN",
-    [DPI_SSH_AUTH_NONE]      = "none",
-    [DPI_SSH_AUTH_PASSWORD]  = "password",
-    [DPI_SSH_AUTH_PUBLICKEY] = "publickey",
-    [DPI_SSH_AUTH_KEYBOARD]  = "keyboard-interactive",
-    [DPI_SSH_AUTH_HOSTBASED] = "hostbased",
-    [DPI_SSH_AUTH_GSSAPI]    = "gssapi-with-mic",
+    [SSH_AUTH_UNKNOWN]   = "UNKNOWN",
+    [SSH_AUTH_NONE]      = "none",
+    [SSH_AUTH_PASSWORD]  = "password",
+    [SSH_AUTH_PUBLICKEY] = "publickey",
+    [SSH_AUTH_KEYBOARD]  = "keyboard-interactive",
+    [SSH_AUTH_HOSTBASED] = "hostbased",
+    [SSH_AUTH_GSSAPI]    = "gssapi-with-mic",
 };
 
 /* ============================================================================
@@ -34,8 +37,6 @@ static const char *ssh_auth_strings[] = {
 
 #define SSH_MSG_KEXINIT     20
 #define SSH_MSG_NEWKEYS     21
-#define SSH_MSG_KEXDH_REPLY 31
-#define SSH_MSG_USERAUTH    50
 #define SSH_MSG_USERAUTH_SUCCESS 52
 #define SSH_MSG_USERAUTH_FAILURE 51
 
@@ -43,54 +44,6 @@ static const char *ssh_auth_strings[] = {
  * Internal Functions
  * ============================================================================ */
 
-/**
- * @brief Safe string copy with length check
- */
-static void safe_strcpy(char *dest, const char *src, size_t dest_size)
-{
-    if (src == NULL || dest == NULL || dest_size == 0) {
-        return;
-    }
-
-    size_t src_len = strlen(src);
-    if (src_len >= dest_size) {
-        src_len = dest_size - 1;
-    }
-
-    memcpy(dest, src, src_len);
-    dest[src_len] = '\0';
-}
-
-/**
- * @brief Escape JSON string (basic implementation)
- */
-static int json_escape(const char *src, char *dest, size_t dest_size)
-{
-    size_t i, j;
-
-    if (src == NULL || dest == NULL || dest_size == 0) {
-        return 0;
-    }
-
-    for (i = 0, j = 0; src[i] != '\0' && j < dest_size - 1; i++) {
-        char c = src[i];
-        if (c == '"' || c == '\\') {
-            if (j + 1 < dest_size - 1) {
-                dest[j++] = '\\';
-                dest[j++] = c;
-            }
-        } else if (c >= 32 && c < 127) {
-            dest[j++] = c;
-        }
-    }
-    dest[j] = '\0';
-
-    return (int)j;
-}
-
-/**
- * @brief Parse SSH version exchange string
- */
 static int parse_version_exchange(const char *data, uint32_t len,
                                    char *version, size_t version_size)
 {
@@ -101,13 +54,11 @@ static int parse_version_exchange(const char *data, uint32_t len,
         return -DPI_EINVAL;
     }
 
-    /* Find end of line */
     end = memchr(data, '\n', len);
     if (end == NULL) {
         end = data + len;
     }
 
-    /* Skip CR if present */
     if (end > data && *(end - 1) == '\r') {
         end--;
     }
@@ -123,10 +74,6 @@ static int parse_version_exchange(const char *data, uint32_t len,
     return DPI_SUCCESS;
 }
 
-/**
- * @brief Extract algorithm name from algorithm list
- * Algorithm lists in SSH are comma-separated
- */
 static void extract_first_algorithm(const char *algs, char *buf, size_t buf_size)
 {
     if (algs == NULL || buf == NULL || buf_size == 0) {
@@ -135,7 +82,7 @@ static void extract_first_algorithm(const char *algs, char *buf, size_t buf_size
 
     const char *end = strchr(algs, ',');
     if (end == NULL) {
-        safe_strcpy(buf, algs, buf_size);
+        dpi_strlcpy(buf, algs, buf_size);
     } else {
         size_t len = end - algs;
         if (len >= buf_size) {
@@ -146,9 +93,6 @@ static void extract_first_algorithm(const char *algs, char *buf, size_t buf_size
     }
 }
 
-/**
- * @brief Detect if cipher is obsolete/weak
- */
 static bool is_obsolete_cipher(const char *cipher)
 {
     static const char *obsolete_ciphers[] = {
@@ -162,7 +106,6 @@ static bool is_obsolete_cipher(const char *cipher)
     }
 
     for (int i = 0; obsolete_ciphers[i] != NULL; i++) {
-        /* Use strstr for substring match */
         if (strstr(cipher, obsolete_ciphers[i]) != NULL) {
             return true;
         }
@@ -171,9 +114,6 @@ static bool is_obsolete_cipher(const char *cipher)
     return false;
 }
 
-/**
- * @brief Extract host key type from algorithm name
- */
 static void extract_host_key_type(const char *alg, char *buf, size_t buf_size)
 {
     static const struct {
@@ -198,20 +138,15 @@ static void extract_host_key_type(const char *alg, char *buf, size_t buf_size)
 
     for (int i = 0; key_types[i].pattern != NULL; i++) {
         if (strstr(alg, key_types[i].pattern) != NULL) {
-            safe_strcpy(buf, key_types[i].type, buf_size);
+            dpi_strlcpy(buf, key_types[i].type, buf_size);
             return;
         }
     }
 
-    /* Fallback: use first algorithm */
     extract_first_algorithm(alg, buf, buf_size);
 }
 
-/**
- * @brief Parse SSH KEXINIT packet
- */
-static int parse_kexinit(const uint8_t *data, uint32_t len,
-                          struct dpi_meta_ssh *ssh)
+static int parse_kexinit(const uint8_t *data, uint32_t len, meta_ssh_state_t *ssh)
 {
     uint32_t offset;
     uint32_t str_len;
@@ -221,26 +156,11 @@ static int parse_kexinit(const uint8_t *data, uint32_t len,
         return -DPI_EINVAL;
     }
 
-    /* Check packet type */
     if (data[0] != SSH_MSG_KEXINIT) {
         return -DPI_EINVAL;
     }
 
-    /* Skip: msg_type(1) + cookie(16) */
-    offset = 17;
-
-    /* Parse algorithm lists in order:
-     * 1. kex_algorithms
-     * 2. server_host_key_algorithms
-     * 3. encryption_algorithms_client_to_server
-     * 4. encryption_algorithms_server_to_client
-     * 5. mac_algorithms_client_to_server
-     * 6. mac_algorithms_server_to_client
-     * 7. compression_algorithms_client_to_server
-     * 8. compression_algorithms_server_to_client
-     * 9. languages_client_to_server
-     * 10. languages_server_to_client
-     */
+    offset = 17;  /* Skip msg_type(1) + cookie(16) */
 
     /* Key exchange algorithms */
     if (offset + 4 > len) return -DPI_EINVAL;
@@ -250,7 +170,7 @@ static int parse_kexinit(const uint8_t *data, uint32_t len,
     if (str_len > 0 && str_len < sizeof(tmp_buf)) {
         memcpy(tmp_buf, data + offset, str_len);
         tmp_buf[str_len] = '\0';
-        safe_strcpy(ssh->kex_algorithms, tmp_buf, sizeof(ssh->kex_algorithms));
+        dpi_strlcpy(ssh->kex_algorithms, tmp_buf, sizeof(ssh->kex_algorithms));
     }
     offset += str_len;
 
@@ -274,7 +194,7 @@ static int parse_kexinit(const uint8_t *data, uint32_t len,
     if (str_len > 0 && str_len < sizeof(tmp_buf)) {
         memcpy(tmp_buf, data + offset, str_len);
         tmp_buf[str_len] = '\0';
-        safe_strcpy(ssh->encryption_client, tmp_buf, sizeof(ssh->encryption_client));
+        dpi_strlcpy(ssh->encryption_client, tmp_buf, sizeof(ssh->encryption_client));
         if (is_obsolete_cipher(tmp_buf)) {
             ssh->obsolete_cipher = 1;
         }
@@ -289,7 +209,7 @@ static int parse_kexinit(const uint8_t *data, uint32_t len,
     if (str_len > 0 && str_len < sizeof(tmp_buf)) {
         memcpy(tmp_buf, data + offset, str_len);
         tmp_buf[str_len] = '\0';
-        safe_strcpy(ssh->encryption_server, tmp_buf, sizeof(ssh->encryption_server));
+        dpi_strlcpy(ssh->encryption_server, tmp_buf, sizeof(ssh->encryption_server));
         if (is_obsolete_cipher(tmp_buf)) {
             ssh->obsolete_cipher = 1;
         }
@@ -304,7 +224,7 @@ static int parse_kexinit(const uint8_t *data, uint32_t len,
     if (str_len > 0 && str_len < sizeof(tmp_buf)) {
         memcpy(tmp_buf, data + offset, str_len);
         tmp_buf[str_len] = '\0';
-        safe_strcpy(ssh->mac_client, tmp_buf, sizeof(ssh->mac_client));
+        dpi_strlcpy(ssh->mac_client, tmp_buf, sizeof(ssh->mac_client));
     }
     offset += str_len;
 
@@ -316,42 +236,40 @@ static int parse_kexinit(const uint8_t *data, uint32_t len,
     if (str_len > 0 && str_len < sizeof(tmp_buf)) {
         memcpy(tmp_buf, data + offset, str_len);
         tmp_buf[str_len] = '\0';
-        safe_strcpy(ssh->mac_server, tmp_buf, sizeof(ssh->mac_server));
+        dpi_strlcpy(ssh->mac_server, tmp_buf, sizeof(ssh->mac_server));
     }
 
     return DPI_SUCCESS;
 }
 
 /* ============================================================================
- * Public Functions
+ * Handler Interface Implementation
  * ============================================================================ */
 
-int meta_ssh_process_packet(const uint8_t *payload, uint32_t payload_len,
-                              bool is_from_client, struct dpi_meta_ssh *ssh)
+int meta_ssh_process_packet(const uint8_t *payload, uint16_t payload_len,
+                              bool is_from_client, void *state)
 {
+    meta_ssh_state_t *ssh = (meta_ssh_state_t *)state;
     char version_buf[128];
 
     if (payload == NULL || payload_len == 0 || ssh == NULL) {
         return -DPI_EINVAL;
     }
 
-    /* Check for version exchange (starts with "SSH-") */
+    /* Check for version exchange */
     if (payload_len >= 4 && memcmp(payload, "SSH-", 4) == 0) {
-        /* Version exchange phase */
         if (parse_version_exchange((const char *)payload, payload_len,
                                     version_buf, sizeof(version_buf)) == DPI_SUCCESS) {
             if (is_from_client) {
-                safe_strcpy(ssh->client_version, version_buf, sizeof(ssh->client_version));
-                /* Parse protocol version */
+                dpi_strlcpy(ssh->client_version, version_buf, sizeof(ssh->client_version));
                 if (memcmp(payload, "SSH-2.", 6) == 0) {
                     ssh->protocol_version = 2;
                 } else if (memcmp(payload, "SSH-1.", 6) == 0) {
                     ssh->protocol_version = 1;
                 }
             } else {
-                safe_strcpy(ssh->server_version, version_buf, sizeof(ssh->server_version));
+                dpi_strlcpy(ssh->server_version, version_buf, sizeof(ssh->server_version));
             }
-            ssh->hdr.timestamp = time(NULL);
         }
         return DPI_SUCCESS;
     }
@@ -380,109 +298,44 @@ int meta_ssh_process_packet(const uint8_t *payload, uint32_t payload_len,
     return DPI_SUCCESS;
 }
 
-int meta_ssh_extract(struct ndpi_flow_struct *ndpi_flow,
-                      struct dpi_meta_ssh *ssh)
+int meta_ssh_extract(struct ndpi_flow_struct *ndpi_flow, void *output, void *state)
 {
+    meta_ssh_state_t *ssh = (meta_ssh_state_t *)output;
+
     if (ndpi_flow == NULL || ssh == NULL) {
         return -DPI_EINVAL;
     }
 
-    memset(ssh, 0, sizeof(struct dpi_meta_ssh));
+    if (state != NULL) {
+        meta_ssh_state_t *src = (meta_ssh_state_t *)state;
+        memcpy(ssh, src, sizeof(meta_ssh_state_t));
+        return DPI_SUCCESS;
+    }
 
-    /* Extract version strings from nDPI signatures */
+    memset(ssh, 0, sizeof(meta_ssh_state_t));
     if (ndpi_flow->protos.ssh.client_signature[0] != '\0') {
-        safe_strcpy(ssh->client_version, ndpi_flow->protos.ssh.client_signature,
+        dpi_strlcpy(ssh->client_version, ndpi_flow->protos.ssh.client_signature,
                     sizeof(ssh->client_version));
     }
-
     if (ndpi_flow->protos.ssh.server_signature[0] != '\0') {
-        safe_strcpy(ssh->server_version, ndpi_flow->protos.ssh.server_signature,
+        dpi_strlcpy(ssh->server_version, ndpi_flow->protos.ssh.server_signature,
                     sizeof(ssh->server_version));
     }
-
-    /* Extract HASSH fingerprints */
     if (ndpi_flow->protos.ssh.hassh_client[0] != '\0') {
-        safe_strcpy(ssh->hassh_client, ndpi_flow->protos.ssh.hassh_client,
+        dpi_strlcpy(ssh->hassh_client, ndpi_flow->protos.ssh.hassh_client,
                     sizeof(ssh->hassh_client));
     }
-
     if (ndpi_flow->protos.ssh.hassh_server[0] != '\0') {
-        safe_strcpy(ssh->hassh_server, ndpi_flow->protos.ssh.hassh_server,
+        dpi_strlcpy(ssh->hassh_server, ndpi_flow->protos.ssh.hassh_server,
                     sizeof(ssh->hassh_server));
     }
 
-    /* Note: obsolete_cipher would be detected during KEXINIT parsing */
-
-    LOG_DEBUG("SSH extracted: client=%s, server=%s, hassh_c=%s, hassh_s=%s",
-              ssh->client_version, ssh->server_version,
-              ssh->hassh_client, ssh->hassh_server);
-
     return DPI_SUCCESS;
 }
 
-int meta_ssh_parse_version(const char *version_str,
-                            uint8_t *proto_version,
-                            char *software, size_t software_size)
+int meta_ssh_to_json(const void *meta, char *buf, size_t size)
 {
-    const char *dash;
-
-    if (version_str == NULL || proto_version == NULL ||
-        software == NULL || software_size == 0) {
-        return -DPI_EINVAL;
-    }
-
-    /* Parse SSH-X.Y format */
-    if (memcmp(version_str, "SSH-", 4) != 0) {
-        return -DPI_EINVAL;
-    }
-
-    /* Extract protocol version */
-    if (version_str[4] >= '0' && version_str[4] <= '9') {
-        *proto_version = version_str[4] - '0';
-    }
-
-    /* Find software part after second dash */
-    dash = strchr(version_str + 4, '-');
-    if (dash != NULL) {
-        dash++; /* Skip dash */
-        /* Skip leading spaces */
-        while (*dash == ' ') dash++;
-
-        /* Extract until CR/LF or end */
-        size_t i;
-        for (i = 0; dash[i] != '\0' && dash[i] != '\r' && dash[i] != '\n' &&
-             i < software_size - 1; i++) {
-            software[i] = dash[i];
-        }
-        software[i] = '\0';
-    } else {
-        software[0] = '\0';
-    }
-
-    return DPI_SUCCESS;
-}
-
-bool meta_ssh_has_data(const struct ndpi_flow_struct *ndpi_flow)
-{
-    if (ndpi_flow == NULL) {
-        return false;
-    }
-
-    /* Check if SSH signatures are populated */
-    return (ndpi_flow->protos.ssh.client_signature[0] != '\0' ||
-            ndpi_flow->protos.ssh.server_signature[0] != '\0');
-}
-
-const char *meta_ssh_auth_method_str(enum dpi_ssh_auth_method method)
-{
-    if (method >= 0 && method < (enum dpi_ssh_auth_method)ARRAY_SIZE(ssh_auth_strings)) {
-        return ssh_auth_strings[method];
-    }
-    return "UNKNOWN";
-}
-
-int meta_ssh_to_json(const struct dpi_meta_ssh *ssh, char *buf, size_t size)
-{
+    const meta_ssh_state_t *ssh = (const meta_ssh_state_t *)meta;
     char client_esc[128], server_esc[128];
     char hassh_c_esc[64], hassh_s_esc[64];
     char kex_esc[512], enc_c_esc[256], enc_s_esc[256];
@@ -493,19 +346,19 @@ int meta_ssh_to_json(const struct dpi_meta_ssh *ssh, char *buf, size_t size)
         return -DPI_EINVAL;
     }
 
-    json_escape(ssh->client_version, client_esc, sizeof(client_esc));
-    json_escape(ssh->server_version, server_esc, sizeof(server_esc));
-    json_escape(ssh->hassh_client, hassh_c_esc, sizeof(hassh_c_esc));
-    json_escape(ssh->hassh_server, hassh_s_esc, sizeof(hassh_s_esc));
-    json_escape(ssh->kex_algorithms, kex_esc, sizeof(kex_esc));
-    json_escape(ssh->encryption_client, enc_c_esc, sizeof(enc_c_esc));
-    json_escape(ssh->encryption_server, enc_s_esc, sizeof(enc_s_esc));
-    json_escape(ssh->mac_client, mac_c_esc, sizeof(mac_c_esc));
-    json_escape(ssh->mac_server, mac_s_esc, sizeof(mac_s_esc));
-    json_escape(ssh->host_key_type, key_esc, sizeof(key_esc));
+    dpi_json_escape(ssh->client_version, client_esc, sizeof(client_esc));
+    dpi_json_escape(ssh->server_version, server_esc, sizeof(server_esc));
+    dpi_json_escape(ssh->hassh_client, hassh_c_esc, sizeof(hassh_c_esc));
+    dpi_json_escape(ssh->hassh_server, hassh_s_esc, sizeof(hassh_s_esc));
+    dpi_json_escape(ssh->kex_algorithms, kex_esc, sizeof(kex_esc));
+    dpi_json_escape(ssh->encryption_client, enc_c_esc, sizeof(enc_c_esc));
+    dpi_json_escape(ssh->encryption_server, enc_s_esc, sizeof(enc_s_esc));
+    dpi_json_escape(ssh->mac_client, mac_c_esc, sizeof(mac_c_esc));
+    dpi_json_escape(ssh->mac_server, mac_s_esc, sizeof(mac_s_esc));
+    dpi_json_escape(ssh->host_key_type, key_esc, sizeof(key_esc));
 
     n = snprintf(buf, size,
-                 "{\"type\":\"SSH\",\"timestamp\":%lu,"
+                 "{\"type\":\"SSH\","
                  "\"client_version\":\"%s\",\"server_version\":\"%s\","
                  "\"hassh_client\":\"%s\",\"hassh_server\":\"%s\","
                  "\"kex_algorithms\":\"%s\","
@@ -515,7 +368,6 @@ int meta_ssh_to_json(const struct dpi_meta_ssh *ssh, char *buf, size_t size)
                  "\"auth_method\":\"%s\",\"auth_success\":%u,"
                  "\"protocol_version\":%u,\"handshake_complete\":%u,"
                  "\"obsolete_cipher\":%u}",
-                 ssh->hdr.timestamp,
                  client_esc, server_esc,
                  hassh_c_esc, hassh_s_esc,
                  kex_esc,
@@ -531,25 +383,29 @@ int meta_ssh_to_json(const struct dpi_meta_ssh *ssh, char *buf, size_t size)
     return n;
 }
 
-int meta_ssh_to_log(const struct dpi_meta_ssh *ssh, char *buf, size_t size)
+const char *meta_ssh_auth_method_str(ssh_auth_method_t method)
 {
-    char ts_buf[32];
-    int n;
-
-    if (ssh == NULL || buf == NULL || size == 0) {
-        return -DPI_EINVAL;
+    if (method >= 0 && method < (int)(sizeof(ssh_auth_strings) / sizeof(ssh_auth_strings[0]))) {
+        return ssh_auth_strings[method];
     }
+    return "UNKNOWN";
+}
 
-    dpi_time_format(ssh->hdr.timestamp, ts_buf, sizeof(ts_buf));
+/* ============================================================================
+ * Handler Registration
+ * ============================================================================ */
 
-    n = snprintf(buf, size,
-                 "[%s] SSH client=%s server=%s hassh_c=%s hassh_s=%s auth=%s",
-                 ts_buf,
-                 ssh->client_version,
-                 ssh->server_version,
-                 ssh->hassh_client,
-                 ssh->hassh_server,
-                 meta_ssh_auth_method_str(ssh->auth_method));
+static const metadata_handler_t ssh_handler = {
+    .protocol_id = NDPI_PROTOCOL_SSH,
+    .metadata_type = META_TYPE_SSH,
+    .name = "SSH",
+    .state_size = sizeof(meta_ssh_state_t),
+    .process_packet = meta_ssh_process_packet,
+    .extract = meta_ssh_extract,
+    .to_json = meta_ssh_to_json,
+};
 
-    return n;
+const metadata_handler_t *meta_ssh_get_handler(void)
+{
+    return &ssh_handler;
 }

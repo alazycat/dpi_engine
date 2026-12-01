@@ -41,8 +41,9 @@ static int test_setup(void **state)
      * For unit tests, we create a minimal setup. */
 
     flow_table_config_t config = {
-        .hash_size = 1024,
-        .max_flows = 10000,
+        .hash_size_per_shard = 1024,
+        .max_flows_per_shard = 10000,
+        .num_shards = 1,
         .timeout_tcp = 3600,
         .timeout_udp = 120,
     };
@@ -160,7 +161,7 @@ static void test_flow_key_to_string_small_buffer(void **state)
     init_test_flow_key(&key);
 
     /* Should handle small buffer gracefully */
-    char *result = flow_key_to_string(&key, buf, sizeof(buf));
+    (void)flow_key_to_string(&key, buf, sizeof(buf));
     /* May return NULL or truncated string */
 }
 
@@ -171,8 +172,9 @@ static void test_flow_key_to_string_small_buffer(void **state)
 static void test_flow_table_create_normal(void **state)
 {
     flow_table_config_t config = {
-        .hash_size = 256,
-        .max_flows = 1000,
+        .hash_size_per_shard = 256,
+        .max_flows_per_shard = 1000,
+        .num_shards = 1,
         .timeout_tcp = 3600,
         .timeout_udp = 120,
     };
@@ -195,8 +197,9 @@ static void test_flow_table_create_null_config(void **state)
 static void test_flow_table_create_power_of_two(void **state)
 {
     flow_table_config_t config = {
-        .hash_size = 100,  /* Not power of 2 */
-        .max_flows = 1000,
+        .hash_size_per_shard = 100,  /* Not power of 2 */
+        .max_flows_per_shard = 1000,
+        .num_shards = 1,
     };
 
     /* Should round up to power of 2 */

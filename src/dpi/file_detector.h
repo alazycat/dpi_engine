@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#include "dpi_types.h"
+#include "dpi_const.h"
 #include "dpi_errno.h"
 #include "../ipc/ipc_ring.h"
 
@@ -88,12 +88,12 @@ typedef struct file_detector_ctx file_detector_ctx_t;
 /**
  * @brief Initialize file detector
  * @param config Configuration
- * @param ipc_ctx IPC context for sending messages
+ * @param ipc_ctx Multi-ring IPC context for sending messages
  * @param ctx Output context
  * @return DPI_SUCCESS on success, negative error code on failure
  */
 int file_detector_init(const file_detector_config_t *config,
-                        ipc_ctx_t *ipc_ctx,
+                        ipc_multi_ctx_t *ipc_ctx,
                         file_detector_ctx_t **ctx);
 
 /**

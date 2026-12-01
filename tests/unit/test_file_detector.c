@@ -13,8 +13,11 @@
 #include <cmocka.h>
 
 #include "dpi/file_detector.h"
+#include "dpi/file_protocol_handler.h"
+#include "dpi/http_file_handler.h"
 #include "dpi/file_magic.h"
 #include "dpi/dpi_flow.h"
+#include "dpi/dpi_flow_shard.h"  /* For struct dpi_flow_entry */
 #include "include/dpi_errno.h"
 
 /* ============================================================================
@@ -90,10 +93,19 @@ static int test_setup(void **state)
         .timeout = DPI_FILE_TRANSFER_TIMEOUT,
         .enabled = true,
     };
+    int ret;
 
     /* Initialize file detector with NULL IPC (we can't send messages in unit tests) */
-    int ret = file_detector_init(&config, NULL, &g_detector);
+    ret = file_detector_init(&config, NULL, &g_detector);
     if (ret != DPI_SUCCESS) {
+        return -1;
+    }
+
+    /* Register HTTP file handler */
+    ret = file_detector_register_handler(http_file_handler_get());
+    if (ret != DPI_SUCCESS && ret != -DPI_EEXIST) {
+        file_detector_cleanup(g_detector);
+        g_detector = NULL;
         return -1;
     }
 
@@ -327,6 +339,10 @@ static void test_disabled_detector(void **state)
 
     ret = file_detector_init(&config, NULL, &detector);
     assert_int_equal(ret, DPI_SUCCESS);
+
+    /* Register HTTP handler for this detector too */
+    ret = file_detector_register_handler(http_file_handler_get());
+    assert_true(ret == DPI_SUCCESS || ret == -DPI_EEXIST);
 
     flow.protocol_id = NDPI_PROTOCOL_HTTP;
     flow.flow_id = 12353;

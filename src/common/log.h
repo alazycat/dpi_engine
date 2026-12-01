@@ -10,8 +10,9 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <time.h>
+#include <stdint.h>
+#include <stdbool.h>
 
-#include "dpi_types.h"
 #include "dpi_const.h"
 
 #ifdef __cplusplus

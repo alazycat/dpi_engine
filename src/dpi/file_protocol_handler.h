@@ -1,0 +1,210 @@
+/* SPDX-License-Identifier: LGPL-3.0
+ * Copyright (C) 2026 DPI Engine Authors
+ *
+ * file_protocol_handler.h - File Transfer Protocol Handler Interface
+ *
+ * This interface defines the seam between the protocol-agnostic file
+ * detector and protocol-specific file transfer handlers (HTTP, FTP, SMTP, etc.)
+ */
+
+#ifndef FILE_PROTOCOL_HANDLER_H
+#define FILE_PROTOCOL_HANDLER_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "file_detector.h"
+#include "../include/dpi_errno.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * Process Result
+ * ============================================================================ */
+
+/**
+ * @brief Result of processing protocol data
+ */
+typedef enum file_process_result {
+    FILE_PROCESS_OK,           /**< Data processed successfully */
+    FILE_PROCESS_NEED_MORE,    /**< Need more data to complete processing */
+    FILE_PROCESS_ERROR,        /**< Parse/processing error */
+    FILE_PROCESS_COMPLETE,     /**< File transfer complete (e.g., final chunk) */
+} file_process_result_t;
+
+/* ============================================================================
+ * File Transfer Info (Protocol Response)
+ * ============================================================================ */
+
+/**
+ * @brief File information extracted from protocol response
+ *
+ * This structure is populated by the protocol handler when parsing
+ * a file transfer response (e.g., HTTP response with file download).
+ */
+typedef struct file_transfer_response_info {
+    char filename[256];              /**< Extracted filename */
+    char content_type[64];           /**< MIME content type */
+    uint64_t expected_size;          /**< Expected file size (if known) */
+    file_direction_t direction;      /**< Transfer direction */
+    bool has_expected_size;          /**< Whether expected_size is valid */
+    bool is_chunked;                 /**< Transfer uses chunked encoding */
+    uint32_t body_offset;            /**< Offset to body data in response */
+} file_transfer_response_info_t;
+
+/* ============================================================================
+ * Callback Types
+ * ============================================================================ */
+
+/**
+ * @brief Callback for outputting processed file data
+ *
+ * Protocol handlers call this callback when they have decoded/extracted
+ * file data from the protocol stream.
+ *
+ * @param data Processed file data
+ * @param len Data length
+ * @param user User context (typically file_detector context)
+ * @return DPI_SUCCESS or negative error code
+ */
+typedef int (*file_data_callback)(const uint8_t *data, uint32_t len, void *user);
+
+/* ============================================================================
+ * Protocol Handler Interface
+ * ============================================================================ */
+
+/**
+ * @brief File transfer protocol handler interface
+ *
+ * Each protocol (HTTP, FTP, SMTP, etc.) implements this interface to handle
+ * protocol-specific file transfer detection and data processing.
+ *
+ * The handler is responsible for:
+ * - Detecting file transfer response start
+ * - Parsing response headers to extract file metadata
+ * - Processing protocol-specific encoding (chunked, base64, etc.)
+ * - Managing protocol-specific state lifecycle
+ */
+typedef struct file_protocol_handler {
+    uint16_t protocol_id;            /**< nDPI protocol ID (e.g., NDPI_PROTOCOL_HTTP) */
+
+    /**
+     * @brief Check if data is a file transfer response start
+     *
+     * Used to determine if this packet contains the beginning of a
+     * file transfer response (e.g., "HTTP/1.1 200 OK" for HTTP download).
+     *
+     * @param data Packet payload
+     * @param len Payload length
+     * @return true if this is a file response start, false otherwise
+     */
+    bool (*is_file_response_start)(const uint8_t *data, uint32_t len);
+
+    /**
+     * @brief Parse file transfer response
+     *
+     * Extract file metadata from the protocol response headers.
+     * Also returns the offset to body data for initial processing.
+     *
+     * @param data Response data
+     * @param len Data length
+     * @param info Output: extracted file info
+     * @return DPI_SUCCESS or negative error code
+     */
+    int (*parse_file_response)(const uint8_t *data, uint32_t len,
+                                file_transfer_response_info_t *info);
+
+    /**
+     * @brief Create protocol-specific state
+     *
+     * Allocates state for tracking transfer (e.g., chunked decoder state).
+     * The state is opaque to file_detector - only the handler interprets it.
+     *
+     * @return Pointer to allocated state, or NULL on failure
+     */
+    void *(*create_state)(void);
+
+    /**
+     * @brief Destroy protocol-specific state
+     *
+     * @param state State to destroy (may be NULL)
+     */
+    void (*destroy_state)(void *state);
+
+    /**
+     * @brief Reset protocol state for reuse
+     *
+     * Resets state to initial conditions (e.g., for new chunked transfer).
+     *
+     * @param state Protocol state
+     */
+    void (*reset_state)(void *state);
+
+    /**
+     * @brief Process protocol data incrementally
+     *
+     * Takes raw protocol data, decodes/extracts file data, and outputs
+     * via callback. Supports incremental processing with partial data.
+     *
+     * @param state Protocol state (contains decoder state)
+     * @param data Input protocol data
+     * @param len Input data length
+     * @param callback Callback to output processed file data
+     * @param user User context for callback
+     * @return file_process_result_t indicating processing result
+     */
+    file_process_result_t (*process_data)(void *state,
+                                           const uint8_t *data, uint32_t len,
+                                           file_data_callback callback, void *user);
+
+    /**
+     * @brief Handler name (for logging)
+     */
+    const char *name;
+
+} file_protocol_handler_t;
+
+/* ============================================================================
+ * Registration Interface
+ * ============================================================================ */
+
+/**
+ * @brief Register a protocol handler
+ *
+ * Handlers are registered at runtime. Only one handler per protocol_id.
+ *
+ * @param handler Handler to register
+ * @return DPI_SUCCESS or -DPI_EEXIST if already registered
+ */
+int file_detector_register_handler(const file_protocol_handler_t *handler);
+
+/**
+ * @brief Unregister a protocol handler
+ *
+ * @param protocol_id Protocol ID to unregister
+ * @return DPI_SUCCESS or -DPI_ENOENT if not found
+ */
+int file_detector_unregister_handler(uint16_t protocol_id);
+
+/**
+ * @brief Find handler for a protocol
+ *
+ * @param protocol_id Protocol ID
+ * @return Handler pointer or NULL if not registered
+ */
+const file_protocol_handler_t *file_detector_find_handler(uint16_t protocol_id);
+
+/**
+ * @brief Check if handler exists for a protocol
+ *
+ * @param protocol_id Protocol ID
+ * @return true if handler registered, false otherwise
+ */
+bool file_detector_has_handler(uint16_t protocol_id);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* FILE_PROTOCOL_HANDLER_H */

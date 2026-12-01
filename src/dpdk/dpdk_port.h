@@ -14,7 +14,6 @@
 #include <rte_mempool.h>
 #include <rte_ethdev.h>
 
-#include "dpi_types.h"
 #include "dpi_errno.h"
 
 #ifdef __cplusplus
@@ -214,6 +213,51 @@ char *dpdk_port_mac_str(struct dpdk_port_ctx *ctx, char *buf, size_t size);
  * @param ctx Port context
  */
 void dpdk_port_print_info(struct dpdk_port_ctx *ctx);
+
+/* ============================================================================
+ * RSS Configuration
+ * ============================================================================ */
+
+/**
+ * @brief Configure RSS redirection table (RETA)
+ *
+ * Maps RSS hash values to specific RX queues. For multi-core processing,
+ * each queue should be processed by a dedicated core.
+ *
+ * @param ctx Port context
+ * @param num_queues Number of queues to distribute across
+ * @return DPI_SUCCESS on success, negative error code on failure
+ */
+int dpdk_port_setup_rss_reta(struct dpdk_port_ctx *ctx, uint32_t num_queues);
+
+/**
+ * @brief Get RSS hash configuration
+ *
+ * Returns the RSS hash types enabled on the port.
+ *
+ * @param ctx Port context
+ * @param rss_hf Output: RSS hash types
+ * @return DPI_SUCCESS on success, negative error code on failure
+ */
+int dpdk_port_get_rss_config(struct dpdk_port_ctx *ctx, uint64_t *rss_hf);
+
+/**
+ * @brief RSS hash types for flow distribution
+ */
+#define DPDK_RSS_IPV4        RTE_ETH_RSS_IPV4
+#define DPDK_RSS_IPV6        RTE_ETH_RSS_IPV6
+#define DPDK_RSS_TCP         RTE_ETH_RSS_TCP
+#define DPDK_RSS_UDP         RTE_ETH_RSS_UDP
+#define DPDK_RSS_FRAG_IPV4   RTE_ETH_RSS_FRAG_IPV4
+#define DPDK_RSS_FRAG_IPV6   RTE_ETH_RSS_FRAG_IPV6
+#define DPDK_RSS_NONFRAG_IPV4_TCP RTE_ETH_RSS_NONFRAG_IPV4_TCP
+#define DPDK_RSS_NONFRAG_IPV4_UDP RTE_ETH_RSS_NONFRAG_IPV4_UDP
+#define DPDK_RSS_NONFRAG_IPV6_TCP RTE_ETH_RSS_NONFRAG_IPV6_TCP
+#define DPDK_RSS_NONFRAG_IPV6_UDP RTE_ETH_RSS_NONFRAG_IPV6_UDP
+
+/* Recommended RSS hash types for DPI (5-tuple) */
+#define DPDK_RSS_DPI_DEFAULT (DPDK_RSS_IPV4 | DPDK_RSS_IPV6 | \
+                              DPDK_RSS_TCP | DPDK_RSS_UDP)
 
 #ifdef __cplusplus
 }

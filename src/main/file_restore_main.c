@@ -17,14 +17,12 @@
 #include <rte_eal.h>
 #include <rte_common.h>
 
-#include "dpi_types.h"
 #include "dpi_const.h"
 #include "dpi_errno.h"
 #include "../common/log.h"
 #include "../common/config.h"
 #include "../common/utils.h"
 #include "../dpdk/dpdk_port.h"
-#include "../dpdk/dpdk_ring.h"
 #include "../ipc/ipc_ring.h"
 #include "../ipc/ipc_msg.h"
 #include "../file_restore/fr_main.h"
@@ -278,7 +276,7 @@ static int setup_output_dir(void)
 
 static int connect_ipc_with_timeout(ipc_ctx_t **ipc_ctx)
 {
-    ipc_ring_config_t ipc_config = {
+    ipc_ring_config_legacy_t ipc_config = {
         .request_ring_name = "dpi_file_request",
         .response_ring_name = "dpi_file_response",
         .request_ring_size = DPI_IPC_RING_SIZE,

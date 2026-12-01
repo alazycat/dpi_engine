@@ -10,7 +10,6 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#include "dpi_types.h"
 #include "dpi_errno.h"
 
 #ifdef __cplusplus

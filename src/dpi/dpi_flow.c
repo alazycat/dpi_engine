@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-3.0
  * Copyright (C) 2026 DPI Engine Authors
  *
- * dpi_flow.c - Flow Management Implementation
+ * dpi_flow.c - Sharded Flow Table Implementation
  */
 
 #include <stdio.h>
@@ -14,184 +14,91 @@
 #include <rte_tcp.h>
 #include <rte_udp.h>
 #include <rte_malloc.h>
+#include <rte_lcore.h>
 
 #include "dpi_flow.h"
+#include "dpi_flow_shard.h"
+#include "dpi_engine.h"
 #include "../common/log.h"
 #include "../common/utils.h"
+#include "../metadata/metadata_handler.h"
 
 /* ============================================================================
- * Flow Table Structure
- * ============================================================================ */
-
-struct flow_table {
-    struct dpi_flow_entry **buckets; /**< Hash buckets */
-    uint32_t bucket_count;            /**< Number of buckets */
-    uint32_t entry_count;             /**< Current entry count */
-    uint32_t max_entries;             /**< Maximum entries */
-
-    /* Memory pools */
-    struct dpi_flow_entry *entry_pool; /**< Pre-allocated entries */
-    uint32_t entry_pool_used;          /**< Pool usage */
-    struct ndpi_flow_struct **ndpi_pool; /**< nDPI flow pool */
-    uint32_t ndpi_pool_used;           /**< nDPI pool usage */
-
-    /* DPI context */
-    dpi_engine_ctx_t *dpi_ctx;
-
-    /* Timeout settings */
-    uint32_t timeout_tcp;
-    uint32_t timeout_udp;
-    uint32_t timeout_icmp;
-
-    /* Statistics */
-    flow_table_stats_t stats;
-
-    /* Flow ID counter */
-    uint64_t next_flow_id;
-};
-
-/* ============================================================================
- * Internal Functions
- * ============================================================================ */
-
-/**
- * @brief Get bucket index from hash
- */
-static uint32_t get_bucket_index(struct flow_table *table, uint32_t hash)
-{
-    return hash & (table->bucket_count - 1);
-}
-
-/**
- * @brief Allocate flow entry
- */
-static struct dpi_flow_entry *alloc_flow_entry(struct flow_table *table)
-{
-    struct dpi_flow_entry *entry;
-
-    if (table->entry_pool_used >= table->max_entries) {
-        return NULL;
-    }
-
-    entry = &table->entry_pool[table->entry_pool_used++];
-
-    /* Allocate nDPI flow */
-    if (table->ndpi_pool_used < table->max_entries) {
-        entry->ndpi_flow = table->ndpi_pool[table->ndpi_pool_used++];
-    } else {
-        entry->ndpi_flow = dpi_flow_alloc(table->dpi_ctx);
-    }
-
-    if (entry->ndpi_flow == NULL) {
-        table->entry_pool_used--;
-        return NULL;
-    }
-
-    return entry;
-}
-
-/**
- * @brief Get timeout for protocol
- */
-static uint32_t get_flow_timeout(struct flow_table *table, uint8_t protocol)
-{
-    switch (protocol) {
-    case IPPROTO_TCP:
-        return table->timeout_tcp;
-    case IPPROTO_UDP:
-        return table->timeout_udp;
-    case IPPROTO_ICMP:
-        return table->timeout_icmp;
-    default:
-        return table->timeout_tcp;
-    }
-}
-
-/* ============================================================================
- * Public Functions
+ * Flow Table Creation and Destruction
  * ============================================================================ */
 
 flow_table_t *flow_table_create(const flow_table_config_t *config,
                                  dpi_engine_ctx_t *dpi_ctx)
 {
-    struct flow_table *table;
+    struct sharded_flow_table *table;
     uint32_t i;
-    uint32_t bucket_count;
 
     if (config == NULL || dpi_ctx == NULL) {
         return NULL;
     }
 
-    table = rte_zmalloc("flow_table", sizeof(struct flow_table),
+    if (config->num_shards == 0) {
+        LOG_ERROR("Invalid num_shards: 0");
+        return NULL;
+    }
+
+    table = rte_zmalloc("flow_table",
+                        sizeof(struct sharded_flow_table),
                         RTE_CACHE_LINE_SIZE);
     if (table == NULL) {
         LOG_ERROR("Failed to allocate flow table");
         return NULL;
     }
 
-    /* Bucket count must be power of 2 */
-    bucket_count = 1;
-    while (bucket_count < config->hash_size) {
-        bucket_count <<= 1;
-    }
-
-    /* Allocate buckets */
-    table->buckets = rte_zmalloc("flow_buckets",
-                                  bucket_count * sizeof(struct dpi_flow_entry *),
-                                  RTE_CACHE_LINE_SIZE);
-    if (table->buckets == NULL) {
-        LOG_ERROR("Failed to allocate flow buckets");
+    /* Allocate shard array */
+    table->shards = rte_zmalloc("flow_shards",
+                                 config->num_shards * sizeof(struct flow_table_shard),
+                                 RTE_CACHE_LINE_SIZE);
+    if (table->shards == NULL) {
+        LOG_ERROR("Failed to allocate shard array");
         rte_free(table);
         return NULL;
     }
 
-    /* Allocate entry pool */
-    table->entry_pool = rte_zmalloc("flow_entries",
-                                     config->max_flows * sizeof(struct dpi_flow_entry),
-                                     RTE_CACHE_LINE_SIZE);
-    if (table->entry_pool == NULL) {
-        LOG_ERROR("Failed to allocate flow entry pool");
-        rte_free(table->buckets);
-        rte_free(table);
-        return NULL;
-    }
-
-    /* Pre-allocate nDPI flows */
-    table->ndpi_pool = rte_zmalloc("ndpi_flows",
-                                    config->max_flows * sizeof(struct ndpi_flow_struct *),
-                                    RTE_CACHE_LINE_SIZE);
-    if (table->ndpi_pool == NULL) {
-        LOG_ERROR("Failed to allocate nDPI flow pool");
-        rte_free(table->entry_pool);
-        rte_free(table->buckets);
-        rte_free(table);
-        return NULL;
-    }
-
-    for (i = 0; i < config->max_flows; i++) {
-        table->ndpi_pool[i] = dpi_flow_alloc(dpi_ctx);
-        if (table->ndpi_pool[i] == NULL) {
-            LOG_WARN("Failed to pre-allocate nDPI flow %u", i);
-            break;
-        }
-    }
-
-    table->bucket_count = bucket_count;
-    table->max_entries = config->max_flows;
-    table->entry_count = 0;
-    table->entry_pool_used = 0;
-    table->ndpi_pool_used = 0;
+    table->num_shards = config->num_shards;
+    table->max_flows_per_shard = config->max_flows_per_shard;
     table->dpi_ctx = dpi_ctx;
     table->timeout_tcp = config->timeout_tcp ? config->timeout_tcp : 3600;
     table->timeout_udp = config->timeout_udp ? config->timeout_udp : 120;
     table->timeout_icmp = config->timeout_icmp ? config->timeout_icmp : 60;
-    table->next_flow_id = 1;
 
-    memset(&table->stats, 0, sizeof(flow_table_stats_t));
-    table->stats.max_flows = config->max_flows;
+    /* Create each shard */
+    for (i = 0; i < config->num_shards; i++) {
+        struct flow_table_shard *shard = flow_shard_create(
+            config->max_flows_per_shard,
+            config->hash_size_per_shard,
+            (uint8_t)i,
+            config->socket_id,
+            dpi_ctx);
 
-    LOG_INFO("Flow table created: buckets=%u, max_flows=%u",
-             bucket_count, config->max_flows);
+        if (shard == NULL) {
+            LOG_ERROR("Failed to create shard %u", i);
+            /* Cleanup created shards */
+            while (i > 0) {
+                flow_shard_destroy(&table->shards[--i]);
+            }
+            rte_free(table->shards);
+            rte_free(table);
+            return NULL;
+        }
+
+        /* Set timeout configuration */
+        shard->timeout_tcp = table->timeout_tcp;
+        shard->timeout_udp = table->timeout_udp;
+        shard->timeout_icmp = table->timeout_icmp;
+
+        /* Copy shard data to array */
+        memcpy(&table->shards[i], shard, sizeof(struct flow_table_shard));
+        rte_free(shard);  /* Free temporary allocation */
+    }
+
+    LOG_INFO("Created sharded flow table: %u shards, %u flows/shard",
+             config->num_shards, config->max_flows_per_shard);
 
     return table;
 }
@@ -204,16 +111,11 @@ void flow_table_destroy(flow_table_t *table)
         return;
     }
 
-    /* Free nDPI flows */
-    for (i = 0; i < table->max_entries; i++) {
-        if (table->ndpi_pool[i] != NULL) {
-            dpi_flow_free(table->dpi_ctx, table->ndpi_pool[i]);
-        }
+    for (i = 0; i < table->num_shards; i++) {
+        flow_shard_destroy(&table->shards[i]);
     }
 
-    rte_free(table->ndpi_pool);
-    rte_free(table->entry_pool);
-    rte_free(table->buckets);
+    rte_free(table->shards);
     rte_free(table);
 }
 
@@ -225,146 +127,104 @@ void flow_table_clear(flow_table_t *table)
         return;
     }
 
-    /* Reset all buckets */
-    memset(table->buckets, 0, table->bucket_count * sizeof(struct dpi_flow_entry *));
+    for (i = 0; i < table->num_shards; i++) {
+        flow_shard_clear(&table->shards[i]);
+    }
+}
 
-    /* Reset nDPI flows */
-    for (i = 0; i < table->ndpi_pool_used; i++) {
-        if (table->ndpi_pool[i] != NULL) {
-            dpi_flow_reset(table->ndpi_pool[i]);
-        }
+/* ============================================================================
+ * Shard Access
+ * ============================================================================ */
+
+struct flow_table_shard *flow_table_get_local_shard(flow_table_t *table)
+{
+    uint32_t lcore_id;
+
+    if (table == NULL) {
+        return NULL;
     }
 
-    table->entry_count = 0;
-    table->entry_pool_used = 0;
-    table->ndpi_pool_used = 0;
+    lcore_id = rte_lcore_id();
+    if (lcore_id >= table->num_shards) {
+        LOG_WARN("lcore_id %u >= num_shards %u", lcore_id, table->num_shards);
+        return NULL;
+    }
 
-    table->stats.active_flows = 0;
+    return &table->shards[lcore_id];
 }
+
+struct flow_table_shard *flow_table_get_shard(flow_table_t *table, uint32_t shard_id)
+{
+    if (table == NULL || shard_id >= table->num_shards) {
+        return NULL;
+    }
+
+    return &table->shards[shard_id];
+}
+
+/* ============================================================================
+ * Flow Operations
+ * ============================================================================ */
 
 struct dpi_flow_entry *flow_table_find_or_create(flow_table_t *table,
                                                    const struct flow_key *key,
-                                                   bool create, bool *is_new)
+                                                   uint32_t rss_hash,
+                                                   bool create,
+                                                   bool *is_new)
 {
-    uint32_t hash;
-    uint32_t bucket_idx;
-    struct dpi_flow_entry *entry;
+    struct flow_table_shard *shard;
 
-    if (table == NULL || key == NULL) {
+    shard = flow_table_get_local_shard(table);
+    if (shard == NULL) {
         return NULL;
     }
 
-    if (is_new != NULL) {
-        *is_new = false;
+    /* Use computed hash if RSS not available */
+    if (rss_hash == 0) {
+        rss_hash = flow_key_hash(key);
     }
 
-    hash = flow_key_hash(key);
-    bucket_idx = get_bucket_index(table, hash);
-
-    /* Search for existing entry */
-    for (entry = table->buckets[bucket_idx]; entry != NULL;
-         entry = entry->next) {
-        if (memcmp(&entry->key, key, sizeof(struct flow_key)) == 0) {
-            table->stats.lookup_hits++;
-            entry->last_seen = time(NULL);
-            return entry;
-        }
-    }
-
-    table->stats.lookup_misses++;
-
-    if (!create) {
-        return NULL;
-    }
-
-    /* Check capacity */
-    if (table->entry_count >= table->max_entries) {
-        LOG_WARN("Flow table full");
-        return NULL;
-    }
-
-    /* Create new entry */
-    entry = alloc_flow_entry(table);
-    if (entry == NULL) {
-        return NULL;
-    }
-
-    /* Initialize entry */
-    memcpy(&entry->key, key, sizeof(struct flow_key));
-    entry->state = FLOW_STATE_NEW;
-    entry->create_time = time(NULL);
-    entry->last_seen = entry->create_time;
-    entry->timeout_at = entry->create_time + get_flow_timeout(table, key->protocol);
-    entry->flow_id = table->next_flow_id++;
-
-    /* Add to hash chain */
-    entry->next = table->buckets[bucket_idx];
-    table->buckets[bucket_idx] = entry;
-
-    table->entry_count++;
-    table->stats.active_flows++;
-    table->stats.flows_created++;
-
-    if (is_new != NULL) {
-        *is_new = true;
-    }
-
-    return entry;
+    return flow_shard_find_or_create(shard, key, rss_hash, create, is_new);
 }
 
 struct dpi_flow_entry *flow_table_find(flow_table_t *table,
-                                        const struct flow_key *key)
+                                        const struct flow_key *key,
+                                        uint32_t rss_hash)
 {
-    return flow_table_find_or_create(table, key, false, NULL);
+    return flow_table_find_or_create(table, key, rss_hash, false, NULL);
 }
 
-int flow_table_delete(flow_table_t *table, const struct flow_key *key)
+int flow_table_delete(flow_table_t *table,
+                      const struct flow_key *key,
+                      uint32_t rss_hash)
 {
-    uint32_t hash;
-    uint32_t bucket_idx;
-    struct dpi_flow_entry *entry;
-    struct dpi_flow_entry *prev;
+    struct flow_table_shard *shard;
 
-    if (table == NULL || key == NULL) {
+    shard = flow_table_get_local_shard(table);
+    if (shard == NULL) {
         return -DPI_EINVAL;
     }
 
-    hash = flow_key_hash(key);
-    bucket_idx = get_bucket_index(table, hash);
-
-    prev = NULL;
-    for (entry = table->buckets[bucket_idx]; entry != NULL;
-         entry = entry->next) {
-        if (memcmp(&entry->key, key, sizeof(struct flow_key)) == 0) {
-            if (prev == NULL) {
-                table->buckets[bucket_idx] = entry->next;
-            } else {
-                prev->next = entry->next;
-            }
-
-            /* Reset nDPI flow for reuse */
-            if (entry->ndpi_flow != NULL) {
-                dpi_flow_reset(entry->ndpi_flow);
-            }
-
-            table->entry_count--;
-            table->stats.active_flows--;
-            table->stats.flows_destroyed++;
-
-            return DPI_SUCCESS;
-        }
-        prev = entry;
+    if (rss_hash == 0) {
+        rss_hash = flow_key_hash(key);
     }
 
-    return -DPI_ENOENT;
+    return flow_shard_delete(shard, key, rss_hash);
 }
 
-int flow_table_process_packet(flow_table_t *table, struct rte_mbuf *mbuf,
+/* ============================================================================
+ * Packet Processing
+ * ============================================================================ */
+
+int flow_table_process_packet(flow_table_t *table,
+                               struct rte_mbuf *mbuf,
                                struct dpi_flow_entry **flow)
 {
     struct flow_key key;
+    struct flow_table_shard *shard;
     struct dpi_flow_entry *entry;
     dpi_proto_result_t result;
+    uint32_t rss_hash;
     bool is_new;
     int ret;
 
@@ -372,14 +232,23 @@ int flow_table_process_packet(flow_table_t *table, struct rte_mbuf *mbuf,
         return -DPI_EINVAL;
     }
 
-    /* Extract flow key */
+    /* Get local shard */
+    shard = flow_table_get_local_shard(table);
+    if (shard == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    /* Extract flow key from packet */
     ret = flow_key_from_packet(mbuf, &key);
     if (ret != DPI_SUCCESS) {
         return ret;
     }
 
+    /* Get RSS hash from mbuf (hardware computed) */
+    rss_hash = flow_key_get_rss_hash(mbuf);
+
     /* Find or create flow */
-    entry = flow_table_find_or_create(table, &key, true, &is_new);
+    entry = flow_shard_find_or_create(shard, &key, rss_hash, true, &is_new);
     if (entry == NULL) {
         return -DPI_ENOMEM;
     }
@@ -390,7 +259,7 @@ int flow_table_process_packet(flow_table_t *table, struct rte_mbuf *mbuf,
         entry->init_src_port = key.src_port;
     }
 
-    /* Process with DPI engine */
+    /* Process with DPI engine if not yet detected */
     if (!entry->protocol_detected) {
         ret = dpi_process_packet(table->dpi_ctx, entry->ndpi_flow, mbuf, &result);
         if (ret == DPI_SUCCESS && result.detected) {
@@ -400,11 +269,11 @@ int flow_table_process_packet(flow_table_t *table, struct rte_mbuf *mbuf,
         }
     }
 
-    /* Determine direction based on comparing with initial packet */
+    /* Determine direction */
     bool is_from_initiator = (dpi_ip_addr_cmp(&key.src_ip, &entry->init_src_ip) == 0) &&
                               (key.src_port == entry->init_src_port);
 
-    /* Update statistics - in = from client/initiator, out = from server/responder */
+    /* Update statistics */
     if (is_from_initiator) {
         entry->packets_in++;
         entry->bytes_in += mbuf->pkt_len;
@@ -412,6 +281,7 @@ int flow_table_process_packet(flow_table_t *table, struct rte_mbuf *mbuf,
         entry->packets_out++;
         entry->bytes_out += mbuf->pkt_len;
     }
+
     entry->last_seen = time(NULL);
 
     *flow = entry;
@@ -419,53 +289,20 @@ int flow_table_process_packet(flow_table_t *table, struct rte_mbuf *mbuf,
     return DPI_SUCCESS;
 }
 
+/* ============================================================================
+ * Timeout Management
+ * ============================================================================ */
+
 uint32_t flow_table_check_timeouts(flow_table_t *table, time_t now)
 {
-    uint32_t bucket_idx;
-    struct dpi_flow_entry *entry;
-    struct dpi_flow_entry *prev;
-    struct dpi_flow_entry *next;
-    uint32_t count = 0;
+    struct flow_table_shard *shard;
 
-    if (table == NULL) {
+    shard = flow_table_get_local_shard(table);
+    if (shard == NULL) {
         return 0;
     }
 
-    for (bucket_idx = 0; bucket_idx < table->bucket_count; bucket_idx++) {
-        prev = NULL;
-        entry = table->buckets[bucket_idx];
-
-        while (entry != NULL) {
-            next = entry->next;
-
-            if (entry->timeout_at <= now) {
-                /* Remove timed out flow */
-                if (prev == NULL) {
-                    table->buckets[bucket_idx] = next;
-                } else {
-                    prev->next = next;
-                }
-
-                /* Reset nDPI flow for reuse */
-                if (entry->ndpi_flow != NULL) {
-                    dpi_flow_reset(entry->ndpi_flow);
-                }
-
-                table->entry_count--;
-                table->stats.active_flows--;
-                table->stats.flows_destroyed++;
-                table->stats.flows_timed_out++;
-
-                count++;
-            } else {
-                prev = entry;
-            }
-
-            entry = next;
-        }
-    }
-
-    return count;
+    return flow_shard_check_timeouts(shard, now);
 }
 
 void flow_set_timeout(struct dpi_flow_entry *flow, uint32_t timeout_seconds)
@@ -484,25 +321,84 @@ bool flow_is_expired(const struct dpi_flow_entry *flow, time_t now)
     return flow->timeout_at <= now;
 }
 
+/* ============================================================================
+ * Statistics (Aggregated)
+ * ============================================================================ */
+
 int flow_table_get_stats(flow_table_t *table, flow_table_stats_t *stats)
 {
+    uint32_t i;
+    struct shard_stats shard_stat;
+
     if (table == NULL || stats == NULL) {
         return -DPI_EINVAL;
     }
 
-    memcpy(stats, &table->stats, sizeof(flow_table_stats_t));
+    memset(stats, 0, sizeof(*stats));
+
+    for (i = 0; i < table->num_shards; i++) {
+        flow_shard_get_stats(&table->shards[i], &shard_stat);
+
+        stats->active_flows += table->shards[i].entry_count;
+        stats->flows_created += shard_stat.flows_created;
+        stats->flows_destroyed += shard_stat.flows_destroyed;
+        stats->flows_timed_out += shard_stat.flows_timed_out;
+        stats->lookup_hits += shard_stat.lookup_hits;
+        stats->lookup_misses += shard_stat.lookup_misses;
+    }
+
+    stats->max_flows = table->max_flows_per_shard * table->num_shards;
+
     return DPI_SUCCESS;
 }
 
 uint32_t flow_table_count(flow_table_t *table)
 {
-    return table != NULL ? table->entry_count : 0;
+    uint32_t i;
+    uint32_t count = 0;
+
+    if (table == NULL) {
+        return 0;
+    }
+
+    for (i = 0; i < table->num_shards; i++) {
+        count += table->shards[i].entry_count;
+    }
+
+    return count;
 }
+
+bool flow_table_is_empty(flow_table_t *table)
+{
+    return flow_table_count(table) == 0;
+}
+
+bool flow_table_is_full(flow_table_t *table)
+{
+    uint32_t i;
+
+    if (table == NULL) {
+        return true;
+    }
+
+    for (i = 0; i < table->num_shards; i++) {
+        if (table->shards[i].entry_count < table->shards[i].max_entries) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/* ============================================================================
+ * Flow Iteration
+ * ============================================================================ */
 
 uint32_t flow_table_foreach(flow_table_t *table,
                              flow_iterator_cb callback, void *arg)
 {
-    uint32_t bucket_idx;
+    uint32_t i, j;
+    struct flow_table_shard *shard;
     struct dpi_flow_entry *entry;
     uint32_t count = 0;
 
@@ -510,11 +406,16 @@ uint32_t flow_table_foreach(flow_table_t *table,
         return 0;
     }
 
-    for (bucket_idx = 0; bucket_idx < table->bucket_count; bucket_idx++) {
-        for (entry = table->buckets[bucket_idx]; entry != NULL;
-             entry = entry->next) {
-            callback(entry, arg);
-            count++;
+    for (i = 0; i < table->num_shards; i++) {
+        shard = &table->shards[i];
+
+        for (j = 0; j < shard->max_entries; j++) {
+            entry = &shard->entries[j];
+
+            if (entry->hash_position >= 0) {
+                callback(entry, arg);
+                count++;
+            }
         }
     }
 
@@ -530,6 +431,7 @@ int flow_key_from_packet(struct rte_mbuf *mbuf, struct flow_key *key)
     struct rte_ether_hdr *eth_hdr;
     struct rte_ipv4_hdr *ip_hdr;
     uint16_t ether_type;
+    const uint8_t *l4_hdr;
 
     if (mbuf == NULL || key == NULL) {
         return -DPI_EINVAL;
@@ -555,21 +457,16 @@ int flow_key_from_packet(struct rte_mbuf *mbuf, struct flow_key *key)
     } else if (ether_type == DPI_ETHERTYPE_IPV4) {
         ip_hdr = (struct rte_ipv4_hdr *)(eth_hdr + 1);
     } else {
-        /* Unsupported protocol */
         return -DPI_ENOTSUP;
     }
 
     /* Parse IP header */
-    if (mbuf->data_len < ((uint8_t *)ip_hdr - (uint8_t *)eth_hdr) + sizeof(struct rte_ipv4_hdr)) {
-        return -DPI_EINVAL;
-    }
-
     dpi_ip_addr_set_v4(&key->src_ip, ip_hdr->src_addr);
     dpi_ip_addr_set_v4(&key->dst_ip, ip_hdr->dst_addr);
     key->protocol = ip_hdr->next_proto_id;
 
     /* Parse transport header */
-    const uint8_t *l4_hdr = (const uint8_t *)ip_hdr + ((ip_hdr->version_ihl & 0x0F) * 4);
+    l4_hdr = (const uint8_t *)ip_hdr + ((ip_hdr->version_ihl & 0x0F) * 4);
 
     switch (key->protocol) {
     case IPPROTO_TCP: {
@@ -591,6 +488,26 @@ int flow_key_from_packet(struct rte_mbuf *mbuf, struct flow_key *key)
     }
 
     return DPI_SUCCESS;
+}
+
+uint32_t flow_key_get_rss_hash(struct rte_mbuf *mbuf)
+{
+    if (mbuf == NULL) {
+        return 0;
+    }
+
+    /* mbuf.ol_flags has RSS flag if hash is valid */
+    if (mbuf->ol_flags & RTE_MBUF_F_RX_RSS_HASH) {
+        return mbuf->hash.rss;
+    }
+
+    /* Fallback: compute hash from flow key */
+    struct flow_key key;
+    if (flow_key_from_packet(mbuf, &key) == DPI_SUCCESS) {
+        return flow_key_hash(&key);
+    }
+
+    return 0;
 }
 
 char *flow_key_to_string(const struct flow_key *key, char *buf, size_t size)

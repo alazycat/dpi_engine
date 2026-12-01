@@ -7,8 +7,6 @@
 #ifndef DPI_CONST_H
 #define DPI_CONST_H
 
-#include "dpi_types.h"
-
 #ifdef __cplusplus
 extern "C" {
 #endif

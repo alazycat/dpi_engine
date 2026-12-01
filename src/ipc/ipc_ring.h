@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: LGPL-3.0
  * Copyright (C) 2026 DPI Engine Authors
  *
- * ipc_ring.h - IPC Ring Interface for Process Communication
+ * ipc_ring.h - Multi-Ring IPC Interface for Process Communication
+ *
+ * Supports per-core request rings for lock-free worker-to-file-restore
+ * communication. Each worker core has its own SPSC ring, eliminating
+ * cross-core contention.
  */
 
 #ifndef IPC_RING_H
@@ -10,9 +14,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#include "../dpdk/dpdk_ring.h"
 #include "ipc_msg.h"
-#include "dpi_types.h"
 #include "dpi_errno.h"
 
 #ifdef __cplusplus
@@ -20,174 +22,226 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * IPC Ring Configuration
+ * Configuration
  * ============================================================================ */
 
+#define IPC_MAX_WORKERS  16  /**< Maximum number of worker cores */
+
 /**
- * @brief IPC ring configuration
+ * @brief Multi-ring IPC configuration
  */
 typedef struct ipc_ring_config {
-    const char *request_ring_name;  /**< Request ring name */
-    const char *response_ring_name; /**< Response ring name */
-    uint32_t request_ring_size;     /**< Request ring size */
-    uint32_t response_ring_size;    /**< Response ring size */
+    uint32_t num_workers;           /**< Number of worker cores */
+    uint32_t ring_size;             /**< Ring size per worker */
     int socket_id;                  /**< NUMA socket ID */
 } ipc_ring_config_t;
 
 /* ============================================================================
- * IPC Context
+ * IPC Context Types
  * ============================================================================ */
 
 /**
- * @brief IPC context (opaque)
+ * @brief Multi-ring IPC context (primary process)
+ */
+typedef struct ipc_multi_ctx ipc_multi_ctx_t;
+
+/**
+ * @brief Single-ring IPC context (secondary process view)
  */
 typedef struct ipc_ctx ipc_ctx_t;
 
 /* ============================================================================
- * Initialization
+ * Primary Process Initialization (Multi-Ring)
  * ============================================================================ */
 
 /**
- * @brief Initialize IPC as primary process
+ * @brief Initialize multi-ring IPC as primary process
+ *
+ * Creates one request ring per worker core for lock-free communication.
+ *
  * @param config Configuration
  * @param ctx Output context
  * @return DPI_SUCCESS on success, negative error code on failure
  */
-int ipc_ring_init_primary(const ipc_ring_config_t *config, ipc_ctx_t **ctx);
+int ipc_multi_ring_init_primary(const ipc_ring_config_t *config,
+                                  ipc_multi_ctx_t **ctx);
 
 /**
- * @brief Initialize IPC as secondary process
- * @param config Configuration
- * @param ctx Output context
- * @return DPI_SUCCESS on success, negative error code on failure
- */
-int ipc_ring_init_secondary(const ipc_ring_config_t *config, ipc_ctx_t **ctx);
-
-/**
- * @brief Cleanup IPC context
+ * @brief Cleanup multi-ring IPC context
  * @param ctx IPC context
  */
-void ipc_ring_cleanup(ipc_ctx_t *ctx);
+void ipc_multi_ring_cleanup(ipc_multi_ctx_t *ctx);
+
+/**
+ * @brief Get local worker's request ring (for sending)
+ *
+ * Returns the request ring for the current core. Each worker sends
+ * messages only to its own ring, avoiding cross-core contention.
+ *
+ * @param ctx Multi-ring context
+ * @return Single-ring context for local worker
+ */
+ipc_ctx_t *ipc_multi_ring_get_local(ipc_multi_ctx_t *ctx);
+
+/**
+ * @brief Get request ring by worker ID
+ * @param ctx Multi-ring context
+ * @param worker_id Worker ID (0 to num_workers-1)
+ * @return Single-ring context or NULL
+ */
+ipc_ctx_t *ipc_multi_ring_get(ipc_multi_ctx_t *ctx, uint32_t worker_id);
+
+/**
+ * @brief Get number of workers
+ * @param ctx Multi-ring context
+ * @return Number of workers
+ */
+uint32_t ipc_multi_ring_num_workers(ipc_multi_ctx_t *ctx);
 
 /* ============================================================================
- * Message Send/Receive
+ * Secondary Process Initialization (Consumer View)
  * ============================================================================ */
 
 /**
- * @brief Send message (primary to secondary)
- * @param ctx IPC context
- * @param msg Message to send
- * @param timeout_ms Timeout in milliseconds (0 = no timeout)
+ * @brief Initialize IPC as secondary process (file restore)
+ *
+ * Looks up all request rings created by primary process.
+ *
+ * @param config Configuration
+ * @param ctx Output context
  * @return DPI_SUCCESS on success, negative error code on failure
  */
-int ipc_ring_send(ipc_ctx_t *ctx, const struct ipc_msg_header *msg, uint32_t timeout_ms);
+int ipc_multi_ring_init_secondary(const ipc_ring_config_t *config,
+                                   ipc_multi_ctx_t **ctx);
 
 /**
- * @brief Receive message (secondary)
- * @param ctx IPC context
+ * @brief Receive from any worker ring (secondary process)
+ *
+ * Polls all worker rings in round-robin fashion.
+ *
+ * @param ctx Multi-ring context
  * @param msg Output message buffer
  * @param timeout_ms Timeout in milliseconds (0 = no wait)
  * @return DPI_SUCCESS on success, negative error code on failure
  */
-int ipc_ring_recv(ipc_ctx_t *ctx, struct ipc_msg_header *msg, uint32_t timeout_ms);
+int ipc_multi_ring_recv_any(ipc_multi_ctx_t *ctx,
+                             struct ipc_msg_header *msg,
+                             uint32_t timeout_ms);
 
 /**
- * @brief Send response (secondary to primary)
- * @param ctx IPC context
- * @param msg Response message
- * @param timeout_ms Timeout in milliseconds
+ * @brief Receive batch from all worker rings (secondary process)
+ *
+ * Collects messages from all rings up to max_count.
+ *
+ * @param ctx Multi-ring context
+ * @param msgs Output message array
+ * @param max_count Maximum messages to receive
+ * @return Number of messages received
+ */
+uint32_t ipc_multi_ring_recv_bulk(ipc_multi_ctx_t *ctx,
+                                   struct ipc_msg_header **msgs,
+                                   uint32_t max_count);
+
+/* ============================================================================
+ * Single-Ring Operations (Used by Workers)
+ * ============================================================================ */
+
+/**
+ * @brief Send message (worker to file restore)
+ *
+ * Uses the local worker's ring (no cross-core contention).
+ *
+ * @param ctx Single-ring context (from ipc_multi_ring_get_local)
+ * @param msg Message to send
+ * @param timeout_ms Timeout in milliseconds (0 = no timeout)
  * @return DPI_SUCCESS on success, negative error code on failure
  */
-int ipc_ring_send_response(ipc_ctx_t *ctx, const struct ipc_msg_header *msg, uint32_t timeout_ms);
+int ipc_ring_send(ipc_ctx_t *ctx, const struct ipc_msg_header *msg,
+                   uint32_t timeout_ms);
 
 /**
- * @brief Receive response (primary)
- * @param ctx IPC context
+ * @brief Receive message from ring
+ * @param ctx Single-ring context
  * @param msg Output message buffer
  * @param timeout_ms Timeout in milliseconds
  * @return DPI_SUCCESS on success, negative error code on failure
  */
-int ipc_ring_recv_response(ipc_ctx_t *ctx, struct ipc_msg_header *msg, uint32_t timeout_ms);
-
-/* ============================================================================
- * Batch Operations
- * ============================================================================ */
+int ipc_ring_recv(ipc_ctx_t *ctx, struct ipc_msg_header *msg,
+                   uint32_t timeout_ms);
 
 /**
- * @brief Send batch of messages
- * @param ctx IPC context
- * @param msgs Message array
- * @param count Number of messages
- * @return Number of messages sent
+ * @brief Check if ring is empty
+ * @param ctx Single-ring context
+ * @return true if empty
  */
-uint32_t ipc_ring_send_bulk(ipc_ctx_t *ctx, struct ipc_msg_header **msgs, uint32_t count);
-
-/**
- * @brief Receive batch of messages
- * @param ctx IPC context
- * @param msgs Output message array
- * @param max_count Maximum number of messages
- * @return Number of messages received
- */
-uint32_t ipc_ring_recv_bulk(ipc_ctx_t *ctx, struct ipc_msg_header **msgs, uint32_t max_count);
-
-/* ============================================================================
- * Status Functions
- * ============================================================================ */
-
-/**
- * @brief Check if IPC is initialized
- * @param ctx IPC context
- * @return true if initialized
- */
-bool ipc_ring_is_initialized(ipc_ctx_t *ctx);
+bool ipc_ring_empty(ipc_ctx_t *ctx);
 
 /**
  * @brief Get pending message count
- * @param ctx IPC context
+ * @param ctx Single-ring context
  * @return Number of pending messages
  */
-uint32_t ipc_ring_pending_count(ipc_ctx_t *ctx);
-
-/**
- * @brief Check if request ring is empty
- * @param ctx IPC context
- * @return true if empty
- */
-bool ipc_ring_request_empty(ipc_ctx_t *ctx);
-
-/**
- * @brief Check if response ring is empty
- * @param ctx IPC context
- * @return true if empty
- */
-bool ipc_ring_response_empty(ipc_ctx_t *ctx);
-
-/**
- * @brief Get message ID counter
- * @param ctx IPC context
- * @return Next message ID
- */
-uint64_t ipc_ring_next_msg_id(ipc_ctx_t *ctx);
+uint32_t ipc_ring_count(ipc_ctx_t *ctx);
 
 /* ============================================================================
- * Message Pool (Performance Optimization)
+ * Message Pool
  * ============================================================================ */
 
 /**
  * @brief Allocate message from IPC message pool
- * @param ctx IPC context
+ * @param ctx Context (single or multi)
  * @param msg Output message pointer
  * @return DPI_SUCCESS on success, -DPI_ENOMEM on failure
  */
-int ipc_ring_msg_alloc(ipc_ctx_t *ctx, struct ipc_msg_header **msg);
+int ipc_msg_alloc(ipc_multi_ctx_t *ctx, struct ipc_msg_header **msg);
 
 /**
- * @brief Free message back to IPC message pool
- * @param ctx IPC context
+ * @brief Free message back to pool
+ * @param ctx Context
  * @param msg Message to free
  */
-void ipc_ring_msg_free(ipc_ctx_t *ctx, struct ipc_msg_header *msg);
+void ipc_msg_free(ipc_multi_ctx_t *ctx, struct ipc_msg_header *msg);
+
+/**
+ * @brief Get next message ID
+ * @param ctx Context
+ * @return Unique message ID
+ */
+uint64_t ipc_next_msg_id(ipc_multi_ctx_t *ctx);
+
+/* ============================================================================
+ * Legacy Compatibility (Single Ring)
+ * ============================================================================ */
+
+/**
+ * @brief Legacy configuration for single-ring mode
+ * @deprecated Use ipc_ring_config_t with num_workers=1
+ */
+typedef struct {
+    const char *request_ring_name;
+    const char *response_ring_name;
+    uint32_t request_ring_size;
+    uint32_t response_ring_size;
+    int socket_id;
+} ipc_ring_config_legacy_t;
+
+/**
+ * @brief Initialize IPC as primary (legacy single-ring)
+ * @deprecated Use ipc_multi_ring_init_primary
+ */
+int ipc_ring_init_primary(const ipc_ring_config_legacy_t *config, ipc_ctx_t **ctx);
+
+/**
+ * @brief Initialize IPC as secondary (legacy single-ring)
+ * @deprecated Use ipc_multi_ring_init_secondary
+ */
+int ipc_ring_init_secondary(const ipc_ring_config_legacy_t *config, ipc_ctx_t **ctx);
+
+/**
+ * @brief Cleanup single-ring context
+ * @deprecated Use ipc_multi_ring_cleanup
+ */
+void ipc_ring_cleanup(ipc_ctx_t *ctx);
 
 #ifdef __cplusplus
 }

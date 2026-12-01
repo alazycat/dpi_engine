@@ -17,7 +17,8 @@
 #include <rte_tcp.h>
 #include <rte_udp.h>
 
-#include "dpi_types.h"
+#include "dpi_ip_types.h"
+#include "dpi_flow_types.h"
 #include "dpi_errno.h"
 
 #ifdef __cplusplus

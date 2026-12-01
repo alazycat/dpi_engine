@@ -2,17 +2,13 @@
  * Copyright (C) 2026 DPI Engine Authors
  *
  * meta_redis.c - Redis Metadata Extraction Implementation
- *
- * Redis RESP Protocol Reference:
- * https://redis.io/docs/reference/protocol-spec/
  */
 
 #include <stdio.h>
 #include <string.h>
-#include <ctype.h>
-#include <arpa/inet.h>
 
 #include <ndpi/ndpi_api.h>
+#include <ndpi/ndpi_protocol_ids.h>
 
 #include "meta_redis.h"
 #include "../dpi/protocols/proto_parser.h"
@@ -20,653 +16,338 @@
 #include "../common/utils.h"
 
 /* ============================================================================
- * Constants
+ * Handler Interface Implementation
  * ============================================================================ */
 
-#define REDIS_PORT          6379
-#define REDIS_MIN_PKT_LEN   4
-
-/* RESP protocol types */
-#define REDIS_TYPE_SIMPLE_STRING  '+'
-#define REDIS_TYPE_ERROR          '-'
-#define REDIS_TYPE_INTEGER        ':'
-#define REDIS_TYPE_BULK_STRING    '$'
-#define REDIS_TYPE_ARRAY          '*'
-
-/* ============================================================================
- * Dangerous Commands
- * ============================================================================ */
-
-/* Critical danger - data loss risk */
-static const char *dangerous_commands_critical[] = {
-    "FLUSHALL",     /* Delete all databases */
-    "FLUSHDB",      /* Delete current database */
-    "SHUTDOWN",     /* Stop server */
-    "DEBUG",        /* Debug commands */
-    "BGREWRITEAOF", /* AOF rewrite */
-    "BGSAVE",       /* Background save */
-    "SAVE",         /* Foreground save */
-    "LASTSAVE",
-    NULL
-};
-
-/* High danger - blocking or sensitive operations */
-static const char *dangerous_commands_high[] = {
-    "KEYS",         /* Blocking key scan */
-    "CONFIG",       /* Configuration changes */
-    "CLUSTER",      /* Cluster operations */
-    "SLAVEOF",      /* Master/slave config */
-    "REPLICAOF",    /* Replica config */
-    "SYNC",         /* Replication sync */
-    "PSYNC",
-    "MONITOR",      /* Debug monitoring */
-    "SCRIPT",       /* Lua script execution */
-    "EVAL",         /* Execute Lua */
-    "EVALSHA",
-    "EXEC",         /* Transaction execute */
-    "MULTI",        /* Transaction start */
-    "WATCH",
-    "UNWATCH",
-    "CLIENT",       /* Client management */
-    "SLOWLOG",      /* Slowlog access */
-    "INFO",         /* Server info */
-    "MEMORY",       /* Memory analysis */
-    NULL
-};
-
-/* ============================================================================
- * Operation Type Strings
- * ============================================================================ */
-
-static const char *op_type_strings[] = {
-    [DPI_REDIS_OP_READ]   = "READ",
-    [DPI_REDIS_OP_WRITE]  = "WRITE",
-    [DPI_REDIS_OP_DELETE] = "DELETE",
-    [DPI_REDIS_OP_ADMIN]  = "ADMIN",
-    [DPI_REDIS_OP_TRANS]  = "TRANS",
-};
-
-/* ============================================================================
- * Internal Helper Functions
- * ============================================================================ */
-
-/**
- * @brief Safe string copy with length validation
- */
-static void safe_strcpy(char *dest, const char *src, size_t dest_size)
+int meta_redis_extract(struct ndpi_flow_struct *ndpi_flow, void *output, void *state)
 {
-    if (dest == NULL || src == NULL || dest_size == 0) {
-        return;
+    meta_redis_state_t *redis = (meta_redis_state_t *)output;
+    (void)state;
+
+    if (ndpi_flow == NULL || redis == NULL) return -DPI_EINVAL;
+    memset(redis, 0, sizeof(meta_redis_state_t));
+
+    if (ndpi_flow->host_server_name[0] != '\0') {
+        dpi_strlcpy(redis->server_version, ndpi_flow->host_server_name, sizeof(redis->server_version));
     }
 
-    size_t src_len = strlen(src);
-    if (src_len >= dest_size) {
-        src_len = dest_size - 1;
-    }
-
-    memcpy(dest, src, src_len);
-    dest[src_len] = '\0';
+    return DPI_SUCCESS;
 }
 
-/**
- * @brief Safe string copy with length from buffer
- */
-static void safe_memcpy(char *dest, const uint8_t *src, size_t src_len, size_t dest_size)
+int meta_redis_to_json(const void *meta, char *buf, size_t size)
 {
-    if (dest == NULL || src == NULL || dest_size == 0) {
-        return;
-    }
+    const meta_redis_state_t *redis = (const meta_redis_state_t *)meta;
+    char cmd_esc[64], key_esc[1024];
+    int n;
 
-    if (src_len >= dest_size) {
-        src_len = dest_size - 1;
-    }
+    if (redis == NULL || buf == NULL || size == 0) return -DPI_EINVAL;
 
-    memcpy(dest, src, src_len);
-    dest[src_len] = '\0';
+    dpi_json_escape(redis->command, cmd_esc, sizeof(cmd_esc));
+    dpi_json_escape(redis->key, key_esc, sizeof(key_esc));
+
+    n = snprintf(buf, size,
+                 "{\"type\":\"Redis\",\"command\":\"%s\",\"key\":\"%s\","
+                 "\"db_index\":%u,\"op_type\":%u,\"is_dangerous\":%u}",
+                 cmd_esc, key_esc, redis->db_index, redis->op_type, redis->is_dangerous);
+
+    return n;
 }
 
-/**
- * @brief Convert string to uppercase in place
- */
-static void str_toupper(char *str)
+bool meta_redis_has_data(const struct ndpi_flow_struct *ndpi_flow)
 {
-    for (; *str; str++) {
-        *str = toupper((unsigned char)*str);
-    }
+    if (ndpi_flow == NULL) return false;
+    return (ndpi_flow->host_server_name[0] != '\0');
 }
 
-/**
- * @brief Read RESP line ending (\r\n)
- */
-static bool read_resp_line(const uint8_t *data, uint32_t data_len,
-                            uint32_t *offset, const char **line_start, uint32_t *line_len)
+const char *meta_redis_op_type_str(redis_op_type_t type)
 {
-    if (offset == NULL || data_len == 0) {
-        return false;
-    }
-
-    uint32_t pos = *offset;
-    *line_start = (const char *)(data + pos);
-
-    /* Find \r\n */
-    while (pos + 1 < data_len) {
-        if (data[pos] == '\r' && data[pos + 1] == '\n') {
-            *line_len = pos - *offset;
-            *offset = pos + 2;
-            return true;
-        }
-        pos++;
-    }
-
-    return false;
-}
-
-/**
- * @brief Read RESP integer
- */
-static bool read_resp_int(const uint8_t *data, uint32_t data_len,
-                          uint32_t *offset, int64_t *value)
-{
-    if (offset == NULL || data_len == 0) {
-        return false;
-    }
-
-    uint32_t pos = *offset;
-    int64_t val = 0;
-    int sign = 1;
-
-    if (pos >= data_len) {
-        return false;
-    }
-
-    if (data[pos] == '-') {
-        sign = -1;
-        pos++;
-    }
-
-    while (pos < data_len && data[pos] >= '0' && data[pos] <= '9') {
-        val = val * 10 + (data[pos] - '0');
-        pos++;
-    }
-
-    /* Skip \r\n */
-    if (pos + 1 < data_len && data[pos] == '\r' && data[pos + 1] == '\n') {
-        pos += 2;
-        *offset = pos;
-        *value = sign * val;
-        return true;
-    }
-
-    return false;
+    static const char *types[] = {"READ", "WRITE", "DELETE", "ADMIN", "TRANS"};
+    if (type >= 0 && type < (int)(sizeof(types) / sizeof(types[0]))) return types[type];
+    return "UNKNOWN";
 }
 
 /* ============================================================================
  * Dangerous Command Detection
  * ============================================================================ */
 
-bool meta_redis_is_dangerous_command(const char *command)
+static const char *dangerous_commands[] = {
+    "FLUSHALL", "FLUSHDB", "SHUTDOWN", "DEBUG", "CONFIG",
+    "KEYS", "EVAL", "EVALSHA", "SCRIPT", "MULTI", "EXEC",
+    "BGSAVE", "BGREWRITEAOF", "SAVE", "LASTSAVE",
+    "CLUSTER", "INFO", "MONITOR", "DEBUGSEGFAULT",
+    NULL
+};
+
+bool meta_redis_is_dangerous_command(const char *cmd)
 {
-    if (command == NULL || *command == '\0') {
-        return false;
-    }
+    if (cmd == NULL) return false;
 
-    /* Check critical commands */
-    for (int i = 0; dangerous_commands_critical[i] != NULL; i++) {
-        if (strcmp(command, dangerous_commands_critical[i]) == 0) {
-            return true;
-        }
+    for (int i = 0; dangerous_commands[i] != NULL; i++) {
+        if (strcasecmp(cmd, dangerous_commands[i]) == 0) return true;
     }
-
-    /* Check high danger commands */
-    for (int i = 0; dangerous_commands_high[i] != NULL; i++) {
-        if (strcmp(command, dangerous_commands_high[i]) == 0) {
-            return true;
-        }
-    }
-
     return false;
 }
 
-enum dpi_redis_op_type meta_redis_get_op_type(const char *command)
+/* ============================================================================
+ * Operation Type Classification
+ * ============================================================================ */
+
+/* Read commands for reference (not used in classification logic) */
+/*
+static const char *read_commands[] = {
+    "GET", "MGET", "HGET", "HGETALL", "HMGET", "HKEYS", "HVALS", "HLEN",
+    "LINDEX", "LLEN", "LRANGE", "LPOP", "RPOP", "RPOPLPUSH",
+    "SCARD", "SISMEMBER", "SMEMBERS", "SRANDMEMBER", "SPOP",
+    "ZCARD", "ZCOUNT", "ZRANGE", "ZRANK", "ZSCORE", "ZREVRANGE",
+    "PEXPIRE", "PTTL", "TTL", "EXISTS", "TYPE", "OBJECT",
+    "STRLEN", "GETRANGE", "SUBSTR",
+    "PING", "ECHO", "AUTH", "QUIT", "SELECT",
+    NULL
+};
+*/
+
+static const char *write_commands[] = {
+    "SET", "MSET", "SETNX", "SETEX", "PSETEX", "APPEND", "INCR", "INCRBY", "DECR", "DECRBY",
+    "HSET", "HMSET", "HSETNX", "HINCRBY", "HINCRBYFLOAT", "HDEL",
+    "LPUSH", "RPUSH", "LPUSHX", "RPUSHX", "LINSERT", "LSET", "LREM", "LTRIM",
+    "SADD", "SREM", "SMOVE",
+    "ZADD", "ZREM", "ZINCRBY", "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE",
+    "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST", "RENAME", "RENAMENX",
+    "MOVE", "SORT",
+    NULL
+};
+
+static const char *delete_commands[] = {
+    "DEL", "UNLINK", "HDEL", "LPOP", "RPOP", "SREM", "ZREM",
+    "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX",
+    NULL
+};
+
+static const char *admin_commands[] = {
+    "FLUSHALL", "FLUSHDB", "SHUTDOWN", "CONFIG", "INFO", "KEYS", "SELECT",
+    "BGSAVE", "BGREWRITEAOF", "SAVE", "LASTSAVE", "DEBUG",
+    "CLUSTER", "MONITOR", "DBSIZE", "TIME", "CLIENT",
+    "SLAVEOF", "REPLICAOF", "SYNC", "PSYNC",
+    "ACL", "LATENCY", "MEMORY", "MODULE",
+    NULL
+};
+
+static const char *trans_commands[] = {
+    "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
+    NULL
+};
+
+redis_op_type_t meta_redis_get_op_type(const char *cmd)
 {
-    if (command == NULL || *command == '\0') {
-        return DPI_REDIS_OP_READ;
+    if (cmd == NULL) return REDIS_OP_READ;
+
+    /* Check delete first (highest priority) */
+    for (int i = 0; delete_commands[i] != NULL; i++) {
+        if (strcasecmp(cmd, delete_commands[i]) == 0) return REDIS_OP_DELETE;
     }
 
-    /* Read operations */
-    if (strcmp(command, "GET") == 0 ||
-        strcmp(command, "MGET") == 0 ||
-        strcmp(command, "HGET") == 0 ||
-        strcmp(command, "HMGET") == 0 ||
-        strcmp(command, "HGETALL") == 0 ||
-        strcmp(command, "LINDEX") == 0 ||
-        strcmp(command, "LLEN") == 0 ||
-        strcmp(command, "LRANGE") == 0 ||
-        strcmp(command, "LPOP") == 0 ||
-        strcmp(command, "RPOP") == 0 ||
-        strcmp(command, "SISMEMBER") == 0 ||
-        strcmp(command, "SMEMBERS") == 0 ||
-        strcmp(command, "SCARD") == 0 ||
-        strcmp(command, "ZSCORE") == 0 ||
-        strcmp(command, "ZRANGE") == 0 ||
-        strcmp(command, "ZCARD") == 0 ||
-        strcmp(command, "TYPE") == 0 ||
-        strcmp(command, "TTL") == 0 ||
-        strcmp(command, "PTTL") == 0 ||
-        strcmp(command, "EXISTS") == 0 ||
-        strcmp(command, "STRLEN") == 0 ||
-        strcmp(command, "GETRANGE") == 0 ||
-        strcmp(command, "PING") == 0 ||
-        strcmp(command, "DUMP") == 0) {
-        return DPI_REDIS_OP_READ;
+    /* Check admin commands */
+    for (int i = 0; admin_commands[i] != NULL; i++) {
+        if (strcasecmp(cmd, admin_commands[i]) == 0) return REDIS_OP_ADMIN;
     }
 
-    /* Write operations */
-    if (strcmp(command, "SET") == 0 ||
-        strcmp(command, "MSET") == 0 ||
-        strcmp(command, "SETEX") == 0 ||
-        strcmp(command, "SETNX") == 0 ||
-        strcmp(command, "HSET") == 0 ||
-        strcmp(command, "HMSET") == 0 ||
-        strcmp(command, "HSETNX") == 0 ||
-        strcmp(command, "LPUSH") == 0 ||
-        strcmp(command, "RPUSH") == 0 ||
-        strcmp(command, "LPUSHX") == 0 ||
-        strcmp(command, "RPUSHX") == 0 ||
-        strcmp(command, "LSET") == 0 ||
-        strcmp(command, "SADD") == 0 ||
-        strcmp(command, "ZADD") == 0 ||
-        strcmp(command, "INCR") == 0 ||
-        strcmp(command, "INCRBY") == 0 ||
-        strcmp(command, "INCRBYFLOAT") == 0 ||
-        strcmp(command, "DECR") == 0 ||
-        strcmp(command, "DECRBY") == 0 ||
-        strcmp(command, "APPEND") == 0 ||
-        strcmp(command, "EXPIRE") == 0 ||
-        strcmp(command, "EXPIREAT") == 0 ||
-        strcmp(command, "PERSIST") == 0 ||
-        strcmp(command, "RESTORE") == 0) {
-        return DPI_REDIS_OP_WRITE;
+    /* Check transaction commands */
+    for (int i = 0; trans_commands[i] != NULL; i++) {
+        if (strcasecmp(cmd, trans_commands[i]) == 0) return REDIS_OP_TRANS;
     }
 
-    /* Delete operations */
-    if (strcmp(command, "DEL") == 0 ||
-        strcmp(command, "UNLINK") == 0 ||
-        strcmp(command, "HDEL") == 0 ||
-        strcmp(command, "LREM") == 0 ||
-        strcmp(command, "LTRIM") == 0 ||
-        strcmp(command, "RPOP") == 0 ||
-        strcmp(command, "SREM") == 0 ||
-        strcmp(command, "ZREM") == 0 ||
-        strcmp(command, "ZREMRANGEBYSCORE") == 0 ||
-        strcmp(command, "ZREMRANGEBYRANK") == 0) {
-        return DPI_REDIS_OP_DELETE;
+    /* Check write commands */
+    for (int i = 0; write_commands[i] != NULL; i++) {
+        if (strcasecmp(cmd, write_commands[i]) == 0) return REDIS_OP_WRITE;
     }
 
-    /* Transaction operations */
-    if (strcmp(command, "MULTI") == 0 ||
-        strcmp(command, "EXEC") == 0 ||
-        strcmp(command, "DISCARD") == 0 ||
-        strcmp(command, "WATCH") == 0 ||
-        strcmp(command, "UNWATCH") == 0) {
-        return DPI_REDIS_OP_TRANS;
-    }
-
-    /* Admin operations */
-    if (strcmp(command, "FLUSHALL") == 0 ||
-        strcmp(command, "FLUSHDB") == 0 ||
-        strcmp(command, "SHUTDOWN") == 0 ||
-        strcmp(command, "CONFIG") == 0 ||
-        strcmp(command, "CLUSTER") == 0 ||
-        strcmp(command, "SLAVEOF") == 0 ||
-        strcmp(command, "REPLICAOF") == 0 ||
-        strcmp(command, "SAVE") == 0 ||
-        strcmp(command, "BGSAVE") == 0 ||
-        strcmp(command, "BGREWRITEAOF") == 0 ||
-        strcmp(command, "DEBUG") == 0 ||
-        strcmp(command, "SCRIPT") == 0 ||
-        strcmp(command, "EVAL") == 0 ||
-        strcmp(command, "EVALSHA") == 0 ||
-        strcmp(command, "INFO") == 0 ||
-        strcmp(command, "CLIENT") == 0 ||
-        strcmp(command, "MONITOR") == 0 ||
-        strcmp(command, "SLOWLOG") == 0 ||
-        strcmp(command, "MEMORY") == 0 ||
-        strcmp(command, "KEYS") == 0 ||
-        strcmp(command, "SCAN") == 0 ||
-        strcmp(command, "SSCAN") == 0 ||
-        strcmp(command, "HSCAN") == 0 ||
-        strcmp(command, "ZSCAN") == 0 ||
-        strcmp(command, "SELECT") == 0 ||
-        strcmp(command, "SWAPDB") == 0 ||
-        strcmp(command, "MOVE") == 0 ||
-        strcmp(command, "MIGRATE") == 0 ||
-        strcmp(command, "SYNC") == 0 ||
-        strcmp(command, "PSYNC") == 0) {
-        return DPI_REDIS_OP_ADMIN;
-    }
-
-    return DPI_REDIS_OP_READ;
+    /* Default to read */
+    return REDIS_OP_READ;
 }
 
 /* ============================================================================
- * Command Parser (RESP Array)
+ * RESP Protocol Parser Helpers
  * ============================================================================ */
 
-int meta_redis_parse_command(const uint8_t *data, uint32_t data_len,
-                              struct dpi_meta_redis *redis)
+static int parse_resp_bulk_string(const uint8_t *data, uint32_t len, uint32_t *pos,
+                                   char *out, size_t out_size)
 {
-    if (data == NULL || redis == NULL || data_len < REDIS_MIN_PKT_LEN) {
-        return -DPI_EINVAL;
+    if (*pos >= len || data[*pos] != '$') return -DPI_EINVAL;
+    (*pos)++; /* skip '$' */
+
+    /* Parse length */
+    int bulk_len = 0;
+    while (*pos < len && data[*pos] != '\r') {
+        if (data[*pos] >= '0' && data[*pos] <= '9') {
+            bulk_len = bulk_len * 10 + (data[*pos] - '0');
+        }
+        (*pos)++;
     }
 
-    /* Must start with array marker */
-    if (data[0] != REDIS_TYPE_ARRAY) {
-        return -DPI_EINVAL;
+    /* Skip \r\n */
+    if (*pos + 1 >= len) return -DPI_EINVAL;
+    *pos += 2;
+
+    /* Extract string */
+    if (bulk_len > 0 && *pos + bulk_len <= len) {
+        size_t copy_len = (size_t)bulk_len < out_size - 1 ? (size_t)bulk_len : out_size - 1;
+        memcpy(out, data + *pos, copy_len);
+        out[copy_len] = '\0';
+        *pos += bulk_len;
+        /* Skip trailing \r\n */
+        if (*pos + 1 < len) *pos += 2;
+        return DPI_SUCCESS;
     }
 
-    uint32_t offset = 1;
+    return -DPI_EINVAL;
+}
+
+/* ============================================================================
+ * RESP Command Parser
+ * ============================================================================ */
+
+int meta_redis_parse_command(const uint8_t *data, uint32_t len, meta_redis_state_t *redis)
+{
+    if (data == NULL || redis == NULL || len == 0) return -DPI_EINVAL;
+
+    memset(redis, 0, sizeof(meta_redis_state_t));
+    uint32_t pos = 0;
+
+    /* RESP array format: *<count>\r\n */
+    if (data[pos] != '*') return -DPI_EINVAL;
+    pos++;
 
     /* Parse array count */
-    int64_t array_count = 0;
-    if (!read_resp_int(data, data_len, &offset, &array_count)) {
-        return -DPI_EINVAL;
+    int count = 0;
+    while (pos < len && data[pos] != '\r') {
+        if (data[pos] >= '0' && data[pos] <= '9') {
+            count = count * 10 + (data[pos] - '0');
+        }
+        pos++;
     }
+    if (count <= 0) return -DPI_EINVAL;
 
-    if (array_count <= 0 || array_count > 1000) {
-        return -DPI_EINVAL;
-    }
-
-    redis->key_count = (uint32_t)array_count;
+    /* Skip \r\n */
+    pos += 2;
+    redis->key_count = count;
 
     /* Parse first bulk string (command) */
-    if (offset >= data_len || data[offset] != REDIS_TYPE_BULK_STRING) {
-        return -DPI_EINVAL;
-    }
+    int ret = parse_resp_bulk_string(data, len, &pos, redis->command, sizeof(redis->command));
+    if (ret != DPI_SUCCESS) return ret;
 
-    offset++;  /* Skip $ */
-
-    int64_t cmd_len = 0;
-    if (!read_resp_int(data, data_len, &offset, &cmd_len)) {
-        return -DPI_EINVAL;
-    }
-
-    if (cmd_len <= 0 || cmd_len > 32) {
-        return -DPI_EINVAL;
-    }
-
-    /* Extract command */
-    safe_memcpy(redis->command, data + offset, (uint32_t)cmd_len, sizeof(redis->command));
-    str_toupper(redis->command);
-
-    /* Move past command and \r\n */
-    offset += (uint32_t)cmd_len;
-    if (offset + 1 < data_len && data[offset] == '\r' && data[offset + 1] == '\n') {
-        offset += 2;
-    }
-
-    /* Determine operation type */
+    /* Classify command */
     redis->op_type = meta_redis_get_op_type(redis->command);
+    redis->is_dangerous = meta_redis_is_dangerous_command(redis->command);
 
-    /* Check if dangerous */
-    redis->is_dangerous = meta_redis_is_dangerous_command(redis->command) ? 1 : 0;
-
-    /* Check for cluster commands */
-    if (strcmp(redis->command, "CLUSTER") == 0 ||
-        strcmp(redis->command, "ASKING") == 0 ||
-        strcmp(redis->command, "READONLY") == 0 ||
-        strcmp(redis->command, "READWRITE") == 0) {
-        redis->is_cluster = 1;
-    }
-
-    /* Handle SELECT command (database index) */
-    if (strcmp(redis->command, "SELECT") == 0 && array_count >= 2) {
-        if (offset < data_len && data[offset] == REDIS_TYPE_BULK_STRING) {
-            offset++;
-            int64_t db_len = 0;
-            if (read_resp_int(data, data_len, &offset, &db_len)) {
-                /* Parse database index */
-                int64_t db_idx = 0;
-                uint32_t start = offset;
-                while (start < data_len && data[start] >= '0' && data[start] <= '9') {
-                    db_idx = db_idx * 10 + (data[start] - '0');
-                    start++;
-                }
-                redis->db_index = (uint32_t)db_idx;
-            }
-        }
-    }
-
-    /* Extract key (second argument) if applicable */
-    if (array_count >= 2 && offset < data_len && data[offset] == REDIS_TYPE_BULK_STRING) {
-        offset++;  /* Skip $ */
-
-        int64_t key_len = 0;
-        if (read_resp_int(data, data_len, &offset, &key_len)) {
-            if (key_len > 0 && key_len <= 512) {
-                safe_memcpy(redis->key, data + offset, (uint32_t)key_len, sizeof(redis->key));
-
-                /* Handle KEYS/SCAN pattern */
-                if (strcmp(redis->command, "KEYS") == 0 ||
-                    strcmp(redis->command, "SCAN") == 0 ||
-                    strcmp(redis->command, "SSCAN") == 0 ||
-                    strcmp(redis->command, "HSCAN") == 0 ||
-                    strcmp(redis->command, "ZSCAN") == 0) {
-                    safe_strcpy(redis->pattern, redis->key, sizeof(redis->pattern));
+    /* Parse first argument as key (if applicable) */
+    if (count > 1 && pos < len) {
+        /* Handle special commands */
+        if (strcasecmp(redis->command, "SELECT") == 0) {
+            /* SELECT has numeric argument */
+            if (data[pos] == '$') {
+                ret = parse_resp_bulk_string(data, len, &pos, redis->key, sizeof(redis->key));
+                if (ret == DPI_SUCCESS) {
+                    redis->db_index = atoi(redis->key);
                 }
             }
+        } else if (strcasecmp(redis->command, "KEYS") == 0 ||
+                   strcasecmp(redis->command, "SCAN") == 0) {
+            /* Pattern argument */
+            ret = parse_resp_bulk_string(data, len, &pos, redis->pattern, sizeof(redis->pattern));
+            if (ret != DPI_SUCCESS) return DPI_SUCCESS; /* partial success */
+        } else {
+            /* Regular key argument */
+            ret = parse_resp_bulk_string(data, len, &pos, redis->key, sizeof(redis->key));
+            if (ret != DPI_SUCCESS) return DPI_SUCCESS; /* partial success */
         }
-    }
-
-    LOG_DEBUG("Redis command: %s, key=%s, op_type=%d, dangerous=%d",
-              redis->command, redis->key, redis->op_type, redis->is_dangerous);
-
-    return DPI_SUCCESS;
-}
-
-/* ============================================================================
- * Response Parser
- * ============================================================================ */
-
-int meta_redis_parse_response(const uint8_t *data, uint32_t data_len,
-                               struct dpi_meta_redis *redis)
-{
-    if (data == NULL || redis == NULL || data_len < 1) {
-        return -DPI_EINVAL;
-    }
-
-    uint8_t resp_type = data[0];
-
-    switch (resp_type) {
-    case REDIS_TYPE_SIMPLE_STRING:  /* + */
-        /* Simple string response like "+OK\r\n" */
-        if (data_len >= 5 && memcmp(data + 1, "OK\r\n", 4) == 0) {
-            redis->auth_success = 1;
-        }
-        break;
-
-    case REDIS_TYPE_ERROR:  /* - */
-        /* Error response like "-ERR message\r\n" */
-        if (data_len > 1) {
-            uint32_t msg_len = 0;
-            uint32_t start = 1;
-
-            /* Check for ERR prefix */
-            if (data_len >= 5 && memcmp(data + 1, "ERR ", 4) == 0) {
-                start = 5;  /* Skip "ERR " */
-            }
-
-            /* Find end of message */
-            for (uint32_t i = start; i + 1 < data_len; i++) {
-                if (data[i] == '\r' && data[i + 1] == '\n') {
-                    msg_len = i - start;
-                    break;
-                }
-            }
-
-            if (msg_len == 0) {
-                msg_len = data_len - start;
-                if (msg_len > 0 && data[data_len - 1] == '\n') msg_len--;
-                if (msg_len > 0 && data[data_len - 2] == '\r') msg_len--;
-            }
-
-            safe_memcpy(redis->error_message, data + start, msg_len, sizeof(redis->error_message));
-            redis->auth_success = 0;
-        }
-        break;
-
-    case REDIS_TYPE_INTEGER:  /* : */
-        /* Integer response */
-        break;
-
-    case REDIS_TYPE_BULK_STRING:  /* $ */
-        /* Bulk string response */
-        break;
-
-    case REDIS_TYPE_ARRAY:  /* * */
-        /* Array response */
-        break;
-
-    default:
-        break;
     }
 
     return DPI_SUCCESS;
 }
 
 /* ============================================================================
- * nDPI Integration
+ * RESP Response Parser
  * ============================================================================ */
 
-int meta_redis_extract(struct ndpi_flow_struct *ndpi_flow,
-                        struct dpi_meta_redis *redis)
+int meta_redis_parse_response(const uint8_t *data, uint32_t len, meta_redis_state_t *redis)
 {
-    if (ndpi_flow == NULL || redis == NULL) {
-        return -DPI_EINVAL;
-    }
+    if (data == NULL || redis == NULL || len == 0) return -DPI_EINVAL;
 
-    /* nDPI may store Redis data in host_server_name for version */
-    if (ndpi_flow->host_server_name[0] != '\0') {
-        safe_strcpy(redis->server_version, ndpi_flow->host_server_name,
-                     sizeof(redis->server_version));
-    }
+    if (len < 3) return -DPI_EINVAL; /* minimum: +X\r\n or -X\r\n */
 
-    return DPI_SUCCESS;
-}
-
-bool meta_redis_has_data(const struct ndpi_flow_struct *ndpi_flow)
-{
-    if (ndpi_flow == NULL) {
-        return false;
-    }
-
-    /* Redis is detected via custom protocol parser */
-    return (ndpi_flow->detected_protocol_stack[0] == PROTO_CUSTOM_REDIS);
-}
-
-/* ============================================================================
- * Packet Processing
- * ============================================================================ */
-
-int meta_redis_process_packet(const uint8_t *payload, uint32_t payload_len,
-                               bool is_from_client, struct dpi_meta_redis *redis)
-{
-    if (payload == NULL || redis == NULL || payload_len < REDIS_MIN_PKT_LEN) {
-        return -DPI_EINVAL;
-    }
-
-    if (is_from_client) {
-        /* Client sends commands as RESP arrays */
-        if (payload[0] == REDIS_TYPE_ARRAY) {
-            return meta_redis_parse_command(payload, payload_len, redis);
+    /* Simple string response: +OK\r\n */
+    if (data[0] == '+') {
+        redis->auth_success = 1;
+        if (len >= 5 && memcmp(data, "+OK\r\n", 5) == 0) {
+            return DPI_SUCCESS;
         }
-        /* Inline commands (rare, but possible) */
-        else if (isalpha(payload[0])) {
-            /* Parse inline command */
-            uint32_t cmd_len = 0;
-            while (cmd_len < payload_len && !isspace(payload[cmd_len])) {
-                cmd_len++;
+        /* Extract response string */
+        size_t resp_len = 0;
+        while (resp_len < len - 1 && data[resp_len + 1] != '\r') resp_len++;
+        if (resp_len < sizeof(redis->server_version)) {
+            memcpy(redis->server_version, data + 1, resp_len);
+            redis->server_version[resp_len] = '\0';
+        }
+        return DPI_SUCCESS;
+    }
+
+    /* Error response: -ERR message\r\n */
+    if (data[0] == '-') {
+        redis->auth_success = 0;
+        size_t err_len = 0;
+        uint32_t start = 1;
+        while (start + err_len < len && data[start + err_len] != '\r') err_len++;
+        if (err_len > 0 && err_len < sizeof(redis->error_message)) {
+            memcpy(redis->error_message, data + start, err_len);
+            redis->error_message[err_len] = '\0';
+        }
+        return DPI_SUCCESS;
+    }
+
+    /* Integer response: :<number>\r\n */
+    if (data[0] == ':') {
+        redis->value_size = 0;
+        uint32_t pos = 1;
+        while (pos < len && data[pos] != '\r') {
+            if (data[pos] >= '0' && data[pos] <= '9') {
+                redis->value_size = redis->value_size * 10 + (data[pos] - '0');
             }
-            safe_memcpy(redis->command, payload, cmd_len, sizeof(redis->command));
-            str_toupper(redis->command);
-            redis->op_type = meta_redis_get_op_type(redis->command);
-            redis->is_dangerous = meta_redis_is_dangerous_command(redis->command) ? 1 : 0;
+            pos++;
         }
-    } else {
-        /* Server sends responses */
-        return meta_redis_parse_response(payload, payload_len, redis);
+        return DPI_SUCCESS;
+    }
+
+    /* Bulk string response: $<len>\r\n<data>\r\n */
+    if (data[0] == '$') {
+        /* Could be authentication response or data */
+        redis->auth_success = 1; /* bulk response usually means success */
+        return DPI_SUCCESS;
+    }
+
+    /* Array response: *<count>\r\n */
+    if (data[0] == '*') {
+        redis->auth_success = 1;
+        return DPI_SUCCESS;
     }
 
     return DPI_SUCCESS;
 }
 
 /* ============================================================================
- * Output Functions
+ * Handler Registration
  * ============================================================================ */
 
-const char *meta_redis_op_type_str(enum dpi_redis_op_type op_type)
+static const metadata_handler_t redis_handler = {
+    .protocol_id = PROTO_CUSTOM_REDIS,
+    .metadata_type = META_TYPE_REDIS,
+    .name = "Redis",
+    .state_size = 0,
+    .process_packet = NULL,
+    .extract = meta_redis_extract,
+    .to_json = meta_redis_to_json,
+};
+
+const metadata_handler_t *meta_redis_get_handler(void)
 {
-    if (op_type < sizeof(op_type_strings) / sizeof(op_type_strings[0])) {
-        return op_type_strings[op_type];
-    }
-    return "UNKNOWN";
-}
-
-int meta_redis_to_json(const struct dpi_meta_redis *redis, char *buf, size_t size)
-{
-    if (redis == NULL || buf == NULL || size == 0) {
-        return 0;
-    }
-
-    int n = snprintf(buf, size,
-        "{"
-        "\"type\":\"redis\","
-        "\"timestamp\":%llu,"
-        "\"flow_id\":%llu,"
-        "\"command\":\"%s\","
-        "\"key\":\"%s\","
-        "\"pattern\":\"%s\","
-        "\"db_index\":%u,"
-        "\"key_count\":%u,"
-        "\"op_type\":\"%s\","
-        "\"is_dangerous\":%s,"
-        "\"auth_success\":%s,"
-        "\"error_message\":\"%s\""
-        "}",
-        (unsigned long long)redis->hdr.timestamp,
-        (unsigned long long)redis->hdr.flow_id,
-        redis->command,
-        redis->key,
-        redis->pattern,
-        redis->db_index,
-        redis->key_count,
-        meta_redis_op_type_str(redis->op_type),
-        redis->is_dangerous ? "true" : "false",
-        redis->auth_success ? "true" : "false",
-        redis->error_message
-    );
-
-    return (n > 0 && (size_t)n < size) ? n : 0;
-}
-
-int meta_redis_to_log(const struct dpi_meta_redis *redis, char *buf, size_t size)
-{
-    if (redis == NULL || buf == NULL || size == 0) {
-        return 0;
-    }
-
-    char timestamp[32];
-    dpi_time_format(redis->hdr.timestamp, timestamp, sizeof(timestamp));
-
-    int n = snprintf(buf, size,
-        "[%s] Redis cmd=%s key=\"%s\" db=%u op=%s dangerous=%d",
-        timestamp,
-        redis->command[0] ? redis->command : "-",
-        redis->key[0] ? redis->key : "-",
-        redis->db_index,
-        meta_redis_op_type_str(redis->op_type),
-        redis->is_dangerous
-    );
-
-    return (n > 0 && (size_t)n < size) ? n : 0;
+    return &redis_handler;
 }

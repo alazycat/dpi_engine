@@ -70,8 +70,6 @@ dpi_engine/
 │   ├── dpdk/                      # DPDK收发包模块
 │   │   ├── dpdk_port.c            # 端口初始化
 │   │   ├── dpdk_port.h
-│   │   ├── dpdk_ring.c            # Ring队列封装
-│   │   ├── dpdk_ring.h
 │   │   ├── dpdk_mbuf.c            # mbuf处理
 │   │   └── dpdk_mbuf.h
 │   │

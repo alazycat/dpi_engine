@@ -125,6 +125,7 @@ char *dpi_strlcpy(char *dest, const char *src, size_t size)
     size_t src_len;
 
     if (dest == NULL || src == NULL) {
+        errno = EINVAL;
         return NULL;
     }
 
@@ -140,6 +141,60 @@ char *dpi_strlcpy(char *dest, const char *src, size_t size)
     memcpy(dest, src, src_len);
     dest[src_len] = '\0';
 
+    return dest;
+}
+
+char *dpi_json_escape(const char *src, char *dest, size_t dest_size)
+{
+    size_t src_len;
+    size_t i, j;
+
+    if (dest == NULL || src == NULL) {
+        errno = EINVAL;
+        return NULL;
+    }
+
+    if (dest_size == 0) {
+        return NULL;
+    }
+
+    src_len = strlen(src);
+    j = 0;
+
+    for (i = 0; i < src_len && j + 1 < dest_size; i++) {
+        unsigned char c = (unsigned char)src[i];
+
+        if (c == '"' || c == '\\') {
+            if (j + 2 >= dest_size) break;
+            dest[j++] = '\\';
+            dest[j++] = c;
+        } else if (c == '\n') {
+            if (j + 2 >= dest_size) break;
+            dest[j++] = '\\';
+            dest[j++] = 'n';
+        } else if (c == '\t') {
+            if (j + 2 >= dest_size) break;
+            dest[j++] = '\\';
+            dest[j++] = 't';
+        } else if (c == '\r') {
+            if (j + 2 >= dest_size) break;
+            dest[j++] = '\\';
+            dest[j++] = 'r';
+        } else if (c == '\b') {
+            if (j + 2 >= dest_size) break;
+            dest[j++] = '\\';
+            dest[j++] = 'b';
+        } else if (c == '\f') {
+            if (j + 2 >= dest_size) break;
+            dest[j++] = '\\';
+            dest[j++] = 'f';
+        } else if (c >= 32 && c < 127) {
+            dest[j++] = c;
+        }
+        /* Skip non-printable and non-ASCII characters */
+    }
+
+    dest[j] = '\0';
     return dest;
 }
 

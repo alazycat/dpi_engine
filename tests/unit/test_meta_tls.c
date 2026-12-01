@@ -12,6 +12,7 @@
 #include <cmocka.h>
 
 #include "metadata/meta_tls.h"
+#include "metadata/metadata_types.h"
 #include "include/dpi_errno.h"
 
 /* ============================================================================
@@ -34,10 +35,10 @@ static int test_teardown(void **state)
 
 static void test_extract_null_flow(void **state)
 {
-    struct dpi_meta_tls tls;
+    meta_tls_state_t tls;
     int ret;
 
-    ret = meta_tls_extract(NULL, &tls);
+    ret = meta_tls_extract(NULL, &tls, NULL);
 
     assert_int_equal(ret, -DPI_EINVAL);
 }
@@ -47,7 +48,7 @@ static void test_extract_null_tls(void **state)
     struct ndpi_flow_struct flow = {0};
     int ret;
 
-    ret = meta_tls_extract(&flow, NULL);
+    ret = meta_tls_extract(&flow, NULL, NULL);
 
     assert_int_equal(ret, -DPI_EINVAL);
 }
@@ -73,30 +74,10 @@ static void test_to_json_null_tls(void **state)
 
 static void test_to_json_null_buf(void **state)
 {
-    struct dpi_meta_tls tls = {0};
+    meta_tls_state_t tls = {0};
     int ret;
 
     ret = meta_tls_to_json(&tls, NULL, 256);
-
-    assert_int_equal(ret, -DPI_EINVAL);
-}
-
-static void test_to_log_null_tls(void **state)
-{
-    char buf[256];
-    int ret;
-
-    ret = meta_tls_to_log(NULL, buf, sizeof(buf));
-
-    assert_int_equal(ret, -DPI_EINVAL);
-}
-
-static void test_to_log_null_buf(void **state)
-{
-    struct dpi_meta_tls tls = {0};
-    int ret;
-
-    ret = meta_tls_to_log(&tls, NULL, 256);
 
     assert_int_equal(ret, -DPI_EINVAL);
 }
@@ -146,10 +127,10 @@ static void test_cipher_name_unknown(void **state)
 static void test_extract_empty_flow(void **state)
 {
     struct ndpi_flow_struct flow = {0};
-    struct dpi_meta_tls tls;
+    meta_tls_state_t tls;
     int ret;
 
-    ret = meta_tls_extract(&flow, &tls);
+    ret = meta_tls_extract(&flow, &tls, NULL);
 
     assert_int_equal(ret, DPI_SUCCESS);
     assert_int_equal(tls.tls_version, 0);
@@ -177,8 +158,6 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_has_data_null, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_to_json_null_tls, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_to_json_null_buf, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_to_log_null_tls, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_to_log_null_buf, test_setup, test_teardown),
 
         /* Version string tests */
         cmocka_unit_test_setup_teardown(test_version_str_valid, test_setup, test_teardown),

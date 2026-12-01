@@ -420,3 +420,86 @@ void dpdk_port_print_info(struct dpdk_port_ctx *ctx)
     LOG_INFO("  TX queues: %u", ctx->nb_tx_queues);
     LOG_INFO("  Socket: %d", (int)rte_eth_dev_socket_id(ctx->port_id));
 }
+
+/* ============================================================================
+ * RSS Configuration
+ * ============================================================================ */
+
+int dpdk_port_setup_rss_reta(struct dpdk_port_ctx *ctx, uint32_t num_queues)
+{
+    struct rte_eth_rss_reta_entry64 reta_conf[RTE_ETH_RETA_GROUP_SIZE] = {0};
+    uint32_t i;
+    uint32_t reta_size;
+    int ret;
+
+    if (ctx == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    if (num_queues == 0 || num_queues > ctx->nb_rx_queues) {
+        LOG_ERROR("Invalid num_queues: %u (nb_rx_queues: %u)",
+                  num_queues, ctx->nb_rx_queues);
+        return -DPI_EINVAL;
+    }
+
+    /* Get RETA size from device */
+    struct rte_eth_dev_info dev_info;
+    ret = rte_eth_dev_info_get(ctx->port_id, &dev_info);
+    if (ret != 0) {
+        LOG_ERROR("Failed to get device info for port %u", ctx->port_id);
+        return -DPI_E_DPDK_PORT;
+    }
+
+    reta_size = RTE_MIN(dev_info.reta_size, RTE_ETH_RSS_RETA_SIZE_512);
+    if (reta_size == 0) {
+        LOG_WARN("RSS RETA not supported on port %u", ctx->port_id);
+        return DPI_SUCCESS;  /* Not an error, just not supported */
+    }
+
+    /* Initialize RETA configuration */
+    for (i = 0; i < RTE_ETH_RETA_GROUP_SIZE; i++) {
+        reta_conf[i].mask = ~0ULL;  /* All entries in this group */
+    }
+
+    /* Fill RETA with round-robin queue assignment */
+    for (i = 0; i < reta_size; i++) {
+        uint32_t group = i / RTE_ETH_RETA_GROUP_SIZE;
+        uint32_t entry = i % RTE_ETH_RETA_GROUP_SIZE;
+        reta_conf[group].reta[entry] = i % num_queues;
+    }
+
+    /* Update RETA */
+    ret = rte_eth_dev_rss_reta_update(ctx->port_id, reta_conf, reta_size);
+    if (ret != 0) {
+        LOG_ERROR("Failed to update RSS RETA: %s", rte_strerror(rte_errno));
+        return -DPI_E_DPDK_CONFIG;
+    }
+
+    LOG_INFO("Configured RSS RETA: %u entries distributed across %u queues",
+             reta_size, num_queues);
+
+    return DPI_SUCCESS;
+}
+
+int dpdk_port_get_rss_config(struct dpdk_port_ctx *ctx, uint64_t *rss_hf)
+{
+    struct rte_eth_rss_conf rss_conf;
+    int ret;
+
+    if (ctx == NULL || rss_hf == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    memset(&rss_conf, 0, sizeof(rss_conf));
+
+    ret = rte_eth_dev_rss_hash_conf_get(ctx->port_id, &rss_conf);
+    if (ret != 0) {
+        LOG_WARN("Failed to get RSS config: %s", rte_strerror(rte_errno));
+        *rss_hf = 0;
+        return -DPI_E_DPDK_PORT;
+    }
+
+    *rss_hf = rss_conf.rss_hf;
+
+    return DPI_SUCCESS;
+}

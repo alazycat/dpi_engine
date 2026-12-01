@@ -8,241 +8,111 @@
 #include <string.h>
 
 #include <ndpi/ndpi_api.h>
+#include <ndpi/ndpi_protocol_ids.h>
 
 #include "meta_tls.h"
 #include "../common/log.h"
 #include "../common/utils.h"
 
 /* ============================================================================
- * TLS Version Strings
+ * Handler Interface Implementation
  * ============================================================================ */
 
-static const char *tls_version_strings[] = {
-    [0x00] = "SSL 3.0",
-    [0x01] = "TLS 1.0",
-    [0x02] = "TLS 1.1",
-    [0x03] = "TLS 1.2",
-    [0x04] = "TLS 1.3",
-};
-
-/* ============================================================================
- * Common Cipher Suite Names (partial list)
- * ============================================================================ */
-
-static const struct cipher_suite_entry {
-    uint16_t id;
-    const char *name;
-} cipher_suite_table[] = {
-    /* TLS 1.2 cipher suites */
-    {0x002F, "TLS_RSA_WITH_AES_128_CBC_SHA"},
-    {0x0035, "TLS_RSA_WITH_AES_256_CBC_SHA"},
-    {0x003C, "TLS_RSA_WITH_AES_128_CBC_SHA256"},
-    {0x003D, "TLS_RSA_WITH_AES_256_CBC_SHA256"},
-    {0x002C, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"},
-    {0x002D, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA"},
-    {0xC013, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"},
-    {0xC014, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA"},
-    {0xC027, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"},
-    {0xC028, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384"},
-    {0xC02F, "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
-    {0xC030, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
-    {0xC02B, "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"},
-    {0xC02C, "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"},
-    {0xC023, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256"},
-    {0xC024, "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384"},
-    /* TLS 1.3 cipher suites */
-    {0x1301, "TLS_AES_128_GCM_SHA256"},
-    {0x1302, "TLS_AES_256_GCM_SHA384"},
-    {0x1303, "TLS_CHACHA20_POLY1305_SHA256"},
-};
-
-/* ============================================================================
- * Internal Functions
- * ============================================================================ */
-
-/**
- * @brief Safe string copy with length check
- */
-static void safe_strcpy(char *dest, const char *src, size_t dest_size)
+int meta_tls_extract(struct ndpi_flow_struct *ndpi_flow, void *output, void *state)
 {
-    if (src == NULL || dest == NULL || dest_size == 0) {
-        return;
-    }
+    meta_tls_state_t *tls = (meta_tls_state_t *)output;
+    (void)state;
 
-    size_t src_len = strlen(src);
-    if (src_len >= dest_size) {
-        src_len = dest_size - 1;
-    }
+    if (ndpi_flow == NULL || tls == NULL) return -DPI_EINVAL;
+    memset(tls, 0, sizeof(meta_tls_state_t));
 
-    memcpy(dest, src, src_len);
-    dest[src_len] = '\0';
-}
-
-/**
- * @brief Escape JSON string (basic implementation)
- */
-static int json_escape(const char *src, char *dest, size_t dest_size)
-{
-    size_t i, j;
-
-    if (src == NULL || dest == NULL || dest_size == 0) {
-        return 0;
-    }
-
-    for (i = 0, j = 0; src[i] != '\0' && j < dest_size - 1; i++) {
-        char c = src[i];
-        if (c == '"' || c == '\\') {
-            if (j + 1 < dest_size - 1) {
-                dest[j++] = '\\';
-                dest[j++] = c;
-            }
-        } else if (c >= 32 && c < 127) {
-            dest[j++] = c;
-        }
-    }
-    dest[j] = '\0';
-
-    return (int)j;
-}
-
-/* ============================================================================
- * Public Functions
- * ============================================================================ */
-
-int meta_tls_extract(struct ndpi_flow_struct *ndpi_flow,
-                      struct dpi_meta_tls *tls)
-{
-    if (ndpi_flow == NULL || tls == NULL) {
-        return -DPI_EINVAL;
-    }
-
-    memset(tls, 0, sizeof(struct dpi_meta_tls));
-
-    /* Extract TLS fields from nDPI 5.0 API */
-
-    /* SNI from host_server_name */
     if (ndpi_flow->host_server_name[0] != '\0') {
-        safe_strcpy(tls->sni, ndpi_flow->host_server_name, sizeof(tls->sni));
+        dpi_strlcpy(tls->sni, ndpi_flow->host_server_name, sizeof(tls->sni));
     }
 
-    /* TLS version from protos.tls_quic */
     if (ndpi_flow->protos.tls_quic.ssl_version != 0) {
-        /* ssl_version format: major << 8 | minor, we store minor as version */
         tls->tls_version = ndpi_flow->protos.tls_quic.ssl_version & 0xFF;
     }
 
-    /* Cipher suite */
     tls->cipher_suite = ndpi_flow->protos.tls_quic.server_cipher;
 
-    /* Certificate issuer/subject if available */
     if (ndpi_flow->protos.tls_quic.issuerDN != NULL) {
-        safe_strcpy(tls->issuer, ndpi_flow->protos.tls_quic.issuerDN,
-                    sizeof(tls->issuer));
+        dpi_strlcpy(tls->issuer, ndpi_flow->protos.tls_quic.issuerDN, sizeof(tls->issuer));
     }
 
     if (ndpi_flow->protos.tls_quic.subjectDN != NULL) {
-        safe_strcpy(tls->subject, ndpi_flow->protos.tls_quic.subjectDN,
-                    sizeof(tls->subject));
+        dpi_strlcpy(tls->subject, ndpi_flow->protos.tls_quic.subjectDN, sizeof(tls->subject));
     }
-
-    /* NotBefore/NotAfter timestamps for certificate validity */
-    if (ndpi_flow->protos.tls_quic.notBefore > 0) {
-        /* Certificate is valid */
-        tls->validation = 1;
-    }
-
-    LOG_DEBUG("TLS extracted: SNI=%s, version=%s, cipher=%u",
-              tls->sni,
-              meta_tls_version_str(tls->tls_version),
-              tls->cipher_suite);
 
     return DPI_SUCCESS;
 }
 
+int meta_tls_to_json(const void *meta, char *buf, size_t size)
+{
+    const meta_tls_state_t *tls = (const meta_tls_state_t *)meta;
+    char sni_esc[512], issuer_esc[512], subject_esc[512];
+    int n;
+
+    if (tls == NULL || buf == NULL || size == 0) return -DPI_EINVAL;
+
+    dpi_json_escape(tls->sni, sni_esc, sizeof(sni_esc));
+    dpi_json_escape(tls->issuer, issuer_esc, sizeof(issuer_esc));
+    dpi_json_escape(tls->subject, subject_esc, sizeof(subject_esc));
+
+    n = snprintf(buf, size,
+                 "{\"type\":\"TLS\",\"sni\":\"%s\",\"tls_version\":%u,"
+                 "\"cipher_suite\":%u,\"issuer\":\"%s\",\"subject\":\"%s\"}",
+                 sni_esc, tls->tls_version, tls->cipher_suite, issuer_esc, subject_esc);
+
+    return n;
+}
+
 bool meta_tls_has_data(const struct ndpi_flow_struct *ndpi_flow)
 {
-    if (ndpi_flow == NULL) {
-        return false;
-    }
-
-    /* Check if any TLS field is populated */
-    return (ndpi_flow->host_server_name[0] != '\0' ||
-            ndpi_flow->protos.tls_quic.ssl_version != 0 ||
-            ndpi_flow->protos.tls_quic.server_cipher != 0 ||
-            ndpi_flow->protos.tls_quic.issuerDN != NULL ||
-            ndpi_flow->protos.tls_quic.subjectDN != NULL);
+    if (ndpi_flow == NULL) return false;
+    return (ndpi_flow->host_server_name[0] != '\0');
 }
 
 const char *meta_tls_version_str(uint8_t version)
 {
-    if (version <= 0x04) {
-        return tls_version_strings[version];
-    }
+    static const char *versions[] = {"SSL 3.0", "TLS 1.0", "TLS 1.1", "TLS 1.2", "TLS 1.3"};
+    if (version < sizeof(versions) / sizeof(versions[0])) return versions[version];
     return "UNKNOWN";
 }
 
 const char *meta_tls_cipher_name(uint16_t cipher_suite)
 {
-    size_t i;
+    /* TLS 1.3 ciphers */
+    if (cipher_suite == 0x1301) return "TLS_AES_128_GCM_SHA256";
+    if (cipher_suite == 0x1302) return "TLS_AES_256_GCM_SHA384";
+    if (cipher_suite == 0x1303) return "TLS_CHACHA20_POLY1305_SHA256";
 
-    for (i = 0; i < ARRAY_SIZE(cipher_suite_table); i++) {
-        if (cipher_suite_table[i].id == cipher_suite) {
-            return cipher_suite_table[i].name;
-        }
-    }
+    /* TLS 1.2 ciphers */
+    if (cipher_suite == 0x002F) return "TLS_RSA_WITH_AES_128_CBC_SHA";
+    if (cipher_suite == 0x0035) return "TLS_RSA_WITH_AES_256_CBC_SHA";
+    if (cipher_suite == 0xC02F) return "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256";
+    if (cipher_suite == 0xC030) return "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384";
+    if (cipher_suite == 0xC02B) return "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256";
+    if (cipher_suite == 0xC02C) return "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384";
 
     return "UNKNOWN";
 }
 
-int meta_tls_to_json(const struct dpi_meta_tls *tls, char *buf, size_t size)
+/* ============================================================================
+ * Handler Registration
+ * ============================================================================ */
+
+static const metadata_handler_t tls_handler = {
+    .protocol_id = NDPI_PROTOCOL_TLS,
+    .metadata_type = META_TYPE_TLS,
+    .name = "TLS",
+    .state_size = 0,
+    .process_packet = NULL,
+    .extract = meta_tls_extract,
+    .to_json = meta_tls_to_json,
+};
+
+const metadata_handler_t *meta_tls_get_handler(void)
 {
-    char sni_esc[512], issuer_esc[256], subject_esc[256];
-    int n;
-
-    if (tls == NULL || buf == NULL || size == 0) {
-        return -DPI_EINVAL;
-    }
-
-    json_escape(tls->sni, sni_esc, sizeof(sni_esc));
-    json_escape(tls->issuer, issuer_esc, sizeof(issuer_esc));
-    json_escape(tls->subject, subject_esc, sizeof(subject_esc));
-
-    n = snprintf(buf, size,
-                 "{\"type\":\"TLS\",\"timestamp\":%lu,"
-                 "\"sni\":\"%s\",\"tls_version\":\"%s\","
-                 "\"cipher_suite\":%u,\"cipher_name\":\"%s\","
-                 "\"issuer\":\"%s\",\"subject\":\"%s\",\"validation\":%u}",
-                 tls->hdr.timestamp,
-                 sni_esc,
-                 meta_tls_version_str(tls->tls_version),
-                 tls->cipher_suite,
-                 meta_tls_cipher_name(tls->cipher_suite),
-                 issuer_esc,
-                 subject_esc,
-                 tls->validation);
-
-    return n;
-}
-
-int meta_tls_to_log(const struct dpi_meta_tls *tls, char *buf, size_t size)
-{
-    char ts_buf[32];
-    int n;
-
-    if (tls == NULL || buf == NULL || size == 0) {
-        return -DPI_EINVAL;
-    }
-
-    dpi_time_format(tls->hdr.timestamp, ts_buf, sizeof(ts_buf));
-
-    n = snprintf(buf, size,
-                 "[%s] TLS SNI=%s version=%s cipher=%s(%u) valid=%u",
-                 ts_buf,
-                 tls->sni,
-                 meta_tls_version_str(tls->tls_version),
-                 meta_tls_cipher_name(tls->cipher_suite),
-                 tls->cipher_suite,
-                 tls->validation);
-
-    return n;
+    return &tls_handler;
 }

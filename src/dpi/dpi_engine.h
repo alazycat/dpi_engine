@@ -14,7 +14,6 @@
 #include <rte_mbuf.h>
 #include <ndpi/ndpi_typedefs.h>
 
-#include "dpi_types.h"
 #include "dpi_errno.h"
 
 #ifdef __cplusplus
