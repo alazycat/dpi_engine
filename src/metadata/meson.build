@@ -14,4 +14,5 @@ metadata_sources = files(
   'meta_mysql.c',
   'meta_postgres.c',
   'meta_redis.c',
+  'meta_modbus.c',
 )

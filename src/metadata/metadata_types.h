@@ -39,6 +39,8 @@ typedef enum meta_type {
     META_TYPE_MYSQL,
     META_TYPE_POSTGRES,
     META_TYPE_REDIS,
+    META_TYPE_MODBUS,
+    META_TYPE_MQTT,
     META_TYPE_MAX,
 } meta_type_t;
 
@@ -413,6 +415,61 @@ typedef struct meta_redis_state {
 } meta_redis_state_t;
 
 /* ============================================================================
+ * Modbus Metadata
+ * ============================================================================ */
+
+/**
+ * @brief Modbus/TCP metadata state (incremental protocol)
+ *
+ * Tracks the most recently parsed MBAP frame plus per-direction frame
+ * counters. All numeric fields; no escaping needed in to_json.
+ */
+typedef struct meta_modbus_state {
+    /* Public fields */
+    uint16_t transaction_id;        /**< Most recent MBAP transaction ID */
+    uint8_t unit_id;                /**< Slave unit address */
+    uint8_t function_code;          /**< Most recent function code (low 7 bits on exception) */
+    uint16_t start_addr;            /**< Read/write start address */
+    uint16_t quantity;              /**< Quantity (register/coil count; value for fc 05/06) */
+    uint8_t is_request;             /**< Most recent frame was a client request */
+    uint8_t is_exception;           /**< Most recent response was a Modbus exception */
+    uint8_t exception_code;         /**< Modbus exception code (1-11) */
+    uint16_t request_count;         /**< Parsed request frames */
+    uint16_t response_count;        /**< Parsed response frames */
+
+    /* @internal Frame boundary state - do not use */
+    uint8_t parse_state;            /**< @internal Reserved */
+    uint16_t pending_len;           /**< @internal Partial frame buffer length */
+    uint16_t frame_need;            /**< @internal Total bytes needed for current frame (0 = awaiting MBAP header) */
+    uint8_t pending[300];           /**< @internal Partial frame buffer (MBAP 7 + PDU 253 + margin) */
+} meta_modbus_state_t;
+
+/* ============================================================================
+ * MQTT Metadata
+ * ============================================================================ */
+
+/**
+ * @brief MQTT metadata state (incremental protocol)
+ */
+typedef struct meta_mqtt_state {
+    /* Public fields */
+    char client_id[128];            /**< CONNECT client identifier */
+    char username[64];              /**< CONNECT username */
+    char topic[256];                /**< Most recent PUBLISH topic */
+    uint8_t message_type;           /**< Most recent packet type (1-14) */
+    uint8_t protocol_version;       /**< CONNECT protocol level (3=3.1, 4=3.1.1, 5=5.0) */
+    uint8_t qos;                    /**< Most recent PUBLISH QoS level */
+    uint8_t is_anonymous;           /**< CONNECT without username flag */
+    uint16_t publish_count;         /**< PUBLISH packets observed */
+
+    /* @internal Frame boundary state - do not use */
+    uint8_t parse_state;            /**< @internal Reserved */
+    uint16_t pending_len;           /**< @internal Partial frame buffer length */
+    uint16_t frame_need;            /**< @internal Total bytes needed for current frame (0 = awaiting fixed header) */
+    uint8_t pending[512];           /**< @internal Partial frame buffer (typical CONNECT/PUBLISH) */
+} meta_mqtt_state_t;
+
+/* ============================================================================
  * Metadata Result Union
  * ============================================================================ */
 
@@ -435,6 +492,8 @@ typedef struct metadata_result {
         meta_mysql_state_t mysql;
         meta_postgres_state_t postgres;
         meta_redis_state_t redis;
+        meta_modbus_state_t modbus;
+        meta_mqtt_state_t mqtt;
     } data;
 } metadata_result_t;
 
