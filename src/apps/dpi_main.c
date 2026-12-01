@@ -227,35 +227,9 @@ static int worker_loop(void *arg)
     return 0;
 }
 
-/* File restore thread (runs on dedicated core) */
-static int file_restore_loop(void *arg)
-{
-    struct ipc_multi_ctx *ipc_ctx = (struct ipc_multi_ctx *)arg;
-    struct ipc_msg_header *msg;
-    uint32_t num_msgs;
-    uint32_t i;
-
-    LOG_INFO("File restore thread started on lcore %u", rte_lcore_id());
-
-    while (g_running) {
-        /* Poll all worker rings */
-        if (ipc_multi_ring_recv_any(ipc_ctx, msg, 0) == DPI_SUCCESS) {
-            /* Process file transfer message */
-            /* File restore logic would be here */
-            LOG_DEBUG("File restore: received message type=%s",
-                      ipc_msg_type_name(msg->type));
-        }
-
-        /* Small delay when no messages */
-        if (ipc_ring_empty(ipc_multi_ring_get_local(ipc_ctx))) {
-            usleep(1000);
-        }
-    }
-
-    LOG_INFO("File restore thread stopped");
-
-    return 0;
-}
+/* File restore messages are consumed exclusively by the secondary
+ * process (file_restore_main) which attaches to the same rings; the
+ * primary must not dequeue them. */
 
 int main(int argc, char **argv)
 {
@@ -472,6 +446,34 @@ int main(int argc, char **argv)
         worker_ctxs[i].file_detector = file_detector;
     }
 
+    /* Verify enough worker lcores are available for all RX queues */
+    {
+        uint32_t worker_lcores = 0;
+
+        RTE_LCORE_FOREACH_WORKER(lcore_id) {
+            worker_lcores++;
+        }
+
+        if (worker_lcores < g_app_config.num_workers) {
+            LOG_ERROR("Not enough worker lcores: %u available, %u required "
+                      "for RX queues (check EAL -l argument)",
+                      worker_lcores, g_app_config.num_workers);
+            free(worker_ctxs);
+            dpdk_port_stop(port_ctx);
+            dpdk_port_close(port_ctx);
+            if (ipc_ctx) ipc_multi_ring_cleanup(ipc_ctx);
+            flow_table_destroy(flow_table);
+            dpi_engine_cleanup(dpi_ctx);
+            config_cleanup();
+            log_cleanup();
+            dpdk_eal_cleanup();
+            return 1;
+        }
+
+        LOG_INFO("Launching %u workers on %u available lcores",
+                 g_app_config.num_workers, worker_lcores);
+    }
+
     /* Launch worker threads on available lcores */
     i = 0;
     RTE_LCORE_FOREACH_WORKER(lcore_id) {
@@ -482,14 +484,10 @@ int main(int argc, char **argv)
         i++;
     }
 
-    /* Run file restore on main lcore if available */
-    if (ipc_ctx != NULL) {
-        file_restore_loop(ipc_ctx);
-    } else {
-        /* Wait for signal if no file restore */
-        while (g_running) {
-            sleep(1);
-        }
+    /* Workers drain their RX queues; file restore messages are left for
+     * the secondary process. The main lcore just waits for a signal. */
+    while (g_running) {
+        sleep(1);
     }
 
     /* Wait for all workers to complete */
