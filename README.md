@@ -258,7 +258,7 @@ dpi_engine/
 │   │   ├── metadata_output.c/h  # 结构化 JSONL 输出（per-worker 独立文件）
 │   │   ├── metadata_types.h   # 元数据类型
 │   │   ├── metadata_state.h   # 解析器内部状态
-│   │   └── meta_*.c/h         # 各协议提取器（http/tls/dns/smtp/ftp/ssh/mysql/postgres/redis）
+│   │   └── meta_*.c/h         # 各协议提取器（http/tls/dns/smtp/ftp/ssh/mysql/postgres/redis/modbus/mqtt）
 │   │
 │   ├── filexfer/              # 文件传输检测（协议无关）
 │   │   ├── file_detector.c/h  # 传输生命周期管理

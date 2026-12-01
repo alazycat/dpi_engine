@@ -97,7 +97,7 @@ dpi_engine/
 │   │   ├── metadata_output.c/h    # 结构化 JSONL 输出（per-worker 独立文件）
 │   │   ├── metadata_types.h       # 元数据类型
 │   │   ├── metadata_state.h       # 解析器内部状态
-│   │   └── meta_*.c/h             # 各协议提取器（http/tls/dns/smtp/ftp/ssh/mysql/postgres/redis）
+│   │   └── meta_*.c/h             # 各协议提取器（http/tls/dns/smtp/ftp/ssh/mysql/postgres/redis/modbus/mqtt）
 │   │
 │   ├── filexfer/                  # 文件传输检测（协议无关）
 │   │   ├── file_detector.c/h      # 传输生命周期管理
@@ -933,9 +933,9 @@ typedef enum fr_result {
 ### 11.2 单元测试覆盖
 
 ```
-当前测试状态：27/27 测试组通过（meson test，WSL，2026-12-01）
+当前测试状态：29/29 测试组通过（meson test，WSL，2026-12-01）
 
-测试模块（27 组，注册于 tests/meson.build）：
+测试模块（29 组，注册于 tests/meson.build）：
 ├── test_utils             ✅
 ├── test_hash              ✅
 ├── test_log               ✅
@@ -947,8 +947,8 @@ typedef enum fr_result {
 ├── test_metadata_output   ✅
 ├── test_dpi_engine        ✅（ASan 下 test_get_protocol_category_unknown
 │                             存量段错误，系 nDPI 5.0 未知协议 ID 越界，非本仓库缺陷）
-├── test_dpi_flow          ✅
-├── test_dpdk_mbuf         ✅
+├── test_dpi_flow          ✅（含分片注入、元数据接线、双向同流端到端用例）
+├── test_dpdk_mbuf         ✅（flow key 方向归一化用例）
 ├── test_dpdk_reasm        ✅
 ├── test_meta_http         ✅
 ├── test_meta_tls          ✅
@@ -959,6 +959,8 @@ typedef enum fr_result {
 ├── test_meta_mysql        ✅
 ├── test_meta_postgres     ✅
 ├── test_meta_redis        ✅
+├── test_meta_modbus       ✅（MBAP 增量解析：跨包拆帧/异常/滑窗重同步）
+├── test_meta_mqtt         ✅（varint 状态机：CONNECT/PUBLISH/超限帧丢弃）
 ├── test_fr_stream         ✅
 ├── test_file_magic        ✅
 ├── test_file_detector     ✅

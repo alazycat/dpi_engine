@@ -43,6 +43,8 @@
 | MySQL | `meta_mysql.c` | username, database, server_version, query, connection_id |
 | PostgreSQL | `meta_postgres.c` | username, database, server_version, query, backend_pid, auth_success |
 | Redis | `meta_redis.c` | command, key, db_index, op_type, is_dangerous |
+| Modbus | `meta_modbus.c` | transaction_id, unit_id, function_code+name, start_addr, quantity, is_request, is_exception, exception_code, request/response_count |
+| MQTT | `meta_mqtt.c` | message_type, protocol_version, client_id, username, is_anonymous, topic, qos, publish_count |
 
 ### 1.2 现有架构
 
@@ -60,7 +62,9 @@ src/metadata/
 ├── meta_ssh.c/h            # SSH提取
 ├── meta_mysql.c/h          # MySQL提取
 ├── meta_postgres.c/h       # PostgreSQL提取
-└── meta_redis.c/h          # Redis提取
+├── meta_redis.c/h          # Redis提取
+├── meta_modbus.c/h         # Modbus/TCP提取（增量MBAP解析）
+└── meta_mqtt.c/h           # MQTT提取（增量报文解析）
 ```
 
 数据面接线：nDPI 检测成功 → `metadata_handler` 挂接 per-flow handler →

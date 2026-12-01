@@ -4,9 +4,9 @@
 
 | 项目 | 内容 |
 |------|------|
-| 版本 | 1.6 |
+| 版本 | 1.7 |
 | 日期 | 2026-12-01 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节） |
 
 ---
 
@@ -162,6 +162,35 @@ WSL 全量 27/27 测试组回归确认无影响。
 
 阶段 5 后遗留候选（承接阶段 4）：Modbus/MQTT 协议扩展、fr 完成状态
 结构化输出（`fr_file_get_md5` API 已就绪未接）、元数据输出文件轮转。
+
+### 1.8 阶段 6「Modbus/MQTT + 元数据基础设施修复」完成记录（2026-12-01）
+
+遗留项处理，范围经确认（meta_state 修复为硬前置 + 精简字段集；
+redis/mysql 断链仅记录另案）。5 个提交：
+
+| 提交 | 内容 |
+|------|------|
+| `5ccb0bb` | **meta_state 恒 NULL（阶段 1 以来）**：dpi_flow_shard.c 流创建时调 `metadata_state_alloc(NULL)` 恒返回 NULL -> 增量协议（SMTP/FTP/SSH）的 process_packet 喂包条件从未成立，增量解析从未工作。改为检测挂接 handler 时按 state_size 分配（新增 flow_entry_attach_metadata 助手）；SSH banner 注入回归用例 |
+| `efb0822` | meta_modbus：MBAP 增量状态机（7 字节定长头定帧、残帧跨包拼接、坏 protocol_id/越界 len 逐字节滑窗丢弃重同步）；精简字段（事务 ID/从站/功能码+名称/起始地址/数量 fc05/06 存写入值/方向/异常码+名称/计数）；8 用例 |
+| `a4bd51d` | meta_mqtt：固定头 type/flags + 剩余长度 varint 状态机，CONNECT（client_id/username/协议版本/is_anonymous，含 will/password 按规范顺序跳过）/PUBLISH（topic/qos/计数）；超限帧（>512B）整帧丢弃。开发中发现并修正：CONNECT 变头 keepalive 未跳过导致 client_id 解析错位；剩余长度为 0 的帧（PINGREQ）缺立即完整性检查；10 用例 |
+| `a111ad0` + `a31764e` | **flow key 方向归一化（端到端用例暴露的存量缺陷）**：key 无方向归一化 -> 反向响应包新建镜像流（nDPI c/s 颠倒、响应当请求喂）。新增 dpi_flow_key_normalize（地址字典序+端口平手）；init_src 方向判定改用真实包源（legacy 改 dpi_mbuf_parse 直调、分片路径改 rr 真实源）；meta_modbus 地址/数量仅请求帧解码、extract 等响应帧完成。新增双向同流与 Modbus 端到端注入用例 |
+
+历史遗留判断更正：nDPI 5.0 原生 MODBUS(44)/MQTT(222) 且有
+dissector（502/1883），**无需自定义检测器注册**（此前文档描述有误）。
+
+新发现的历史断链（本阶段仅记录，另案处理）：meta_redis 分发死链
+（handler 注册 PROTO_CUSTOM_REDIS=1002，数据面 protocol_id 来自
+nDPI 检测永不为 1002；nDPI 5.0 无 REDIS 协议 ID；parse_command
+无任何数据面调用者）；meta_mysql/meta_postgres extract 只读
+host_server_name（nDPI 数据库 dissector 不填该字段）输出基本恒空。
+
+验证：WSL 全量 **29/29** 测试组绿（27 + test_meta_modbus/
+test_meta_mqtt 两组新增，test_dpi_flow 23 用例）；ASan 复核
+dpi_flow/dpdk_mbuf/dpdk_reasm/meta_modbus/meta_mqtt 5 组无告警。
+
+阶段 6 后遗留候选：fr 完成状态结构化输出（`fr_file_get_md5` API
+已就绪未接）、元数据输出文件轮转、redis/mysql 元数据修复（新，
+见上文断链记录）。
 
 ---
 
