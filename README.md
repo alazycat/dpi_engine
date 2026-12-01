@@ -79,7 +79,7 @@ sudo apt-get install -y libcmocka-dev
 
 ```bash
 # 克隆项目
-git clone https://github.com/yourorg/dpi_engine.git
+git clone https://github.com/alazycat/dpi_engine.git
 cd dpi_engine
 
 # 配置构建目录
@@ -361,5 +361,5 @@ dmesg | grep -i iommu
 
 ## 联系方式
 
-- Issues: [GitHub Issues](https://github.com/yourorg/dpi_engine/issues)
-- Email: your.email@example.com
+- Issues: [GitHub Issues](https://github.com/alazycat/dpi_engine/issues)
+- GitHub: [@alazycat](https://github.com/alazycat)
