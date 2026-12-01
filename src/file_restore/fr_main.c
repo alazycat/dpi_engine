@@ -539,7 +539,12 @@ void fr_process_cleanup(fr_process_ctx_t *ctx)
 int fr_process_step(fr_process_ctx_t *ctx, uint32_t timeout_ms)
 {
     struct fr_internal_ctx *internal;
-    struct ipc_msg msg;
+    /* FILE_DATA messages carry up to ~32KB of payload: receiving into a
+     * stack-allocated struct ipc_msg would overflow it. The wire layout
+     * is the packed message itself, so receive into a flat buffer and
+     * cast per message type. */
+    static uint8_t recv_buf[DPI_IPC_MAX_MSG_SIZE];
+    struct ipc_msg_header *hdr = (struct ipc_msg_header *)recv_buf;
     int ret;
     time_t now;
 
@@ -550,33 +555,33 @@ int fr_process_step(fr_process_ctx_t *ctx, uint32_t timeout_ms)
     internal = (struct fr_internal_ctx *)ctx->files_table;
 
     /* Check for messages from primary */
-    ret = ipc_ring_recv(internal->ipc, &msg.hdr, timeout_ms);
+    ret = ipc_ring_recv(internal->ipc, hdr, timeout_ms);
 
     if (ret == DPI_SUCCESS) {
         /* Process message based on type */
-        switch (msg.hdr.type) {
+        switch (hdr->type) {
         case IPC_MSG_FILE_START:
-            handle_file_start(internal, &msg.payload.file_start);
+            handle_file_start(internal, (struct ipc_msg_file_start *)recv_buf);
             break;
 
         case IPC_MSG_FILE_DATA:
-            handle_file_data(internal, &msg.payload.file_data);
+            handle_file_data(internal, (struct ipc_msg_file_data *)recv_buf);
             break;
 
         case IPC_MSG_FILE_END:
-            handle_file_end(internal, &msg.payload.file_end);
+            handle_file_end(internal, (struct ipc_msg_file_end *)recv_buf);
             break;
 
         case IPC_MSG_FLOW_EXPIRE:
-            handle_flow_expire(internal, &msg.payload.flow_expire);
+            handle_flow_expire(internal, (struct ipc_msg_flow_expire *)recv_buf);
             break;
 
         case IPC_MSG_ERROR:
-            handle_error(internal, &msg.payload.error);
+            handle_error(internal, (struct ipc_msg_error *)recv_buf);
             break;
 
         default:
-            LOG_WARN("Unknown message type: %u", msg.hdr.type);
+            LOG_WARN("Unknown message type: %u", hdr->type);
             break;
         }
     }

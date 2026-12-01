@@ -34,6 +34,7 @@ struct ipc_ctx {
     struct rte_mempool *msg_pool;   /**< Shared message pool */
     uint32_t worker_id;             /**< Worker ID */
     bool is_primary;                /**< Primary process flag */
+    struct ipc_multi_ctx *parent;   /**< Owning multi context (pool access) */
 };
 
 /**
@@ -55,8 +56,11 @@ struct ipc_multi_ctx {
  * ============================================================================ */
 
 #define DEFAULT_RING_SIZE       4096
-#define MSG_POOL_CACHE_SIZE     256
-#define MSG_POOL_SIZE           (IPC_MAX_WORKERS * DEFAULT_RING_SIZE)
+/* Pool objects are DPI_IPC_MAX_MSG_SIZE (64KB) each. Keep the pool
+ * bounded (16 * 256 * 64KB = 256MB worst case) and rely on send-side
+ * timeouts for backpressure when the file restore process falls behind. */
+#define MSG_POOL_CACHE_SIZE     0  /* No per-lcore caches: safe across processes */
+#define MSG_POOL_SIZE           (IPC_MAX_WORKERS * 256)
 
 /* ============================================================================
  * Internal Helpers
@@ -170,7 +174,9 @@ int ipc_multi_ring_init_primary(const ipc_ring_config_t *config,
     ipc->num_workers = config->num_workers;
     ipc->msg_id_counter = 1;
 
-    /* Create shared message pool */
+    /* Create shared message pool. No SP/SC flags: multiple worker lcores
+     * allocate concurrently, and no caches: primary and secondary must
+     * not share per-lcore cache state. */
     snprintf(name, sizeof(name), "dpi_ipc_msg_pool");
     ipc->msg_pool = rte_mempool_create(name,
                                         MSG_POOL_SIZE,
@@ -182,7 +188,7 @@ int ipc_multi_ring_init_primary(const ipc_ring_config_t *config,
                                         NULL,
                                         NULL,
                                         socket_id,
-                                        MEMPOOL_F_SP_PUT | MEMPOOL_F_SC_GET);
+                                        0);
     if (ipc->msg_pool == NULL) {
         LOG_ERROR("Failed to create IPC message pool");
         rte_free(ipc);
@@ -213,6 +219,7 @@ int ipc_multi_ring_init_primary(const ipc_ring_config_t *config,
         ipc->worker_ctxs[i].msg_pool = ipc->msg_pool;
         ipc->worker_ctxs[i].worker_id = i;
         ipc->worker_ctxs[i].is_primary = true;
+        ipc->worker_ctxs[i].parent = ipc;
     }
 
     *ctx = ipc;
@@ -278,6 +285,7 @@ int ipc_multi_ring_init_secondary(const ipc_ring_config_t *config,
         ipc->worker_ctxs[i].msg_pool = ipc->msg_pool;
         ipc->worker_ctxs[i].worker_id = i;
         ipc->worker_ctxs[i].is_primary = false;
+        ipc->worker_ctxs[i].parent = ipc;
     }
 
     *ctx = ipc;
@@ -368,6 +376,7 @@ int ipc_multi_ring_recv_any(ipc_multi_ctx_t *ctx,
         if (ret == 0) {
             struct ipc_msg_header *src = (struct ipc_msg_header *)obj;
             memcpy(msg, src, src->length);
+            ipc_msg_free(ctx, src);
             return DPI_SUCCESS;
         }
     }
@@ -381,6 +390,7 @@ int ipc_multi_ring_recv_any(ipc_multi_ctx_t *ctx,
                 if (ret == 0) {
                     struct ipc_msg_header *src = (struct ipc_msg_header *)obj;
                     memcpy(msg, src, src->length);
+                    ipc_msg_free(ctx, src);
                     return DPI_SUCCESS;
                 }
             }
@@ -396,6 +406,8 @@ uint32_t ipc_multi_ring_recv_bulk(ipc_multi_ctx_t *ctx,
                                    struct ipc_msg_header **msgs,
                                    uint32_t max_count)
 {
+    /* Ownership note: dequeued pool objects are NOT freed here; the
+     * caller owns them and must release each one with ipc_msg_free(). */
     uint32_t i;
     uint32_t total = 0;
     uint32_t n;
@@ -422,18 +434,41 @@ uint32_t ipc_multi_ring_recv_bulk(ipc_multi_ctx_t *ctx,
 int ipc_ring_send(ipc_ctx_t *ctx, const struct ipc_msg_header *msg,
                    uint32_t timeout_ms)
 {
+    struct ipc_msg_header *copy;
     int ret;
 
     if (ctx == NULL || msg == NULL) {
         return -DPI_EINVAL;
     }
 
+    /* Sanity check before allocating a pool object for it */
+    if (msg->length == 0 || msg->length > DPI_IPC_MAX_MSG_SIZE) {
+        LOG_WARN("Invalid message length: %u", msg->length);
+        return -DPI_EINVAL;
+    }
+
+    if (ctx->msg_pool == NULL || ctx->parent == NULL) {
+        LOG_WARN("%s", "IPC context is not initialized for sending");
+        return -DPI_E_IPC_SEND;
+    }
+
+    /* The ring stores pool-object pointers. Copy the message into a
+     * pool object so callers may pass stack-allocated messages; the
+     * receiver frees the object after copying it out. */
     if (!wait_for_ring_space(ctx->ring, timeout_ms)) {
         return -DPI_E_IPC_TIMEOUT;
     }
 
-    ret = rte_ring_sp_enqueue(ctx->ring, (void *)msg);
+    if (rte_mempool_get(ctx->msg_pool, (void **)&copy) != 0) {
+        LOG_WARN("IPC message pool exhausted");
+        return -DPI_ENOMEM;
+    }
+
+    memcpy(copy, msg, msg->length);
+
+    ret = rte_ring_sp_enqueue(ctx->ring, copy);
     if (ret != 0) {
+        rte_mempool_put(ctx->msg_pool, copy);
         LOG_WARN("Failed to send message: ring full");
         return -DPI_E_IPC_SEND;
     }
@@ -447,8 +482,9 @@ int ipc_ring_send(ipc_ctx_t *ctx, const struct ipc_msg_header *msg,
 int ipc_ring_recv(ipc_ctx_t *ctx, struct ipc_msg_header *msg,
                    uint32_t timeout_ms)
 {
-    int ret;
+    struct ipc_msg_header *src;
     void *obj;
+    int ret;
 
     if (ctx == NULL || msg == NULL) {
         return -DPI_EINVAL;
@@ -463,7 +499,18 @@ int ipc_ring_recv(ipc_ctx_t *ctx, struct ipc_msg_header *msg,
         return -DPI_E_IPC_RECV;
     }
 
-    memcpy(msg, obj, ((struct ipc_msg_header *)obj)->length);
+    src = (struct ipc_msg_header *)obj;
+
+    if (src->length == 0 || src->length > DPI_IPC_MAX_MSG_SIZE) {
+        LOG_WARN("Received message with invalid length: %u", src->length);
+        ipc_msg_free(ctx->parent, src);
+        return -DPI_E_IPC_RECV;
+    }
+
+    memcpy(msg, src, src->length);
+
+    /* Release the pool object: ownership transfers to the caller's buffer */
+    ipc_msg_free(ctx->parent, src);
 
     LOG_DEBUG("Received message: type=%s, msg_id=%lu",
               ipc_msg_type_name(msg->type), msg->msg_id);

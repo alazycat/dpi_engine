@@ -149,9 +149,11 @@ uint32_t ipc_multi_ring_recv_bulk(ipc_multi_ctx_t *ctx,
 /**
  * @brief Send message (worker to file restore)
  *
- * Uses the local worker's ring (no cross-core contention).
+ * The message is copied into a pool object and the object pointer is
+ * enqueued, so callers may pass stack-allocated messages. The receiver
+ * frees the pool object after copying the message into its own buffer.
  *
- * @param ctx Single-ring context (from ipc_multi_ring_get_local)
+ * @param ctx Single-ring context (from ipc_multi_ring_get)
  * @param msg Message to send
  * @param timeout_ms Timeout in milliseconds (0 = no timeout)
  * @return DPI_SUCCESS on success, negative error code on failure
@@ -161,6 +163,10 @@ int ipc_ring_send(ipc_ctx_t *ctx, const struct ipc_msg_header *msg,
 
 /**
  * @brief Receive message from ring
+ *
+ * Copies the message into the caller's buffer (which must be able to
+ * hold up to DPI_IPC_MAX_MSG_SIZE bytes) and releases the pool object.
+ *
  * @param ctx Single-ring context
  * @param msg Output message buffer
  * @param timeout_ms Timeout in milliseconds
