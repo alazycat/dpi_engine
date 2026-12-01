@@ -17,6 +17,7 @@
 #include "dpi_flow_types.h"
 #include "dpi_errno.h"
 #include "metadata/metadata_handler.h"
+#include "dpi_flow.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -299,11 +300,16 @@ int flow_shard_delete(
  * @brief Check timeouts in shard
  * @param shard Shard pointer
  * @param now Current time
+ * @param cb Optional per-flow notification callback (called before destroy);
+ *        type flow_shard_timeout_cb_t is declared in dpi_flow.h
+ * @param user_data Passed to cb
  * @return Number of timed out flows
  */
 uint32_t flow_shard_check_timeouts(
     struct flow_table_shard *shard,
-    time_t now);
+    time_t now,
+    flow_shard_timeout_cb_t cb,
+    void *user_data);
 
 /**
  * @brief Get shard statistics

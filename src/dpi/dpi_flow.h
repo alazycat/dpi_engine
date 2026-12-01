@@ -21,6 +21,8 @@
 extern "C" {
 #endif
 
+struct dpi_flow_entry;
+
 /* ============================================================================
  * Flow Table Configuration
  * ============================================================================ */
@@ -141,14 +143,26 @@ int flow_table_process_packet(flow_table_t *table,
  * ============================================================================ */
 
 /**
+ * @brief Callback invoked for each flow about to be destroyed by timeout
+ * @param flow Flow entry being destroyed (still valid during the callback)
+ * @param user_data Caller-provided context
+ */
+typedef void (*flow_shard_timeout_cb_t)(struct dpi_flow_entry *flow,
+                                         void *user_data);
+
+/**
  * @brief Check flow timeouts in the given shard
  * @param table Flow table handle
  * @param shard_id Shard index (worker ID == RX queue ID)
  * @param now Current time
+ * @param cb Optional per-flow notification callback (called before destroy)
+ * @param user_data Passed to cb
  * @return Number of timed out flows
  */
 uint32_t flow_table_check_timeouts(flow_table_t *table,
-                                    uint32_t shard_id, time_t now);
+                                    uint32_t shard_id, time_t now,
+                                    flow_shard_timeout_cb_t cb,
+                                    void *user_data);
 
 /**
  * @brief Set flow timeout

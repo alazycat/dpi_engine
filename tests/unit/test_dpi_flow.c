@@ -286,7 +286,7 @@ static void test_check_timeouts_invalid_shard(void **state)
         return;
     }
 
-    timed_out = flow_table_check_timeouts(table, 99, time(NULL));
+    timed_out = flow_table_check_timeouts(table, 99, time(NULL), NULL, NULL);
 
     assert_int_equal(timed_out, 0);
 }
@@ -320,6 +320,22 @@ static uint16_t meta_build_eth(uint8_t *p)
     eth->ether_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
 
     return (uint16_t)sizeof(struct rte_ether_hdr);
+}
+
+static uint16_t meta_build_ipv4_proto(uint8_t *p, uint8_t proto,
+                                       uint16_t total_len)
+{
+    struct rte_ipv4_hdr *ip = (struct rte_ipv4_hdr *)p;
+
+    memset(p, 0, 20);
+    ip->version_ihl = 0x45;
+    ip->total_length = rte_cpu_to_be_16(total_len);
+    ip->time_to_live = 64;
+    ip->next_proto_id = proto;
+    ip->src_addr = inet_addr("10.0.0.1");
+    ip->dst_addr = inet_addr("10.0.0.2");
+
+    return 20;
 }
 
 static uint16_t meta_build_ipv4(uint8_t *p, uint16_t total_len)
@@ -446,6 +462,116 @@ static void test_flow_table_get_stats_null_params(void **state)
 }
 
 /* ============================================================================
+ * Timeout Callback Tests (B2: notify on flow expiry)
+ * ============================================================================ */
+
+static int g_timeout_cb_count = 0;
+static const void *g_timeout_cb_user = NULL;
+static uint64_t g_timeout_cb_last_flow_id = 0;
+
+static void fake_timeout_cb(struct dpi_flow_entry *flow, void *user_data)
+{
+    g_timeout_cb_count++;
+    g_timeout_cb_user = user_data;
+    g_timeout_cb_last_flow_id = flow->flow_id;
+}
+
+static uint16_t meta_build_tcp_flags_port(uint8_t *p, uint16_t sport,
+                                           uint8_t flags)
+{
+    struct rte_tcp_hdr *tcp = (struct rte_tcp_hdr *)p;
+
+    memset(p, 0, 20);
+    tcp->src_port = htons(sport);
+    tcp->dst_port = htons(80);
+    tcp->data_off = (5 << 4);
+    tcp->tcp_flags = flags;
+
+    return 20;
+}
+
+static uint16_t meta_build_tcp_flags(uint8_t *p, uint8_t flags)
+{
+    return meta_build_tcp_flags_port(p, 40000, flags);
+}
+
+static void test_timeout_callback_fires(void **state)
+{
+    flow_table_config_t config = {
+        .hash_size_per_shard = 1024,
+        .max_flows_per_shard = 100,
+        .num_shards = 1,
+        .timeout_tcp = 3600,
+        .timeout_udp = 3600,
+    };
+    flow_table_t *table;
+    struct meta_test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_flow_entry *flow_a = NULL;
+    struct dpi_flow_entry *flow_b = NULL;
+    struct flow_key key_b;
+    uint64_t flow_a_id;
+    uint32_t timed_out;
+    int dummy_user = 7;
+    uint16_t off = 0;
+    int ret;
+
+    assert_int_equal(test_ensure_eal(), 0);
+
+    table = flow_table_create(&config, NULL);
+    assert_non_null(table);
+
+    g_timeout_cb_count = 0;
+    g_timeout_cb_user = NULL;
+    g_timeout_cb_last_flow_id = 0;
+
+    /* Flow A: TCP SYN from port 40000, forced to expire in 1s */
+    mbuf = meta_make_mbuf(&pkt, sizeof(pkt.data));
+    off += meta_build_eth(pkt.data);
+    off += meta_build_ipv4_proto(pkt.data + off, IPPROTO_TCP, 40);
+    off += meta_build_tcp_flags_port(pkt.data + off, 40000, 0x02);
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = flow_table_process_packet(table, 0, mbuf, &flow_a);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_non_null(flow_a);
+    flow_a_id = flow_a->flow_id;
+
+    flow_set_timeout(flow_a, 1);
+
+    /* Flow B: TCP SYN from port 40001, long timeout, must survive */
+    mbuf = meta_make_mbuf(&pkt, sizeof(pkt.data));
+    off = 0;
+    off += meta_build_eth(pkt.data);
+    off += meta_build_ipv4_proto(pkt.data + off, IPPROTO_TCP, 40);
+    off += meta_build_tcp_flags_port(pkt.data + off, 40001, 0x02);
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = flow_table_process_packet(table, 0, mbuf, &flow_b);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_non_null(flow_b);
+    key_b = flow_b->key;
+
+    /* After flow A's forced expiry only flow A must be destroyed and
+     * reported through the callback. */
+    sleep(2);
+
+    timed_out = flow_table_check_timeouts(table, 0, time(NULL),
+                                           fake_timeout_cb, &dummy_user);
+    assert_int_equal(timed_out, 1);
+    assert_int_equal(g_timeout_cb_count, 1);
+    assert_ptr_equal(g_timeout_cb_user, &dummy_user);
+    assert_int_equal(g_timeout_cb_last_flow_id, flow_a_id);
+
+    /* Flow B must still be present */
+    assert_non_null(flow_table_find(table, &key_b, flow_key_hash(&key_b)));
+
+    flow_table_destroy(table);
+}
+
+/* ============================================================================
  * flow_is_expired Tests
  * ============================================================================ */
 
@@ -496,6 +622,9 @@ int main(void)
 
         /* metadata wiring tests */
         cmocka_unit_test(test_metadata_http_wiring),
+
+        /* timeout callback tests */
+        cmocka_unit_test(test_timeout_callback_fires),
 
         /* flow_table_clear tests */
         cmocka_unit_test(test_flow_table_clear_null),

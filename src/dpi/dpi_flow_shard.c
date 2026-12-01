@@ -359,16 +359,21 @@ struct dpi_flow_entry *flow_shard_find_or_create(
     entry->meta_handler = NULL;
     entry->meta_complete = 0;
 
-    /* Assign nDPI flow */
-    if (shard->ndpi_pool_used < shard->max_entries) {
-        entry->ndpi_flow = shard->ndpi_pool[shard->ndpi_pool_used++];
-    } else {
-        entry->ndpi_flow = dpi_flow_alloc((dpi_engine_ctx_t *)shard->dpi_ctx);
-    }
+    /* Assign nDPI flow (only when the shard has a DPI context; tables
+     * created without one track flows and timeouts but cannot detect) */
+    if (shard->dpi_ctx != NULL) {
+        if (shard->ndpi_pool_used < shard->max_entries) {
+            entry->ndpi_flow = shard->ndpi_pool[shard->ndpi_pool_used++];
+        } else {
+            entry->ndpi_flow = dpi_flow_alloc((dpi_engine_ctx_t *)shard->dpi_ctx);
+        }
 
-    if (entry->ndpi_flow == NULL) {
-        free_flow_entry(shard, position);
-        return NULL;
+        if (entry->ndpi_flow == NULL) {
+            free_flow_entry(shard, position);
+            return NULL;
+        }
+    } else {
+        entry->ndpi_flow = NULL;
     }
 
     /* Pre-allocate metadata state */
@@ -460,7 +465,8 @@ int flow_shard_delete(
  * Timeout Management
  * ============================================================================ */
 
-uint32_t flow_shard_check_timeouts(struct flow_table_shard *shard, time_t now)
+uint32_t flow_shard_check_timeouts(struct flow_table_shard *shard, time_t now,
+                                    flow_shard_timeout_cb_t cb, void *user_data)
 {
     uint32_t i;
     struct dpi_flow_entry *entry;
@@ -480,6 +486,12 @@ uint32_t flow_shard_check_timeouts(struct flow_table_shard *shard, time_t now)
         }
 
         if (entry->timeout_at <= now) {
+            /* Notify the caller while the entry is still intact so it
+             * can e.g. abort transfers and notify the restore process */
+            if (cb != NULL) {
+                cb(entry, user_data);
+            }
+
             /* Free metadata state */
             if (entry->meta_state != NULL) {
                 metadata_state_free(entry->meta_state);

@@ -50,6 +50,7 @@ static file_detector_ctx_t *g_default_detector = NULL;
 struct active_transfer {
     uint64_t file_id;
     uint64_t flow_id;
+    struct flow_key key;        /**< Flow 5-tuple for IPC messages */
     struct file_transfer_info info;
     uint8_t in_use;
     uint8_t magic_checked;              /**< Magic number already checked */
@@ -296,6 +297,7 @@ static struct active_transfer *find_transfer_by_flow(struct file_detector_ctx *c
  */
 static struct active_transfer *alloc_transfer(struct file_detector_ctx *ctx,
                                                uint64_t flow_id,
+                                               const struct flow_key *key,
                                                const file_protocol_handler_t *handler)
 {
     int slot;
@@ -312,6 +314,9 @@ static struct active_transfer *alloc_transfer(struct file_detector_ctx *ctx,
 
     entry->file_id = ctx->next_file_id++;
     entry->flow_id = flow_id;
+    if (key != NULL) {
+        entry->key = *key;
+    }
     entry->in_use = 1;
     entry->handler = handler;
 
@@ -372,7 +377,6 @@ static int send_file_start(struct file_detector_ctx *ctx,
                             struct active_transfer *transfer)
 {
     struct ipc_msg_file_start msg;
-    struct flow_key key = {0};  /* TODO: filled by caller (phase 1 step 7) */
     ipc_ctx_t *local_ring;
 
     /* Skip if no IPC context (unit testing mode) */
@@ -390,7 +394,7 @@ static int send_file_start(struct file_detector_ctx *ctx,
     ipc_msg_file_start_init(&msg,
                              ipc_next_msg_id(ctx->ipc),
                              transfer->flow_id,
-                             &key,
+                             &transfer->key,
                              transfer->info.filename,
                              transfer->info.content_type,
                              transfer->file_id);
@@ -744,7 +748,8 @@ int file_detector_check(file_detector_ctx_t *ctx,
 
                 if (transfer == NULL) {
                     /* Start new file transfer */
-                    transfer = alloc_transfer(ctx, flow->flow_id, handler);
+                    transfer = alloc_transfer(ctx, flow->flow_id,
+                                               &flow->key, handler);
                     if (transfer == NULL) {
                         return -DPI_ENOMEM;
                     }

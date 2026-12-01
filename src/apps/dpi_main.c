@@ -34,6 +34,7 @@
 #include "dpi/dpi_flow_shard.h"
 #include "filexfer/file_detector.h"
 #include "ipc/ipc_ring.h"
+#include "ipc/ipc_msg.h"
 #include "metadata/metadata_handler.h"
 
 /* Global state */
@@ -65,6 +66,32 @@ struct worker_context {
     struct ipc_multi_ctx *ipc_ctx;
     struct file_detector_ctx *file_detector;
 };
+
+/* Flow timeout callback: abort in-progress transfers and notify the
+ * file restore process so partial files can be finalized. The entry
+ * is still valid when this runs. */
+static void worker_on_flow_timeout(struct dpi_flow_entry *flow, void *user_data)
+{
+    struct worker_context *wctx = (struct worker_context *)user_data;
+    struct ipc_ctx *ring;
+    struct ipc_msg_flow_expire msg;
+
+    if (wctx->file_detector != NULL) {
+        file_detector_flow_end(wctx->file_detector, wctx->worker_id, flow);
+    }
+
+    if (wctx->ipc_ctx != NULL) {
+        ring = ipc_multi_ring_get(wctx->ipc_ctx, wctx->worker_id);
+        if (ring != NULL) {
+            ipc_msg_flow_expire_init(&msg, flow->flow_id, flow->flow_id,
+                                      &flow->key, 0);
+            if (ipc_ring_send(ring, &msg.hdr, 100) != DPI_SUCCESS) {
+                LOG_WARN("Failed to send flow expire: flow_id=%lu",
+                         (unsigned long)flow->flow_id);
+            }
+        }
+    }
+}
 
 /* Signal handler */
 static void signal_handler(int signum)
@@ -203,7 +230,9 @@ static int worker_loop(void *arg)
         if (now - last_cleanup > DPI_CLEANUP_INTERVAL * 1000) {
             uint32_t timed_out = flow_table_check_timeouts(ctx->flow_table,
                                                             ctx->worker_id,
-                                                            time(NULL));
+                                                            time(NULL),
+                                                            worker_on_flow_timeout,
+                                                            ctx);
             if (timed_out > 0) {
                 LOG_DEBUG("Worker %u: timed out %u flows",
                           ctx->worker_id, timed_out);

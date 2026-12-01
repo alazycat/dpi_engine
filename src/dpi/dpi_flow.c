@@ -34,9 +34,13 @@ flow_table_t *flow_table_create(const flow_table_config_t *config,
     struct sharded_flow_table *table;
     uint32_t i;
 
-    if (config == NULL || dpi_ctx == NULL) {
+    if (config == NULL) {
         return NULL;
     }
+
+    /* dpi_ctx may be NULL: the table still tracks flows and timeouts,
+     * only protocol detection is unavailable (dpi_process_packet is
+     * skipped for such tables). */
 
     if (config->num_shards == 0) {
         LOG_ERROR("Invalid num_shards: 0");
@@ -315,7 +319,7 @@ int flow_table_process_packet(flow_table_t *table,
     }
 
     /* Process with DPI engine if not yet detected */
-    if (!entry->protocol_detected) {
+    if (!entry->protocol_detected && table->dpi_ctx != NULL) {
         ret = dpi_process_packet(table->dpi_ctx, entry->ndpi_flow, mbuf, &result);
         if (ret == DPI_SUCCESS && result.detected) {
             entry->protocol_id = result.protocol_id;
@@ -358,7 +362,8 @@ int flow_table_process_packet(flow_table_t *table,
  * ============================================================================ */
 
 uint32_t flow_table_check_timeouts(flow_table_t *table,
-                                    uint32_t shard_id, time_t now)
+                                    uint32_t shard_id, time_t now,
+                                    flow_shard_timeout_cb_t cb, void *user_data)
 {
     struct flow_table_shard *shard;
 
@@ -367,7 +372,7 @@ uint32_t flow_table_check_timeouts(flow_table_t *table,
         return 0;
     }
 
-    return flow_shard_check_timeouts(shard, now);
+    return flow_shard_check_timeouts(shard, now, cb, user_data);
 }
 
 void flow_set_timeout(struct dpi_flow_entry *flow, uint32_t timeout_seconds)
