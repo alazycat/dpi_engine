@@ -7,9 +7,13 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <setjmp.h>
+#include <string.h>
+#include <netinet/in.h>
 #include <cmocka.h>
+#include <rte_byteorder.h>
 
 #include "dpi/dpi_engine.h"
+#include "dpdk/dpdk_mbuf.h"
 #include "dpi_errno.h"
 
 /* ============================================================================
@@ -155,6 +159,200 @@ static void test_process_packet_null_params(void **state)
 }
 
 /* ============================================================================
+ * dpi_process_packet Tests (synthetic mbufs, no EAL required)
+ * ============================================================================ */
+
+struct test_pkt {
+    struct rte_mbuf mbuf;
+    uint8_t data[512];
+};
+
+static struct rte_mbuf *make_mbuf(struct test_pkt *pkt, uint16_t captured_len)
+{
+    memset(pkt, 0, sizeof(*pkt));
+    pkt->mbuf.buf_addr = (char *)pkt->data;
+    pkt->mbuf.data_off = 0;
+    pkt->mbuf.data_len = captured_len;
+    pkt->mbuf.pkt_len = captured_len;
+    pkt->mbuf.nb_segs = 1;
+    return &pkt->mbuf;
+}
+
+static uint16_t build_eth(uint8_t *p, uint16_t ethertype)
+{
+    struct rte_ether_hdr *eth = (struct rte_ether_hdr *)p;
+
+    memset(p, 0, sizeof(struct rte_ether_hdr));
+    memset(eth->dst_addr.addr_bytes, 0x11, 6);
+    memset(eth->src_addr.addr_bytes, 0x22, 6);
+    eth->ether_type = rte_cpu_to_be_16(ethertype);
+
+    return (uint16_t)sizeof(struct rte_ether_hdr);
+}
+
+static uint16_t build_vlan(uint8_t *p, uint16_t vid, uint16_t inner_type)
+{
+    struct rte_vlan_hdr *vlan = (struct rte_vlan_hdr *)p;
+
+    vlan->vlan_tci = rte_cpu_to_be_16(vid);
+    vlan->eth_proto = rte_cpu_to_be_16(inner_type);
+
+    return (uint16_t)sizeof(struct rte_vlan_hdr);
+}
+
+static uint16_t build_ipv4(uint8_t *p, uint8_t proto, uint16_t total_len)
+{
+    struct rte_ipv4_hdr *ip = (struct rte_ipv4_hdr *)p;
+
+    memset(p, 0, 20);
+    ip->version_ihl = 0x45;
+    ip->total_length = rte_cpu_to_be_16(total_len);
+    ip->packet_id = rte_cpu_to_be_16(1);
+    ip->time_to_live = 64;
+    ip->next_proto_id = proto;
+    ip->src_addr = rte_cpu_to_be_32(0xC0A80001);
+    ip->dst_addr = rte_cpu_to_be_32(0xC0A80002);
+
+    return 20;
+}
+
+static uint16_t build_tcp(uint8_t *p, uint16_t sport, uint16_t dport)
+{
+    struct rte_tcp_hdr *tcp = (struct rte_tcp_hdr *)p;
+
+    memset(p, 0, 20);
+    tcp->src_port = rte_cpu_to_be_16(sport);
+    tcp->dst_port = rte_cpu_to_be_16(dport);
+    tcp->data_off = (5 << 4);
+    tcp->tcp_flags = 0x18;
+
+    return 20;
+}
+
+static void test_process_packet_ipv4_http(void **state)
+{
+    dpi_engine_ctx_t *ctx = (dpi_engine_ctx_t *)*state;
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct ndpi_flow_struct *flow;
+    dpi_proto_result_t result;
+    static const char req[] = "GET /test HTTP/1.1\r\nHost: www.example.com\r\n\r\n";
+    uint16_t off = 0;
+    int ret;
+
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV4);
+    off += build_ipv4(pkt.data + off, IPPROTO_TCP, 20 + 20 + sizeof(req) - 1);
+    off += build_tcp(pkt.data + off, 40000, 80);
+    memcpy(pkt.data + off, req, sizeof(req) - 1);
+    off += sizeof(req) - 1;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    flow = dpi_flow_alloc(ctx);
+    assert_non_null(flow);
+
+    ret = dpi_process_packet(ctx, flow, mbuf, &result);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(result.protocol_id, NDPI_PROTOCOL_HTTP);
+
+    dpi_flow_free(ctx, flow);
+}
+
+static void test_process_packet_vlan_ipv4_http(void **state)
+{
+    dpi_engine_ctx_t *ctx = (dpi_engine_ctx_t *)*state;
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct ndpi_flow_struct *flow;
+    dpi_proto_result_t result;
+    static const char req[] = "GET /vlan HTTP/1.1\r\nHost: www.example.com\r\n\r\n";
+    uint16_t off = 0;
+    int ret;
+
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_VLAN);
+    off += build_vlan(pkt.data + off, 10, RTE_ETHER_TYPE_IPV4);
+    off += build_ipv4(pkt.data + off, IPPROTO_TCP, 20 + 20 + sizeof(req) - 1);
+    off += build_tcp(pkt.data + off, 40001, 80);
+    memcpy(pkt.data + off, req, sizeof(req) - 1);
+    off += sizeof(req) - 1;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    flow = dpi_flow_alloc(ctx);
+    assert_non_null(flow);
+
+    /* VLAN-tagged packets must reach nDPI with the correct L4 payload */
+    ret = dpi_process_packet(ctx, flow, mbuf, &result);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(result.protocol_id, NDPI_PROTOCOL_HTTP);
+
+    dpi_flow_free(ctx, flow);
+}
+
+static void test_process_packet_malformed_lengths(void **state)
+{
+    dpi_engine_ctx_t *ctx = (dpi_engine_ctx_t *)*state;
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct ndpi_flow_struct *flow;
+    dpi_proto_result_t result;
+    uint16_t off = 0;
+    int ret;
+
+    /* IP total_length far beyond the captured data: must not crash or
+     * feed out-of-bounds lengths to nDPI. */
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV4);
+    off += build_ipv4(pkt.data + off, IPPROTO_TCP, 60000);
+    off += build_tcp(pkt.data + off, 1000, 2000);
+    memcpy(pkt.data + off, "short", 5);
+    off += 5;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    flow = dpi_flow_alloc(ctx);
+    assert_non_null(flow);
+
+    ret = dpi_process_packet(ctx, flow, mbuf, &result);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    /* No protocol detectable from 5 bytes of junk */
+    assert_int_equal(result.protocol_id, 0);
+
+    dpi_flow_free(ctx, flow);
+}
+
+static void test_process_packet_truncated_eth(void **state)
+{
+    dpi_engine_ctx_t *ctx = (dpi_engine_ctx_t *)*state;
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct ndpi_flow_struct *flow;
+    dpi_proto_result_t result;
+    int ret;
+
+    /* Shorter than an Ethernet header: rejected by the parser */
+    mbuf = make_mbuf(&pkt, 8);
+    memset(pkt.data, 0xAB, 8);
+
+    flow = dpi_flow_alloc(ctx);
+    assert_non_null(flow);
+
+    ret = dpi_process_packet(ctx, flow, mbuf, &result);
+
+    assert_int_equal(ret, -DPI_E_DPI_DETECT);
+
+    dpi_flow_free(ctx, flow);
+}
+
+/* ============================================================================
  * dpi_get_protocol_name Tests
  * ============================================================================ */
 
@@ -251,6 +449,10 @@ int main(void)
 
         /* dpi_process_packet tests */
         cmocka_unit_test_setup_teardown(test_process_packet_null_params, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_process_packet_ipv4_http, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_process_packet_vlan_ipv4_http, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_process_packet_malformed_lengths, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_process_packet_truncated_eth, test_setup, test_teardown),
 
         /* Protocol info tests */
         cmocka_unit_test_setup_teardown(test_get_protocol_name_known, test_setup, test_teardown),

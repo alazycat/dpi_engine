@@ -959,6 +959,39 @@ static void test_get_type_truncated_ipv4(void **state)
     assert_int_equal(type, DPI_PKT_UNKNOWN);
 }
 
+static void test_parse_ipv4_icmp_payload(void **state)
+{
+    struct test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_pkt_info info;
+    uint16_t off = 0;
+    int ret;
+
+    mbuf = make_mbuf(&pkt, sizeof(pkt.data));
+    off += build_eth(pkt.data, RTE_ETHER_TYPE_IPV4);
+    off += build_ipv4(pkt.data + off, IPPROTO_ICMP, 20 + 8 + 4);
+    /* echo header + 4 bytes body */
+    memset(pkt.data + off, 0x08, 8);           /* echo request */
+    off += 8;
+    memcpy(pkt.data + off, "ping", 4);
+    off += 4;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = dpi_mbuf_parse(mbuf, &info);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(info.pkt_type, DPI_PKT_IPV4_ICMP);
+    assert_int_equal(info.l4_len, 8);
+    assert_int_equal(info.payload_len, 4);
+    assert_non_null(info.payload);
+    assert_memory_equal(info.payload, "ping", 4);
+    /* ICMP has no ports */
+    assert_int_equal(info.key.src_port, 0);
+    assert_int_equal(info.key.dst_port, 0);
+}
+
 /* ============================================================================
  * Test Group
  * ============================================================================ */

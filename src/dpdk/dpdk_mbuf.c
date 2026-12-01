@@ -234,11 +234,40 @@ static int parse_ipv4(const struct rte_mbuf *mbuf, uint16_t l3_offset,
         info->l4_hdr = rte_pktmbuf_mtod_offset(mbuf, const void *, l4_offset);
         info->l4_len = ICMP_HEADER_LEN;
         info->pkt_type = DPI_PKT_IPV4_ICMP;
+
+        /* Payload after the fixed ICMP header, clamped to captured data */
+        if (l4_offset + ICMP_HEADER_LEN <= pkt_len) {
+            uint32_t claimed;
+            uint16_t avail = pkt_len - (l4_offset + ICMP_HEADER_LEN);
+
+            claimed = (info->l3_total_len > (uint16_t)(ip_hdr_len + ICMP_HEADER_LEN))
+                          ? (uint32_t)(info->l3_total_len - ip_hdr_len - ICMP_HEADER_LEN)
+                          : 0;
+            info->payload_len = (claimed < avail) ? claimed : avail;
+            if (info->payload_len > 0) {
+                info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
+                                                          l4_offset + ICMP_HEADER_LEN);
+            }
+        }
         break;
 
     default:
         info->l4_hdr = NULL;
         info->pkt_type = DPI_PKT_IPV4_OTHER;
+
+        /* Unknown L4 protocol: expose everything after the IP header */
+        if (l4_offset <= pkt_len) {
+            uint32_t claimed;
+            uint16_t avail = pkt_len - l4_offset;
+
+            claimed = (info->l3_total_len > ip_hdr_len)
+                          ? (uint32_t)(info->l3_total_len - ip_hdr_len) : 0;
+            info->payload_len = (claimed < avail) ? claimed : avail;
+            if (info->payload_len > 0) {
+                info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
+                                                          l4_offset);
+            }
+        }
         break;
     }
 
@@ -350,17 +379,47 @@ static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
         break;
     }
 
-    case IPPROTO_ICMPV6:
-        info->l4_hdr = rte_pktmbuf_mtod_offset(mbuf, const void *,
-                                                l3_offset + IPV6_HEADER_LEN);
+    case IPPROTO_ICMPV6: {
+        uint16_t icmp_offset = l3_offset + IPV6_HEADER_LEN;
+
+        info->l4_hdr = rte_pktmbuf_mtod_offset(mbuf, const void *, icmp_offset);
         info->l4_len = ICMP_HEADER_LEN;
         info->pkt_type = DPI_PKT_IPV6_ICMPV6;
-        break;
 
-    default:
+        /* Payload after the fixed ICMPv6 header, clamped to captured data */
+        if (icmp_offset + ICMP_HEADER_LEN <= pkt_len) {
+            uint32_t claimed = rte_be_to_cpu_16(ip6_hdr->payload_len);
+            uint16_t avail = pkt_len - (icmp_offset + ICMP_HEADER_LEN);
+
+            claimed = (claimed > ICMP_HEADER_LEN) ? (claimed - ICMP_HEADER_LEN) : 0;
+            info->payload_len = (claimed < avail) ? claimed : avail;
+            if (info->payload_len > 0) {
+                info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
+                                                          icmp_offset + ICMP_HEADER_LEN);
+            }
+        }
+        break;
+    }
+
+    default: {
+        uint16_t l4_offset = l3_offset + IPV6_HEADER_LEN;
+
         info->l4_hdr = NULL;
         info->pkt_type = DPI_PKT_IPV6_OTHER;
+
+        /* Unknown L4 protocol: expose everything after the IPv6 header */
+        if (l4_offset <= pkt_len) {
+            uint32_t claimed = rte_be_to_cpu_16(ip6_hdr->payload_len);
+            uint16_t avail = pkt_len - l4_offset;
+
+            info->payload_len = (claimed < avail) ? claimed : avail;
+            if (info->payload_len > 0) {
+                info->payload = rte_pktmbuf_mtod_offset(mbuf, const uint8_t *,
+                                                          l4_offset);
+            }
+        }
         break;
+    }
     }
 
     return DPI_SUCCESS;

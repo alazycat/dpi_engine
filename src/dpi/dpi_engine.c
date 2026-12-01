@@ -37,6 +37,7 @@
 #include <ndpi/ndpi_api.h>
 
 #include "dpi_engine.h"
+#include "dpdk/dpdk_mbuf.h"
 #include "common/log.h"
 #include "common/utils.h"
 
@@ -160,19 +161,11 @@ struct ndpi_detection_module_struct *dpi_engine_get_ndpi(dpi_engine_ctx_t *ctx)
 int dpi_process_packet(dpi_engine_ctx_t *ctx, struct ndpi_flow_struct *flow,
                        struct rte_mbuf *mbuf, dpi_proto_result_t *result)
 {
-    struct rte_ether_hdr *eth_hdr;
-    struct rte_ipv4_hdr *ip_hdr;
-    const uint8_t *l3_data;
-    const uint8_t *l4_data;
-    uint16_t l3_len;
-    uint16_t l4_len;
-    uint64_t timestamp_ms;
-    ndpi_protocol proto;
+    struct dpi_pkt_info info;
     struct ndpi_flow_input_info input_info = {0};
-    uint8_t protocol;
-    uint8_t ip_version;
-    uint32_t src_ip, dst_ip;
-    uint16_t src_port, dst_port;
+    ndpi_protocol proto;
+    uint64_t timestamp_ms;
+    int ret;
 
     if (ctx == NULL || flow == NULL || mbuf == NULL || result == NULL) {
         return -DPI_EINVAL;
@@ -180,110 +173,57 @@ int dpi_process_packet(dpi_engine_ctx_t *ctx, struct ndpi_flow_struct *flow,
 
     ctx->stats.packets_processed++;
 
-    /* Parse Ethernet header */
-    eth_hdr = rte_pktmbuf_mtod(mbuf, struct rte_ether_hdr *);
-    if (mbuf->data_len < sizeof(struct rte_ether_hdr)) {
+    /* Shared parser: bounded header access, VLAN and IPv4/IPv6 support.
+     * Header-declared lengths are clamped to captured data inside the
+     * parser, so nDPI never receives out-of-bounds pointers/lengths. */
+    ret = dpi_mbuf_parse(mbuf, &info);
+    if (ret != DPI_SUCCESS) {
         ctx->stats.detection_failures++;
         return -DPI_E_DPI_DETECT;
     }
 
-    /* Get L3 data */
-    l3_data = (const uint8_t *)(eth_hdr + 1);
-    l3_len = mbuf->data_len - sizeof(struct rte_ether_hdr);
+    /* Non-initial fragments carry no L4 header to inspect */
+    if (info.is_fragment && !info.is_first_fragment) {
+        memset(result, 0, sizeof(dpi_proto_result_t));
+        return DPI_SUCCESS;
+    }
 
-    /* Check IP version */
-    ip_version = l3_data[0] >> 4;
-
-    if (ip_version == 4) {
-        /* IPv4 */
-        ip_hdr = (struct rte_ipv4_hdr *)l3_data;
-        if (l3_len < sizeof(struct rte_ipv4_hdr)) {
-            ctx->stats.detection_failures++;
-            return -DPI_E_DPI_DETECT;
-        }
-
-        src_ip = ip_hdr->src_addr;
-        dst_ip = ip_hdr->dst_addr;
-        protocol = ip_hdr->next_proto_id;
-
-        /* Get L4 data */
-        l4_data = l3_data + (ip_hdr->version_ihl & 0x0F) * 4;
-        l4_len = rte_be_to_cpu_16(ip_hdr->total_length) -
-                 ((ip_hdr->version_ihl & 0x0F) * 4);
-
-        /* Set flow addresses (IPv4) */
-        flow->c_address.v4 = src_ip;
-        flow->s_address.v4 = dst_ip;
-        flow->l4_proto = protocol;
-    } else if (ip_version == 6) {
-        /* IPv6 */
-        const struct rte_ipv6_hdr *ip6_hdr;
-
-        ip6_hdr = (const struct rte_ipv6_hdr *)l3_data;
-        if (l3_len < sizeof(struct rte_ipv6_hdr)) {
-            ctx->stats.detection_failures++;
-            return -DPI_E_DPI_DETECT;
-        }
-
-        protocol = ip6_hdr->proto;
-
-        /* Get L4 data (IPv6 header is fixed 40 bytes) */
-        l4_data = l3_data + sizeof(struct rte_ipv6_hdr);
-        l4_len = rte_be_to_cpu_16(ip6_hdr->payload_len);
-
-        /* Set flow addresses (IPv6) - copy 16 bytes */
-        memcpy(flow->c_address.v6, ip6_hdr->src_addr.a, 16);
-        memcpy(flow->s_address.v6, ip6_hdr->dst_addr.a, 16);
-        flow->l4_proto = protocol;
+    /* Fill nDPI flow input (addresses in network byte order) */
+    if (info.l3_proto == 4) {
+        flow->c_address.v4 = info.src_ip.v4;
+        flow->s_address.v4 = info.dst_ip.v4;
+    } else if (info.l3_proto == 6) {
+        memcpy(flow->c_address.v6, info.src_ip.v6, 16);
+        memcpy(flow->s_address.v6, info.dst_ip.v6, 16);
     } else {
-        /* Unsupported IP version */
         ctx->stats.detection_failures++;
         return -DPI_E_DPI_DETECT;
     }
+    flow->l4_proto = info.ip_proto;
 
-    /* Extract ports based on protocol */
-    if (protocol == IPPROTO_TCP) {
-        const struct rte_tcp_hdr *tcp = (const struct rte_tcp_hdr *)l4_data;
-        if (l4_len < sizeof(struct rte_tcp_hdr)) {
-            ctx->stats.detection_failures++;
-            return -DPI_E_DPI_DETECT;
-        }
-        src_port = rte_be_to_cpu_16(tcp->src_port);
-        dst_port = rte_be_to_cpu_16(tcp->dst_port);
-        l4_data += (tcp->data_off >> 4) * 4;
-        l4_len -= (tcp->data_off >> 4) * 4;
-    } else if (protocol == IPPROTO_UDP) {
-        const struct rte_udp_hdr *udp = (const struct rte_udp_hdr *)l4_data;
-        if (l4_len < sizeof(struct rte_udp_hdr)) {
-            ctx->stats.detection_failures++;
-            return -DPI_E_DPI_DETECT;
-        }
-        src_port = rte_be_to_cpu_16(udp->src_port);
-        dst_port = rte_be_to_cpu_16(udp->dst_port);
-        l4_data += sizeof(struct rte_udp_hdr);
-        l4_len -= sizeof(struct rte_udp_hdr);
-    } else {
-        src_port = 0;
-        dst_port = 0;
-    }
+    /* nDPI expects host-order ports */
+    flow->c_port = rte_be_to_cpu_16(info.src_port);
+    flow->s_port = rte_be_to_cpu_16(info.dst_port);
 
-    /* Get timestamp in milliseconds */
     timestamp_ms = dpi_mono_ms();
 
-    /* Set flow input info */
     input_info.in_pkt_dir = 0; /* unknown direction */
     input_info.seen_flow_beginning = 0;
 
-    /* Set flow ports in nDPI 5.0 format (client/server model) */
-    /* Note: flow addresses already set in IPv4/IPv6 specific block above */
-    flow->c_port = src_port;
-    flow->s_port = dst_port;
+    /* nDPI parses the L3 packet itself: it expects the pointer to the
+     * IP header and the captured length from there on (headers plus
+     * payload). */
+    {
+        uint16_t l2_offset = (const uint8_t *)info.l3_hdr -
+                             (const uint8_t *)info.eth_hdr;
+        uint16_t l3_captured = rte_pktmbuf_data_len(mbuf) - l2_offset;
 
-    /* Process with nDPI - new API in 5.0 */
-    proto = ndpi_detection_process_packet(ctx->ndpi, flow,
-                                          l4_data, l4_len,
-                                          timestamp_ms,
-                                          &input_info);
+        proto = ndpi_detection_process_packet(ctx->ndpi, flow,
+                                              (const unsigned char *)info.l3_hdr,
+                                              l3_captured,
+                                              timestamp_ms,
+                                              &input_info);
+    }
 
     /* Fill result */
     if (proto.proto.master_protocol || proto.proto.app_protocol) {

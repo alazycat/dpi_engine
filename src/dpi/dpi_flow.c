@@ -19,6 +19,7 @@
 #include "dpi_flow.h"
 #include "dpi_flow_shard.h"
 #include "dpi_engine.h"
+#include "dpdk/dpdk_mbuf.h"
 #include "common/log.h"
 #include "common/utils.h"
 #include "metadata/metadata_handler.h"
@@ -428,64 +429,27 @@ uint32_t flow_table_foreach(flow_table_t *table,
 
 int flow_key_from_packet(struct rte_mbuf *mbuf, struct flow_key *key)
 {
-    struct rte_ether_hdr *eth_hdr;
-    struct rte_ipv4_hdr *ip_hdr;
-    uint16_t ether_type;
-    const uint8_t *l4_hdr;
+    struct dpi_pkt_info info;
+    int ret;
 
     if (mbuf == NULL || key == NULL) {
         return -DPI_EINVAL;
     }
 
-    memset(key, 0, sizeof(struct flow_key));
-
-    /* Parse Ethernet header */
-    eth_hdr = rte_pktmbuf_mtod(mbuf, struct rte_ether_hdr *);
-    if (mbuf->data_len < sizeof(struct rte_ether_hdr)) {
-        return -DPI_EINVAL;
+    /* Reuse the shared parser: bounded header access, VLAN handling and
+     * IPv6 support come for free, and the extracted key is identical to
+     * what dpi_mbuf_parse fills (network-order ports, unified addresses). */
+    ret = dpi_mbuf_parse(mbuf, &info);
+    if (ret != DPI_SUCCESS) {
+        return ret;
     }
 
-    ether_type = rte_be_to_cpu_16(eth_hdr->ether_type);
-
-    /* Check for VLAN */
-    if (ether_type == DPI_ETHERTYPE_VLAN) {
-        const struct rte_vlan_hdr *vlan;
-        vlan = (const struct rte_vlan_hdr *)(eth_hdr + 1);
-        key->vlan_id = rte_be_to_cpu_16(vlan->vlan_tci) & 0xFFF;
-        ether_type = rte_be_to_cpu_16(vlan->eth_proto);
-        ip_hdr = (struct rte_ipv4_hdr *)((const uint8_t *)vlan + sizeof(struct rte_vlan_hdr));
-    } else if (ether_type == DPI_ETHERTYPE_IPV4) {
-        ip_hdr = (struct rte_ipv4_hdr *)(eth_hdr + 1);
-    } else {
+    /* Non-IP packets (ARP, unknown) do not create flows */
+    if (info.l3_proto == 0) {
         return -DPI_ENOTSUP;
     }
 
-    /* Parse IP header */
-    dpi_ip_addr_set_v4(&key->src_ip, ip_hdr->src_addr);
-    dpi_ip_addr_set_v4(&key->dst_ip, ip_hdr->dst_addr);
-    key->protocol = ip_hdr->next_proto_id;
-
-    /* Parse transport header */
-    l4_hdr = (const uint8_t *)ip_hdr + ((ip_hdr->version_ihl & 0x0F) * 4);
-
-    switch (key->protocol) {
-    case IPPROTO_TCP: {
-        const struct rte_tcp_hdr *tcp = (const struct rte_tcp_hdr *)l4_hdr;
-        key->src_port = tcp->src_port;
-        key->dst_port = tcp->dst_port;
-        break;
-    }
-    case IPPROTO_UDP: {
-        const struct rte_udp_hdr *udp = (const struct rte_udp_hdr *)l4_hdr;
-        key->src_port = udp->src_port;
-        key->dst_port = udp->dst_port;
-        break;
-    }
-    default:
-        key->src_port = 0;
-        key->dst_port = 0;
-        break;
-    }
+    *key = info.key;
 
     return DPI_SUCCESS;
 }
