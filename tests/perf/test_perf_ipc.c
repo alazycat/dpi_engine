@@ -21,7 +21,7 @@
 #include <rte_mempool.h>
 #include <rte_pause.h>
 
-#include "../src/ipc/ipc_msg.h"
+#include "ipc/ipc_msg.h"
 
 /* Test configuration */
 #define TEST_DURATION_SEC    5

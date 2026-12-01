@@ -19,8 +19,8 @@
 #include <rte_dev.h>
 
 #include "dpdk_port.h"
-#include "../common/log.h"
-#include "../common/utils.h"
+#include "common/log.h"
+#include "common/utils.h"
 
 /* ============================================================================
  * EAL Initialization

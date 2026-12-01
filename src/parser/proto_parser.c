@@ -9,7 +9,7 @@
 #include <stdlib.h>
 
 #include "proto_parser.h"
-#include "../../common/log.h"
+#include "common/log.h"
 
 /* ============================================================================
  * Parser Manager Context

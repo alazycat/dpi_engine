@@ -14,7 +14,7 @@
 
 #include "common/log.h"
 #include "common/utils.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test Setup/Teardown

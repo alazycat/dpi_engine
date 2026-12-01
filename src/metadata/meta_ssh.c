@@ -14,8 +14,8 @@
 #include <ndpi/ndpi_protocol_ids.h>
 
 #include "meta_ssh.h"
-#include "../common/log.h"
-#include "../common/utils.h"
+#include "common/log.h"
+#include "common/utils.h"
 
 /* ============================================================================
  * SSH Auth Method Strings

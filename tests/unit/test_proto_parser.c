@@ -13,8 +13,8 @@
 
 #include <ndpi/ndpi_protocol_ids.h>
 
-#include "dpi/protocols/proto_parser.h"
-#include "include/dpi_errno.h"
+#include "parser/proto_parser.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test Setup/Teardown

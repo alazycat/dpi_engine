@@ -10,7 +10,7 @@
 #include <cmocka.h>
 
 #include "common/hash.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test Setup/Teardown

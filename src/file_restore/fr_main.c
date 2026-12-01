@@ -14,12 +14,12 @@
 #include "fr_main.h"
 #include "fr_stream.h"
 #include "fr_file.h"
-#include "../ipc/ipc_ring.h"
-#include "../ipc/ipc_msg.h"
-#include "../common/log.h"
-#include "../common/hash.h"
-#include "../common/utils.h"
-#include "../include/dpi_const.h"
+#include "ipc/ipc_ring.h"
+#include "ipc/ipc_msg.h"
+#include "common/log.h"
+#include "common/hash.h"
+#include "common/utils.h"
+#include "dpi_const.h"
 
 /* ============================================================================
  * Internal Definitions

@@ -11,7 +11,7 @@
 
 #include <cmocka.h>
 
-#include "dpi/file_magic.h"
+#include "filexfer/file_magic.h"
 
 /* ============================================================================
  * Test Data - Magic Numbers

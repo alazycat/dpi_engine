@@ -19,9 +19,9 @@
 #include "dpi_flow.h"
 #include "dpi_flow_shard.h"
 #include "dpi_engine.h"
-#include "../common/log.h"
-#include "../common/utils.h"
-#include "../metadata/metadata_handler.h"
+#include "common/log.h"
+#include "common/utils.h"
+#include "metadata/metadata_handler.h"
 
 /* ============================================================================
  * Flow Table Creation and Destruction

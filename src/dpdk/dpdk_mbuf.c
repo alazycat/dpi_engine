@@ -18,7 +18,7 @@
 #include <rte_memcpy.h>
 
 #include "dpdk_mbuf.h"
-#include "../common/log.h"
+#include "common/log.h"
 
 /* ============================================================================
  * Constants

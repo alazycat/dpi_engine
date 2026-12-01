@@ -16,9 +16,9 @@
 #include <rte_malloc.h>
 
 #include "fr_file.h"
-#include "../common/log.h"
-#include "../common/utils.h"
-#include "../include/dpi_const.h"
+#include "common/log.h"
+#include "common/utils.h"
+#include "dpi_const.h"
 
 #include <ctype.h>
 

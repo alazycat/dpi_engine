@@ -13,7 +13,7 @@
 
 #include "metadata/meta_dns.h"
 #include "metadata/metadata_types.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * DNS Type Constants (Standard DNS Values)

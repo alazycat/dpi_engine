@@ -15,9 +15,9 @@
 #include <ndpi/ndpi_api.h>
 
 #include "file_protocol_handler.h"
-#include "../metadata/proto_http.h"
-#include "../common/log.h"
-#include "../common/utils.h"
+#include "parser/http_parser.h"
+#include "common/log.h"
+#include "common/utils.h"
 
 /* ============================================================================
  * Chunked Encoding State

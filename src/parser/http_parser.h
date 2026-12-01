@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-3.0
  * Copyright (C) 2026 DPI Engine Authors
  *
- * proto_http.h - HTTP Protocol Parser Interface
+ * http_parser.h - HTTP Protocol Parser Interface
  */
 
 #ifndef PROTO_HTTP_H

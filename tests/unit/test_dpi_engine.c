@@ -10,7 +10,7 @@
 #include <cmocka.h>
 
 #include "dpi/dpi_engine.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test Setup/Teardown

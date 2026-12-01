@@ -14,7 +14,7 @@
 #include <cmocka.h>
 
 #include "file_restore/fr_file.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test Cases - Edge Cases Only

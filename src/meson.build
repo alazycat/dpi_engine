@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: LGPL-3.0
+# Copyright (C) 2026 DPI Engine Authors
+#
+# Module aggregation. Each module directory defines a <name>_sources list;
+# this file wires them into the engine library and declares the dependency.
+
+# Per-layer dependencies (order: foundational first)
+common_deps = [pthread_dep]
+dpdk_deps = [dpdk_dep]
+dpi_deps = [ndpi_dep]
+
+# Module source lists
+subdir('common')
+subdir('dpdk')
+subdir('ipc')
+subdir('parser')
+subdir('dpi')
+subdir('metadata')
+subdir('filexfer')
+subdir('file_restore')
+
+# Engine static library (data plane + control plane, no process entrypoints)
+dpi_engine_lib = static_library('dpi_engine',
+  common_sources + dpdk_sources + ipc_sources + parser_sources +
+  dpi_sources + metadata_sources + filexfer_sources + file_restore_sources,
+  include_directories: inc_dir,
+  dependencies: common_deps + dpdk_deps + dpi_deps,
+  c_args: cflags,
+)
+
+dpi_engine_dep = declare_dependency(
+  link_with: dpi_engine_lib,
+  include_directories: inc_dir,
+  dependencies: common_deps + dpdk_deps + dpi_deps,
+)
+
+# Process entrypoints (link against the engine library)
+subdir('apps')

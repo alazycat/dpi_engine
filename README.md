@@ -204,48 +204,69 @@ path = /var/log/dpi/
 
 ```
 dpi_engine/
-├── src/
-│   ├── main/                  # 主程序入口
-│   │   ├── dpi_main.c         # DPI 主进程
-│   │   └── file_restore_main.c # 文件还原进程
+├── include/                   # 公共头文件（对外类型/API，裸名包含）
+│   ├── dpi_const.h            # 常量定义
+│   ├── dpi_errno.h            # 错误码
+│   ├── dpi_ip_types.h         # IP 地址类型
+│   ├── dpi_flow_types.h       # 流键与协议类型
+│   ├── dpi_ipc_types.h        # IPC 消息类型
+│   └── dpi_file_types.h       # 文件传输类型
+│
+├── src/                       # 源代码（每个模块一个 meson.build）
+│   ├── apps/                  # 进程入口
+│   │   ├── dpi_main.c         # DPI 主进程（Primary）
+│   │   └── file_restore_main.c # 文件还原进程（Secondary）
 │   │
-│   ├── dpdk/                  # DPDK 模块
-│   │   ├── dpdk_port.c/h      # 端口管理
-│   │   └── dpdk_mbuf.c/h      # mbuf 处理
-│   │
-│   ├── dpi/                   # DPI 解析模块
-│   │   ├── dpi_engine.c/h     # nDPI 封装
-│   │   └── dpi_flow.c/h       # 流管理
-│   │
-│   ├── metadata/              # 元数据提取
-│   │   └── metadata_extract.c/h
-│   │
-│   ├── file_restore/          # 文件还原
-│   │   ├── fr_main.c/h        # 主循环
-│   │   ├── fr_stream.c/h     # TCP 流重组
-│   │   └── fr_file.c/h        # 文件处理
-│   │
-│   ├── ipc/                   # 进程间通信
-│   │   ├── ipc_ring.c/h       # DPDK Ring 实现
-│   │   └── ipc_msg.c/h        # 消息定义
-│   │
-│   ├── common/                # 公共模块
+│   ├── common/                # 公共基础库
 │   │   ├── config.c/h         # 配置解析
 │   │   ├── log.c/h            # 日志系统
 │   │   ├── utils.c/h          # 工具函数
 │   │   └── hash.c/h           # 哈希表
 │   │
-│   └── include/               # 公共头文件
-│       ├── dpi_types.h        # 类型定义
-│       ├── dpi_errno.h        # 错误码
-│       └── dpi_const.h        # 常量定义
+│   ├── dpdk/                  # DPDK 适配层
+│   │   ├── dpdk_port.c/h      # 端口管理
+│   │   ├── dpdk_mbuf.c/h      # mbuf 处理
+│   │   └── dpdk_hash.c/h      # 哈希封装（未接线，perf 测试用）
+│   │
+│   ├── ipc/                   # 进程间通信
+│   │   ├── ipc_ring.c/h       # DPDK Ring 实现
+│   │   └── ipc_msg.c/h        # 消息定义
+│   │
+│   ├── parser/                # 共享载荷解析层
+│   │   ├── http_parser.c/h    # HTTP 响应解析（供文件检测消费）
+│   │   ├── proto_parser.c/h   # 自定义协议解析框架（未接线）
+│   │   └── proto_*.c          # MySQL/Redis/Modbus/MQTT/PostgreSQL 解析器
+│   │
+│   ├── dpi/                   # nDPI 封装与流管理
+│   │   ├── dpi_engine.c/h     # nDPI 封装
+│   │   ├── dpi_flow.c/h       # 流管理
+│   │   └── dpi_flow_shard.c/h # 分片流表
+│   │
+│   ├── metadata/              # 元数据提取
+│   │   ├── metadata_handler.c/h # 处理器注册表
+│   │   ├── metadata_types.h   # 元数据类型
+│   │   ├── metadata_state.h   # 解析器内部状态
+│   │   └── meta_*.c/h         # 各协议提取器（http/tls/dns/smtp/ftp/ssh/mysql/postgres/redis）
+│   │
+│   ├── filexfer/              # 文件传输检测（协议无关）
+│   │   ├── file_detector.c/h  # 传输生命周期管理
+│   │   ├── file_protocol_handler.h # 文件协议处理器接口
+│   │   ├── file_magic.c/h     # 文件魔数识别
+│   │   └── http_file_handler.c/h # HTTP 文件处理器
+│   │
+│   └── file_restore/          # 文件还原（独立进程）
+│       ├── fr_main.c/h        # 主循环
+│       ├── fr_stream.c/h      # TCP 流重组
+│       └── fr_file.c/h        # 文件存储
 │
-├── tests/unit/                # 单元测试
+├── tests/                     # 测试（unit / integration / perf）
 ├── config/                    # 配置文件
 ├── scripts/                   # 辅助脚本
 └── docs/                      # 文档
     └── ARCHITECTURE.md        # 架构设计
 ```
+
+**依赖方向（无循环）**：`apps → filexfer → dpi → metadata → parser → {ipc, common, dpdk} → include`；`file_restore → {ipc, common} → include`。跨模块包含统一使用模块前缀（如 `#include "common/log.h"`），公共头直接裸名包含（如 `#include "dpi_errno.h"`）。
 
 ---
 

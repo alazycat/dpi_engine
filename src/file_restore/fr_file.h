@@ -11,7 +11,7 @@
 #include <stdbool.h>
 
 #include "dpi_errno.h"
-#include "../common/utils.h"
+#include "common/utils.h"
 
 #ifdef __cplusplus
 extern "C" {

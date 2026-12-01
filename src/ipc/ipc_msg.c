@@ -8,8 +8,8 @@
 #include <stdio.h>
 
 #include "ipc_msg.h"
-#include "../common/log.h"
-#include "../common/utils.h"
+#include "common/log.h"
+#include "common/utils.h"
 
 /* ============================================================================
  * Message Type Names

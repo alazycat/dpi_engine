@@ -10,7 +10,7 @@
 #include <string.h>
 
 #include "proto_parser.h"
-#include "../../common/log.h"
+#include "common/log.h"
 
 /* ============================================================================
  * MQTT Protocol Constants

@@ -19,13 +19,13 @@
 
 #include "dpi_const.h"
 #include "dpi_errno.h"
-#include "../common/log.h"
-#include "../common/config.h"
-#include "../common/utils.h"
-#include "../dpdk/dpdk_port.h"
-#include "../ipc/ipc_ring.h"
-#include "../ipc/ipc_msg.h"
-#include "../file_restore/fr_main.h"
+#include "common/log.h"
+#include "common/config.h"
+#include "common/utils.h"
+#include "dpdk/dpdk_port.h"
+#include "ipc/ipc_ring.h"
+#include "ipc/ipc_msg.h"
+#include "file_restore/fr_main.h"
 
 /* ============================================================================
  * Global State

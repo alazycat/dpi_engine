@@ -15,7 +15,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#include "../include/dpi_ip_types.h"
+#include "dpi_ip_types.h"
 
 #ifdef __cplusplus
 extern "C" {

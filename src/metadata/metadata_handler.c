@@ -13,8 +13,8 @@
 
 #include "metadata_handler.h"
 #include "metadata_state.h"
-#include "../common/log.h"
-#include "../include/dpi_errno.h"
+#include "common/log.h"
+#include "dpi_errno.h"
 
 /* Forward declarations for built-in handlers */
 const metadata_handler_t *meta_smtp_get_handler(void);

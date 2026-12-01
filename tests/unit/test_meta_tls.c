@@ -13,7 +13,7 @@
 
 #include "metadata/meta_tls.h"
 #include "metadata/metadata_types.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test Setup/Teardown

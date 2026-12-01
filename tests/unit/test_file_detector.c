@@ -12,13 +12,13 @@
 
 #include <cmocka.h>
 
-#include "dpi/file_detector.h"
-#include "dpi/file_protocol_handler.h"
-#include "dpi/http_file_handler.h"
-#include "dpi/file_magic.h"
+#include "filexfer/file_detector.h"
+#include "filexfer/file_protocol_handler.h"
+#include "filexfer/http_file_handler.h"
+#include "filexfer/file_magic.h"
 #include "dpi/dpi_flow.h"
 #include "dpi/dpi_flow_shard.h"  /* For struct dpi_flow_entry */
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test HTTP Response Data

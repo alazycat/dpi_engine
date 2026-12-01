@@ -12,7 +12,7 @@
 #include <cmocka.h>
 
 #include "file_restore/fr_stream.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test Setup/Teardown

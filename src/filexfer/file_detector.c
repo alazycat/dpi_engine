@@ -15,12 +15,12 @@
 #include "file_detector.h"
 #include "file_protocol_handler.h"
 #include "file_magic.h"
-#include "../common/log.h"
-#include "../common/utils.h"
-#include "../common/hash.h"
-#include "../ipc/ipc_msg.h"
-#include "dpi_flow.h"
-#include "dpi_flow_shard.h"
+#include "common/log.h"
+#include "common/utils.h"
+#include "common/hash.h"
+#include "ipc/ipc_msg.h"
+#include "dpi/dpi_flow.h"
+#include "dpi/dpi_flow_shard.h"
 
 /* ============================================================================
  * Internal Definitions

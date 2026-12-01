@@ -24,17 +24,17 @@
 
 #include "dpi_const.h"
 #include "dpi_errno.h"
-#include "../common/log.h"
-#include "../common/config.h"
-#include "../common/utils.h"
-#include "../dpdk/dpdk_port.h"
-#include "../dpdk/dpdk_mbuf.h"
-#include "../dpi/dpi_engine.h"
-#include "../dpi/dpi_flow.h"
-#include "../dpi/dpi_flow_shard.h"
-#include "../dpi/file_detector.h"
-#include "../ipc/ipc_ring.h"
-#include "../metadata/metadata_handler.h"
+#include "common/log.h"
+#include "common/config.h"
+#include "common/utils.h"
+#include "dpdk/dpdk_port.h"
+#include "dpdk/dpdk_mbuf.h"
+#include "dpi/dpi_engine.h"
+#include "dpi/dpi_flow.h"
+#include "dpi/dpi_flow_shard.h"
+#include "filexfer/file_detector.h"
+#include "ipc/ipc_ring.h"
+#include "metadata/metadata_handler.h"
 
 /* Global state */
 static volatile int g_running = 1;

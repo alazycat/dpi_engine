@@ -12,7 +12,7 @@
 
 #include "dpi_const.h"
 #include "dpi_errno.h"
-#include "../ipc/ipc_ring.h"
+#include "ipc/ipc_ring.h"
 
 /* Forward declaration */
 struct dpi_flow_entry;

@@ -15,7 +15,7 @@
 #include <cmocka.h>
 
 #include "common/config.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test Helpers

@@ -17,8 +17,8 @@
 #include <rte_eal.h>
 #include <rte_malloc.h>
 
-#include "../src/common/hash.h"
-#include "../src/dpdk/dpdk_hash.h"
+#include "common/hash.h"
+#include "dpdk/dpdk_hash.h"
 
 /* Test configuration */
 #define TEST_ITERATIONS    1000000

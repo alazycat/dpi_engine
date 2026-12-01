@@ -16,7 +16,7 @@
 #include <cmocka.h>
 
 #include "dpdk/dpdk_mbuf.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test Setup/Teardown

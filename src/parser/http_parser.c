@@ -1,16 +1,15 @@
 /* SPDX-License-Identifier: LGPL-3.0
  * Copyright (C) 2026 DPI Engine Authors
  *
- * proto_http.c - HTTP Protocol Parser Implementation
+ * http_parser.c - HTTP Protocol Parser Implementation
  */
 
 #include <string.h>
 #include <stdlib.h>
 
-#include "proto_http.h"
-#include "../dpi/http_file_handler.h"
-#include "../common/utils.h"
-#include "../common/log.h"
+#include "http_parser.h"
+#include "common/utils.h"
+#include "common/log.h"
 
 /* ============================================================================
  * Internal Functions

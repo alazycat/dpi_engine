@@ -10,8 +10,8 @@
 #include <string.h>
 
 #include "proto_parser.h"
-#include "../../common/log.h"
-#include "../../common/utils.h"
+#include "common/log.h"
+#include "common/utils.h"
 
 /* ============================================================================
  * MySQL Protocol Constants

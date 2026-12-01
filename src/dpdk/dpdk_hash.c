@@ -13,7 +13,7 @@
 #include <rte_malloc.h>
 
 #include "dpdk_hash.h"
-#include "../common/log.h"
+#include "common/log.h"
 
 /* ============================================================================
  * Internal Structure

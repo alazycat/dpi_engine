@@ -16,8 +16,8 @@
 #include <cmocka.h>
 
 #include "file_restore/fr_main.h"
-#include "include/dpi_errno.h"
-#include "include/dpi_const.h"
+#include "dpi_errno.h"
+#include "dpi_const.h"
 #include "common/utils.h"
 
 /* ============================================================================

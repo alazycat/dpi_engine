@@ -19,8 +19,8 @@
 #include <rte_lcore.h>
 
 #include "ipc_ring.h"
-#include "../common/log.h"
-#include "../common/utils.h"
+#include "common/log.h"
+#include "common/utils.h"
 
 /* ============================================================================
  * Internal Structures

@@ -8,7 +8,7 @@
 #include <ctype.h>
 
 #include "file_magic.h"
-#include "../common/log.h"
+#include "common/log.h"
 
 /* ============================================================================
  * Magic Signature Definitions

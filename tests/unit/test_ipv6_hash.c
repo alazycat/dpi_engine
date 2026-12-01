@@ -20,9 +20,12 @@
 
 #include <cmocka.h>
 
-#include "include/dpi_types.h"
+#include "dpi_ip_types.h"
+#include "dpi_flow_types.h"
+#include "dpi_ipc_types.h"
+#include "dpi_file_types.h"
 #include "common/utils.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test Data

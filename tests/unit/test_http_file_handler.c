@@ -12,10 +12,10 @@
 
 #include <cmocka.h>
 
-#include "dpi/http_file_handler.h"
-#include "dpi/file_protocol_handler.h"
+#include "filexfer/http_file_handler.h"
+#include "filexfer/file_protocol_handler.h"
 #include "dpi/dpi_engine.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test Data

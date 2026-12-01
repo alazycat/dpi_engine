@@ -15,7 +15,7 @@
 
 #include <rte_hash.h>
 
-#include "../include/dpi_errno.h"
+#include "dpi_errno.h"
 
 #ifdef __cplusplus
 extern "C" {

@@ -12,7 +12,7 @@
 #include <arpa/inet.h>
 
 #include "dpi/dpi_flow.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* ============================================================================
  * Test Helpers

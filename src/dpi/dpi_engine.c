@@ -37,8 +37,8 @@
 #include <ndpi/ndpi_api.h>
 
 #include "dpi_engine.h"
-#include "../common/log.h"
-#include "../common/utils.h"
+#include "common/log.h"
+#include "common/utils.h"
 
 /* ============================================================================
  * DPI Engine Context

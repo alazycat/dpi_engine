@@ -13,8 +13,8 @@
 #include <ndpi/ndpi_protocol_ids.h>
 
 #include "meta_smtp.h"
-#include "../common/log.h"
-#include "../common/utils.h"
+#include "common/log.h"
+#include "common/utils.h"
 
 /* ============================================================================
  * SMTP Auth Method Strings

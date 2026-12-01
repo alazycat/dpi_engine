@@ -19,9 +19,12 @@
 
 #include <cmocka.h>
 
-#include "include/dpi_types.h"
+#include "dpi_ip_types.h"
+#include "dpi_flow_types.h"
+#include "dpi_ipc_types.h"
+#include "dpi_file_types.h"
 #include "common/utils.h"
-#include "include/dpi_errno.h"
+#include "dpi_errno.h"
 
 /* Forward declaration to avoid DPDK/cmocka macro conflict */
 extern char *flow_key_to_string(const struct flow_key *key, char *buf, size_t size);

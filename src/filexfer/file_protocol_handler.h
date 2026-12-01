@@ -13,7 +13,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "file_detector.h"
-#include "../include/dpi_errno.h"
+#include "dpi_errno.h"
 
 #ifdef __cplusplus
 extern "C" {
