@@ -315,6 +315,16 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* Initialize metadata handlers BEFORE the flow table: shards
+     * pre-allocate per-flow metadata state based on registered handlers */
+    {
+        uint32_t state_pool_size = config_get_uint("metadata", "state_pool_size", 50000);
+        ret = metadata_handlers_init(state_pool_size, -1);
+        if (ret != DPI_SUCCESS) {
+            LOG_WARN("Failed to initialize metadata handlers: %s", dpi_strerror(ret));
+        }
+    }
+
     /* Initialize sharded flow table */
     flow_config.max_flows_per_shard = config_get_uint("dpi", "max_flows_per_core",
                                                        DEFAULT_FLOWS_PER_CORE);
@@ -338,13 +348,6 @@ int main(int argc, char **argv)
 
     LOG_INFO("Flow table created: %u shards, %u flows/shard",
              flow_config.num_shards, flow_config.max_flows_per_shard);
-
-    /* Initialize metadata handlers */
-    uint32_t state_pool_size = config_get_uint("metadata", "state_pool_size", 50000);
-    ret = metadata_handlers_init(state_pool_size, -1);
-    if (ret != DPI_SUCCESS) {
-        LOG_WARN("Failed to initialize metadata handlers: %s", dpi_strerror(ret));
-    }
 
     /* Initialize multi-ring IPC */
     if (config_get_bool("file_restore", "enabled", true)) {

@@ -16,6 +16,7 @@
 
 #include "dpi_flow_types.h"
 #include "dpi_errno.h"
+#include "metadata/metadata_handler.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -135,7 +136,7 @@ struct dpi_flow_entry {
 
     /* Protocol-specific metadata state */
     void *meta_state;                /**< Protocol-specific state */
-    const void *meta_handler;        /**< Current metadata handler */
+    const metadata_handler_t *meta_handler; /**< Current metadata handler */
     uint8_t meta_complete;           /**< Metadata extraction complete flag */
 
     /* Hash table position (for O(1) deletion) */

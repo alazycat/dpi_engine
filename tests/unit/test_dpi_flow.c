@@ -7,11 +7,19 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <setjmp.h>
+#include <string.h>
+#include <netinet/in.h>
 #include <cmocka.h>
+#include <rte_byteorder.h>
 
-#include <arpa/inet.h>
+#include <rte_mbuf.h>
+#include <rte_eal.h>
 
 #include "dpi/dpi_flow.h"
+#include "dpi/dpi_flow_shard.h"
+#include "dpi/dpi_engine.h"
+#include "dpdk/dpdk_mbuf.h"
+#include "metadata/metadata_handler.h"
 #include "dpi_errno.h"
 
 /* ============================================================================
@@ -35,10 +43,35 @@ static void init_test_flow_key(struct flow_key *key)
 
 static flow_table_t *g_table = NULL;
 
+static bool g_eal_ready = false;
+
+/* The flow table uses DPDK allocators (rte_hash, rte_zmalloc), so a
+ * minimal EAL environment is initialized once per process. */
+static int test_ensure_eal(void)
+{
+    char *eal_argv[] = {
+        (char *)"test_dpi_flow", (char *)"--no-huge", (char *)"-m",
+        (char *)"64", (char *)"-l", (char *)"0",
+    };
+
+    if (g_eal_ready) {
+        return 0;
+    }
+
+    if (rte_eal_init(6, eal_argv) < 0) {
+        return -1;
+    }
+
+    g_eal_ready = true;
+    return 0;
+}
+
 static int test_setup(void **state)
 {
     /* Note: This requires a DPI context which needs nDPI initialization.
      * For unit tests, we create a minimal setup. */
+
+    test_ensure_eal();
 
     flow_table_config_t config = {
         .hash_size_per_shard = 1024,
@@ -259,6 +292,123 @@ static void test_check_timeouts_invalid_shard(void **state)
 }
 
 /* ============================================================================
+ * Metadata Wiring Tests (phase-1 minimal integration)
+ * ============================================================================ */
+
+struct meta_test_pkt {
+    struct rte_mbuf mbuf;
+    uint8_t data[512];
+};
+
+static struct rte_mbuf *meta_make_mbuf(struct meta_test_pkt *pkt,
+                                        uint16_t captured_len)
+{
+    memset(pkt, 0, sizeof(*pkt));
+    pkt->mbuf.buf_addr = (char *)pkt->data;
+    pkt->mbuf.data_off = 0;
+    pkt->mbuf.data_len = captured_len;
+    pkt->mbuf.pkt_len = captured_len;
+    pkt->mbuf.nb_segs = 1;
+    return &pkt->mbuf;
+}
+
+static uint16_t meta_build_eth(uint8_t *p)
+{
+    struct rte_ether_hdr *eth = (struct rte_ether_hdr *)p;
+
+    memset(p, 0, sizeof(struct rte_ether_hdr));
+    eth->ether_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
+
+    return (uint16_t)sizeof(struct rte_ether_hdr);
+}
+
+static uint16_t meta_build_ipv4(uint8_t *p, uint16_t total_len)
+{
+    struct rte_ipv4_hdr *ip = (struct rte_ipv4_hdr *)p;
+
+    memset(p, 0, 20);
+    ip->version_ihl = 0x45;
+    ip->total_length = rte_cpu_to_be_16(total_len);
+    ip->time_to_live = 64;
+    ip->next_proto_id = IPPROTO_TCP;
+    ip->src_addr = inet_addr("10.0.0.1");
+    ip->dst_addr = inet_addr("10.0.0.2");
+
+    return 20;
+}
+
+static uint16_t meta_build_tcp(uint8_t *p)
+{
+    struct rte_tcp_hdr *tcp = (struct rte_tcp_hdr *)p;
+
+    memset(p, 0, 20);
+    tcp->src_port = htons(40000);
+    tcp->dst_port = htons(80);
+    tcp->data_off = (5 << 4);
+    tcp->tcp_flags = 0x18;
+
+    return 20;
+}
+
+static void test_metadata_http_wiring(void **state)
+{
+    dpi_engine_config_t dcfg = {
+        .detection_tick_resolution = 1000,
+        .enable_protocol_guess = true,
+    };
+    dpi_engine_ctx_t *dctx = NULL;
+    flow_table_config_t config = {
+        .hash_size_per_shard = 1024,
+        .max_flows_per_shard = 100,
+        .num_shards = 1,
+        .timeout_tcp = 3600,
+    };
+    flow_table_t *table;
+    struct meta_test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct dpi_flow_entry *flow = NULL;
+    static const char req[] = "GET /meta.html HTTP/1.1\r\n"
+                              "Host: www.example.com\r\n"
+                              "User-Agent: dpi-test\r\n\r\n";
+    uint16_t off = 0;
+    int ret;
+
+    /* Registry and nDPI context must exist before the flow table */
+    assert_int_equal(test_ensure_eal(), 0);
+    assert_int_equal(metadata_handlers_init(1000, -1), DPI_SUCCESS);
+    assert_int_equal(dpi_engine_init(&dcfg, &dctx), DPI_SUCCESS);
+    assert_non_null(dctx);
+
+    table = flow_table_create(&config, dctx);
+    assert_non_null(table);
+
+    mbuf = meta_make_mbuf(&pkt, sizeof(pkt.data));
+    off += meta_build_eth(pkt.data);
+    off += meta_build_ipv4(pkt.data + off, 20 + 20 + sizeof(req) - 1);
+    off += meta_build_tcp(pkt.data + off);
+    memcpy(pkt.data + off, req, sizeof(req) - 1);
+    off += sizeof(req) - 1;
+
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = flow_table_process_packet(table, 0, mbuf, &flow);
+
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_non_null(flow);
+    assert_int_equal(flow->protocol_detected, 1);
+    assert_int_equal(flow->protocol_id, NDPI_PROTOCOL_HTTP);
+
+    /* Metadata handler must be attached and extraction completed */
+    assert_non_null(flow->meta_handler);
+    assert_int_equal(flow->meta_complete, 1);
+
+    flow_table_destroy(table);
+    dpi_engine_cleanup(dctx);
+    metadata_handlers_cleanup();
+}
+
+/* ============================================================================
  * flow_table_clear Tests
  * ============================================================================ */
 
@@ -343,6 +493,9 @@ int main(void)
         /* shard selection tests */
         cmocka_unit_test_setup_teardown(test_process_packet_invalid_shard, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_check_timeouts_invalid_shard, test_setup, test_teardown),
+
+        /* metadata wiring tests */
+        cmocka_unit_test(test_metadata_http_wiring),
 
         /* flow_table_clear tests */
         cmocka_unit_test(test_flow_table_clear_null),

@@ -217,6 +217,57 @@ int flow_table_delete(flow_table_t *table,
  * Packet Processing
  * ============================================================================ */
 
+/* Phase-1 minimal metadata wiring: incremental handler state is fed per
+ * packet, final metadata is extracted once and logged. Structured output
+ * channels come in phase 3. */
+static void flow_entry_extract_metadata(struct dpi_flow_entry *entry,
+                                         struct rte_mbuf *mbuf,
+                                         bool is_from_client)
+{
+    struct dpi_pkt_info info;
+    metadata_result_t meta;
+    char json[1024];
+    int ret;
+
+    if (dpi_mbuf_parse(mbuf, &info) != DPI_SUCCESS || info.payload_len == 0) {
+        return;
+    }
+
+    /* Feed incremental parsers */
+    if (entry->meta_handler->process_packet != NULL && entry->meta_state != NULL) {
+        entry->meta_handler->process_packet(info.payload,
+                                             (uint16_t)info.payload_len,
+                                             is_from_client,
+                                             entry->meta_state);
+    }
+
+    if (entry->meta_handler->extract == NULL) {
+        return;
+    }
+
+    /* Batch protocols read from nDPI flow state; incremental ones use
+     * the accumulated handler state. Retry on later packets until the
+     * data is complete. */
+    ret = entry->meta_handler->extract(entry->ndpi_flow, &meta,
+                                        entry->meta_state);
+    if (ret != DPI_SUCCESS) {
+        return;
+    }
+
+    entry->meta_complete = 1;
+
+    if (entry->meta_handler->to_json != NULL &&
+        entry->meta_handler->to_json(&meta, json, sizeof(json)) > 0) {
+        LOG_INFO("Metadata: flow_id=%lu proto=%u type=%s: %s",
+                 (unsigned long)entry->flow_id, entry->protocol_id,
+                 metadata_type_name(meta.type), json);
+    } else {
+        LOG_INFO("Metadata: flow_id=%lu proto=%u type=%s extracted",
+                 (unsigned long)entry->flow_id, entry->protocol_id,
+                 metadata_type_name(meta.type));
+    }
+}
+
 int flow_table_process_packet(flow_table_t *table,
                                uint32_t shard_id,
                                struct rte_mbuf *mbuf,
@@ -270,12 +321,21 @@ int flow_table_process_packet(flow_table_t *table,
             entry->protocol_id = result.protocol_id;
             entry->protocol_detected = 1;
             entry->detection_confidence = result.confidence;
+
+            /* Attach the metadata handler registered for this protocol */
+            entry->meta_handler = metadata_handler_find(entry->protocol_id);
         }
     }
 
     /* Determine direction */
     bool is_from_initiator = (dpi_ip_addr_cmp(&key.src_ip, &entry->init_src_ip) == 0) &&
                               (key.src_port == entry->init_src_port);
+
+    /* Metadata extraction (minimal wiring) */
+    if (entry->protocol_detected && entry->meta_handler != NULL &&
+        !entry->meta_complete) {
+        flow_entry_extract_metadata(entry, mbuf, is_from_initiator);
+    }
 
     /* Update statistics */
     if (is_from_initiator) {
