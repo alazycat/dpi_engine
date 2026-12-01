@@ -70,6 +70,11 @@ static void test_modbus_read_holding_registers(void **state)
     assert_int_equal(st.is_request, 1);
     assert_int_equal(st.is_exception, 0);
 
+    /* Request-only state must NOT complete extraction: the framework
+     * keeps feeding packets until a response frame is seen. */
+    meta_modbus_state_t probe;
+    assert_int_equal(meta_modbus_extract(NULL, &probe, &st), -DPI_EINVAL);
+
     /* Response: fc=03, byte_count=20, 20 data bytes.
      * len covers uid(1) + PDU(22) = 23; total frame = 6 + 23 = 29. */
     build_mbap(resp, 0x1234, 23, 1);
@@ -92,7 +97,7 @@ static void test_modbus_read_holding_registers(void **state)
 
 static void test_modbus_split_across_packets(void **state)
 {
-    meta_modbus_state_t st, out;
+    meta_modbus_state_t st;
     uint8_t frame[12];
     uint16_t frame_len = sizeof(frame);
 
@@ -111,7 +116,11 @@ static void test_modbus_split_across_packets(void **state)
     assert_int_equal(st.start_addr, 0x1000);
     assert_int_equal(st.quantity, 5);
 
-    assert_int_equal(meta_modbus_extract(NULL, &out, &st), DPI_SUCCESS);
+    /* No response seen yet: extraction keeps waiting */
+    {
+        meta_modbus_state_t probe;
+        assert_int_equal(meta_modbus_extract(NULL, &probe, &st), -DPI_EINVAL);
+    }
 }
 
 static void test_modbus_write_single_coil(void **state)

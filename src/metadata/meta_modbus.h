@@ -47,8 +47,9 @@ int meta_modbus_process_packet(const uint8_t *payload, uint16_t payload_len,
  * @param ndpi_flow nDPI flow structure (unused, kept for interface parity)
  * @param output Output buffer (meta_modbus_state_t)
  * @param state Accumulated state
- * @return DPI_SUCCESS once at least one frame was parsed, negative error
- *         code while no complete frame has been seen
+ * @return DPI_SUCCESS once at least one response frame was parsed
+ *         (request-only flows keep retrying until the flow expires),
+ *         negative error code otherwise
  */
 int meta_modbus_extract(struct ndpi_flow_struct *ndpi_flow, void *output, void *state);
 
