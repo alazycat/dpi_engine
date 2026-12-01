@@ -56,29 +56,35 @@ static void modbus_parse_frame(meta_modbus_state_t *st, bool is_request)
         st->exception_code = 0;
         st->function_code = fc;
 
-        switch (fc) {
-            case 0x01: /* Read Coils */
-            case 0x02: /* Read Discrete Inputs */
-            case 0x03: /* Read Holding Registers */
-            case 0x04: /* Read Input Registers */
-            case 0x0F: /* Write Multiple Coils */
-            case 0x10: /* Write Multiple Registers */
-                if (dlen >= 4) {
-                    st->start_addr = rd_be16(data);
-                    st->quantity = rd_be16(data + 2);
-                }
-                break;
-            case 0x05: /* Write Single Coil */
-            case 0x06: /* Write Single Register */
-                if (dlen >= 4) {
-                    st->start_addr = rd_be16(data);
-                    st->quantity = rd_be16(data + 2); /* output value */
-                }
-                break;
-            default:
-                /* Function codes without a fixed address/quantity prefix:
-                 * keep the previous values, only record the code. */
-                break;
+        /* Address/quantity fields carry request semantics only; decoding
+         * them from a response frame would overwrite the request values
+         * with response payload bytes. */
+        if (is_request) {
+            switch (fc) {
+                case 0x01: /* Read Coils */
+                case 0x02: /* Read Discrete Inputs */
+                case 0x03: /* Read Holding Registers */
+                case 0x04: /* Read Input Registers */
+                case 0x0F: /* Write Multiple Coils */
+                case 0x10: /* Write Multiple Registers */
+                    if (dlen >= 4) {
+                        st->start_addr = rd_be16(data);
+                        st->quantity = rd_be16(data + 2);
+                    }
+                    break;
+                case 0x05: /* Write Single Coil */
+                case 0x06: /* Write Single Register */
+                    if (dlen >= 4) {
+                        st->start_addr = rd_be16(data);
+                        st->quantity = rd_be16(data + 2); /* output value */
+                    }
+                    break;
+                default:
+                    /* Function codes without a fixed address/quantity
+                     * prefix: keep the previous values, only record the
+                     * code. */
+                    break;
+            }
         }
     }
 
@@ -161,8 +167,10 @@ int meta_modbus_extract(struct ndpi_flow_struct *ndpi_flow, void *output, void *
 
     memset(out, 0, sizeof(meta_modbus_state_t));
 
-    if (st == NULL || (st->request_count == 0 && st->response_count == 0)) {
-        /* No complete frame parsed yet; retry on later packets. */
+    if (st == NULL || st->response_count == 0) {
+        /* Wait for a response frame: exceptions and response codes are
+         * the security-relevant signals, and completing on the request
+         * alone would stop the framework from feeding the response. */
         return -DPI_EINVAL;
     }
 

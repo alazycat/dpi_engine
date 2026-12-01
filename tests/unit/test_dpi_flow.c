@@ -21,6 +21,7 @@
 #include "dpdk/dpdk_mbuf.h"
 #include "dpdk/dpdk_reasm.h"
 #include "metadata/metadata_handler.h"
+#include "metadata/meta_modbus.h"
 #include "dpi_errno.h"
 
 /* ============================================================================
@@ -487,6 +488,199 @@ static void test_metadata_incremental_state(void **state)
     metadata_handlers_cleanup();
 }
 
+/* End-to-end: a Modbus/TCP request/response pair on port 502 must be
+ * detected by nDPI, get the handler (and its incremental state) attached,
+ * accumulate both frames, and complete extraction on the response. */
+static void test_metadata_modbus_wiring(void **state)
+{
+    dpi_engine_config_t dcfg = {
+        .detection_tick_resolution = 1000,
+        .enable_protocol_guess = true,
+    };
+    dpi_engine_ctx_t *dctx = NULL;
+    flow_table_config_t config = {
+        .hash_size_per_shard = 1024,
+        .max_flows_per_shard = 100,
+        .num_shards = 1,
+        .timeout_tcp = 3600,
+    };
+    flow_table_t *table;
+    struct meta_test_pkt req_pkt, resp_pkt;
+    struct rte_mbuf *mbuf;
+    struct rte_ipv4_hdr *ip;
+    struct rte_tcp_hdr *tcp;
+    struct dpi_flow_entry *flow = NULL;
+    meta_modbus_state_t *mb;
+    uint8_t req[12], resp[29];
+    uint16_t off = 0;
+    int ret;
+
+    /* Modbus read holding registers request (fc=03) */
+    req[0] = 0x00; req[1] = 0x01;              /* transaction id */
+    req[2] = 0x00; req[3] = 0x00;              /* protocol id */
+    req[4] = 0x00; req[5] = 0x06;              /* length */
+    req[6] = 0x01;                             /* unit id */
+    req[7] = 0x03;                             /* function code */
+    req[8] = 0x00; req[9] = 0x00;              /* start address */
+    req[10] = 0x00; req[11] = 0x0A;            /* quantity */
+
+    /* Response: fc=03, byte_count=20, 20 data bytes */
+    resp[0] = 0x00; resp[1] = 0x01;
+    resp[2] = 0x00; resp[3] = 0x00;
+    resp[4] = 0x00; resp[5] = 0x17;            /* length = 1 + 22 */
+    resp[6] = 0x01;
+    resp[7] = 0x03;
+    resp[8] = 20;
+    memset(resp + 9, 0xAB, 20);
+
+    assert_int_equal(test_ensure_eal(), 0);
+    assert_int_equal(metadata_handlers_init(1000, -1), DPI_SUCCESS);
+    assert_int_equal(dpi_engine_init(&dcfg, &dctx), DPI_SUCCESS);
+    assert_non_null(dctx);
+
+    table = flow_table_create(&config, dctx);
+    assert_non_null(table);
+
+    /* Request: client 10.0.0.1:40000 -> server 10.0.0.2:502 */
+    mbuf = meta_make_mbuf(&req_pkt, sizeof(req_pkt.data));
+    off += meta_build_eth(req_pkt.data);
+    off += meta_build_ipv4(req_pkt.data + off, 20 + 20 + sizeof(req));
+    ip = (struct rte_ipv4_hdr *)(req_pkt.data + 14);
+    tcp = (struct rte_tcp_hdr *)(req_pkt.data + off);
+    off += meta_build_tcp(req_pkt.data + off);
+    tcp->dst_port = htons(502);
+    memcpy(req_pkt.data + off, req, sizeof(req));
+    off += sizeof(req);
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = flow_table_process_packet(table, 0, mbuf, &flow);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_non_null(flow);
+    assert_int_equal(flow->protocol_detected, 1);
+    assert_int_equal(flow->protocol_id, NDPI_PROTOCOL_MODBUS);
+    assert_non_null(flow->meta_handler);
+    assert_non_null(flow->meta_state);
+
+    /* Response: server -> client (same flow, reversed direction) */
+    mbuf = meta_make_mbuf(&resp_pkt, sizeof(resp_pkt.data));
+    off = 0;
+    off += meta_build_eth(resp_pkt.data);
+    off += meta_build_ipv4(resp_pkt.data + off, 20 + 20 + sizeof(resp));
+    ip = (struct rte_ipv4_hdr *)(resp_pkt.data + 14);
+    ip->src_addr = inet_addr("10.0.0.2");
+    ip->dst_addr = inet_addr("10.0.0.1");
+    tcp = (struct rte_tcp_hdr *)(resp_pkt.data + off);
+    off += meta_build_tcp(resp_pkt.data + off);
+    tcp->src_port = htons(502);
+    tcp->dst_port = htons(40000);
+    memcpy(resp_pkt.data + off, resp, sizeof(resp));
+    off += sizeof(resp);
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = flow_table_process_packet(table, 0, mbuf, &flow);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_non_null(flow);
+    assert_int_equal(flow->meta_complete, 1);
+
+    /* Both frames accumulated in the incremental state */
+    mb = (meta_modbus_state_t *)flow->meta_state;
+    assert_int_equal(mb->request_count, 1);
+    assert_int_equal(mb->response_count, 1);
+    assert_int_equal(mb->function_code, 0x03);
+    assert_int_equal(mb->quantity, 10);
+    assert_int_equal(mb->is_exception, 0);
+
+    flow_table_destroy(table);
+    dpi_engine_cleanup(dctx);
+    metadata_handlers_cleanup();
+}
+
+/* Phase-6 regression: the reverse packet of a flow must hit the same
+ * flow table entry (direction-normalized key). Before the fix the
+ * response packet created a mirrored second flow with swapped nDPI
+ * client/server roles. */
+static void test_bidirectional_flow_same_entry(void **state)
+{
+    dpi_engine_config_t dcfg = {
+        .detection_tick_resolution = 1000,
+        .enable_protocol_guess = true,
+    };
+    dpi_engine_ctx_t *dctx = NULL;
+    flow_table_config_t config = {
+        .hash_size_per_shard = 1024,
+        .max_flows_per_shard = 100,
+        .num_shards = 1,
+        .timeout_tcp = 3600,
+    };
+    flow_table_t *table;
+    struct meta_test_pkt pkt;
+    struct rte_mbuf *mbuf;
+    struct rte_ipv4_hdr *ip;
+    struct rte_tcp_hdr *tcp;
+    struct dpi_flow_entry *flow1 = NULL, *flow2 = NULL;
+    static const char req[] = "GET / HTTP/1.1\r\nHost: a.b\r\n\r\n";
+    static const char resp[] = "HTTP/1.1 200 OK\r\n\r\n";
+    uint16_t off = 0;
+    int ret;
+
+    assert_int_equal(test_ensure_eal(), 0);
+    assert_int_equal(metadata_handlers_init(1000, -1), DPI_SUCCESS);
+    assert_int_equal(dpi_engine_init(&dcfg, &dctx), DPI_SUCCESS);
+    assert_non_null(dctx);
+
+    table = flow_table_create(&config, dctx);
+    assert_non_null(table);
+
+    /* Request: 10.0.0.1:40000 -> 10.0.0.2:80 */
+    mbuf = meta_make_mbuf(&pkt, sizeof(pkt.data));
+    off += meta_build_eth(pkt.data);
+    off += meta_build_ipv4(pkt.data + off, 20 + 20 + sizeof(req) - 1);
+    off += meta_build_tcp(pkt.data + off);
+    memcpy(pkt.data + off, req, sizeof(req) - 1);
+    off += sizeof(req) - 1;
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = flow_table_process_packet(table, 0, mbuf, &flow1);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_non_null(flow1);
+    assert_int_equal(flow1->protocol_detected, 1);
+    assert_int_equal(flow1->packets_in, 1);
+    assert_int_equal(flow1->packets_out, 0);
+
+    /* Response: 10.0.0.2:80 -> 10.0.0.1:40000 (reverse direction) */
+    mbuf = meta_make_mbuf(&pkt, sizeof(pkt.data));
+    off = 0;
+    off += meta_build_eth(pkt.data);
+    off += meta_build_ipv4(pkt.data + off, 20 + 20 + sizeof(resp) - 1);
+    ip = (struct rte_ipv4_hdr *)(pkt.data + 14);
+    ip->src_addr = inet_addr("10.0.0.2");
+    ip->dst_addr = inet_addr("10.0.0.1");
+    tcp = (struct rte_tcp_hdr *)(pkt.data + off);
+    off += meta_build_tcp(pkt.data + off);
+    tcp->src_port = htons(80);
+    tcp->dst_port = htons(40000);
+    memcpy(pkt.data + off, resp, sizeof(resp) - 1);
+    off += sizeof(resp) - 1;
+    mbuf->data_len = off;
+    mbuf->pkt_len = off;
+
+    ret = flow_table_process_packet(table, 0, mbuf, &flow2);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_non_null(flow2);
+
+    /* Same entry, direction accounted correctly */
+    assert_ptr_equal(flow1, flow2);
+    assert_int_equal(flow2->packets_in, 1);
+    assert_int_equal(flow2->packets_out, 1);
+
+    flow_table_destroy(table);
+    dpi_engine_cleanup(dctx);
+    metadata_handlers_cleanup();
+}
+
 /* ============================================================================
  * Fragment Reassembly Injection Tests (phase 4)
  * ============================================================================ */
@@ -871,6 +1065,8 @@ int main(void)
         /* metadata wiring tests */
         cmocka_unit_test(test_metadata_http_wiring),
         cmocka_unit_test(test_metadata_incremental_state),
+        cmocka_unit_test(test_metadata_modbus_wiring),
+        cmocka_unit_test(test_bidirectional_flow_same_entry),
         cmocka_unit_test(test_fragment_reasm_injection),
         cmocka_unit_test(test_fragment_reasm_disabled),
 

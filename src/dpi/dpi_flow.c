@@ -407,8 +407,9 @@ int flow_table_process_packet_ex(flow_table_t *table,
             }
 
             /* COMPLETED: flow key from the first fragment's cached
-             * headers (real ports), then the normal detection pipeline
-             * on the whole assembled datagram. */
+             * headers (real ports), normalized like the legacy path so
+             * the reverse direction hits the same entry, then the normal
+             * detection pipeline on the whole assembled datagram. */
             memset(&key, 0, sizeof(key));
             key.src_ip = rr.src_ip;
             key.dst_ip = rr.dst_ip;
@@ -416,6 +417,7 @@ int flow_table_process_packet_ex(flow_table_t *table,
             key.dst_port = rr.dst_port;
             key.protocol = rr.ip_proto;
             key.vlan_id = rr.vlan_id;
+            dpi_flow_key_normalize(&key);
 
             entry = flow_shard_find_or_create(shard, &key, 0, true, &is_new);
             if (entry == NULL) {
@@ -423,9 +425,10 @@ int flow_table_process_packet_ex(flow_table_t *table,
             }
 
             if (is_new) {
-                memcpy(&entry->init_src_ip, &key.src_ip,
+                /* Real source of the first packet (not the normalized key) */
+                memcpy(&entry->init_src_ip, &rr.src_ip,
                        sizeof(struct dpi_ip_addr));
-                entry->init_src_port = key.src_port;
+                entry->init_src_port = rr.src_port;
             }
 
             if (!entry->protocol_detected && table->dpi_ctx != NULL) {
@@ -443,8 +446,8 @@ int flow_table_process_packet_ex(flow_table_t *table,
             }
 
             is_from_initiator =
-                (dpi_ip_addr_cmp(&key.src_ip, &entry->init_src_ip) == 0) &&
-                (key.src_port == entry->init_src_port);
+                (dpi_ip_addr_cmp(&rr.src_ip, &entry->init_src_ip) == 0) &&
+                (rr.src_port == entry->init_src_port);
 
             flow_assembled_l4_payload(&rr, scratch_buf, &l4_payload, &l4_len);
 
@@ -480,11 +483,16 @@ int flow_table_process_packet_ex(flow_table_t *table,
         /* atomic packet: falls through to the legacy path */
     }
 
-    /* Extract flow key from packet */
-    ret = flow_key_from_packet(mbuf, &key);
+    /* Parse once: the normalized flow key plus the packet's real source.
+     * The key is direction-normalized, so the real source for direction
+     * detection must come from the parse result, not from the key. */
+    struct dpi_pkt_info pinfo;
+
+    ret = dpi_mbuf_parse(mbuf, &pinfo);
     if (ret != DPI_SUCCESS) {
         return ret;
     }
+    key = pinfo.key;
 
     /* Get RSS hash from mbuf (hardware computed) */
     rss_hash = flow_key_get_rss_hash(mbuf);
@@ -495,10 +503,11 @@ int flow_table_process_packet_ex(flow_table_t *table,
         return -DPI_ENOMEM;
     }
 
-    /* For new flows, save initial packet source for direction detection */
+    /* For new flows, save the initial packet's real source for direction
+     * detection (NOT the normalized key source) */
     if (is_new) {
-        memcpy(&entry->init_src_ip, &key.src_ip, sizeof(struct dpi_ip_addr));
-        entry->init_src_port = key.src_port;
+        memcpy(&entry->init_src_ip, &pinfo.src_ip, sizeof(struct dpi_ip_addr));
+        entry->init_src_port = pinfo.src_port;
     }
 
     /* Process with DPI engine if not yet detected */
@@ -514,8 +523,8 @@ int flow_table_process_packet_ex(flow_table_t *table,
     }
 
     /* Determine direction */
-    bool is_from_initiator = (dpi_ip_addr_cmp(&key.src_ip, &entry->init_src_ip) == 0) &&
-                              (key.src_port == entry->init_src_port);
+    bool is_from_initiator = (dpi_ip_addr_cmp(&pinfo.src_ip, &entry->init_src_ip) == 0) &&
+                              (pinfo.src_port == entry->init_src_port);
 
     /* Metadata extraction (minimal wiring) */
     if (entry->protocol_detected && entry->meta_handler != NULL &&

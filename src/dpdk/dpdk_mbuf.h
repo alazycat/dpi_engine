@@ -124,6 +124,19 @@ int dpi_mbuf_parse(const struct rte_mbuf *mbuf, struct dpi_pkt_info *info);
 int dpi_mbuf_get_flow_key(const struct rte_mbuf *mbuf, struct flow_key *key);
 
 /**
+ * @brief Normalize a flow key to a canonical direction
+ *
+ * The same bidirectional flow must always produce the identical key
+ * regardless of which side sent the packet. src/dst (addresses and
+ * ports) are swapped so that key.src < key.dst in canonical order
+ * (address compare first, ports as tie-break on equal addresses).
+ * protocol/vlan are direction-neutral and left untouched.
+ *
+ * @param key Flow key to normalize in place
+ */
+void dpi_flow_key_normalize(struct flow_key *key);
+
+/**
  * @brief Get L4 payload from mbuf
  * @param mbuf Input mbuf
  * @param payload Output payload pointer

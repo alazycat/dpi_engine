@@ -613,7 +613,9 @@ int dpi_mbuf_parse(const struct rte_mbuf *mbuf, struct dpi_pkt_info *info)
         break;
     }
 
-    /* Fill flow key */
+    /* Fill flow key (direction-normalized: both directions of the same
+     * flow must produce the identical key so the reverse packet hits
+     * the same flow table entry) */
     if (ret == DPI_SUCCESS && info->l3_proto > 0) {
         /* Copy unified address structure */
         memcpy(&info->key.src_ip, &info->src_ip, sizeof(struct dpi_ip_addr));
@@ -622,9 +624,39 @@ int dpi_mbuf_parse(const struct rte_mbuf *mbuf, struct dpi_pkt_info *info)
         info->key.dst_port = info->dst_port;
         info->key.protocol = info->ip_proto;
         info->key.vlan_id = info->vlan_id;
+
+        dpi_flow_key_normalize(&info->key);
     }
 
     return ret;
+}
+
+void dpi_flow_key_normalize(struct flow_key *key)
+{
+    struct dpi_ip_addr tmp_ip;
+    uint16_t tmp_port;
+    int cmp;
+    bool swap;
+
+    if (key == NULL) {
+        return;
+    }
+
+    cmp = dpi_ip_addr_cmp(&key->src_ip, &key->dst_ip);
+    swap = (cmp > 0) ||
+           (cmp == 0 &&
+            rte_be_to_cpu_16(key->src_port) > rte_be_to_cpu_16(key->dst_port));
+
+    if (!swap) {
+        return;
+    }
+
+    tmp_ip = key->src_ip;
+    key->src_ip = key->dst_ip;
+    key->dst_ip = tmp_ip;
+    tmp_port = key->src_port;
+    key->src_port = key->dst_port;
+    key->dst_port = tmp_port;
 }
 
 int dpi_mbuf_get_flow_key(const struct rte_mbuf *mbuf, struct flow_key *key)
