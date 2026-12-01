@@ -396,8 +396,12 @@ int main(int argc, char **argv)
     /* Structured metadata output (optional): one JSONL file per worker */
     {
         const char *meta_out_dir = config_get_string("metadata", "output_dir", "");
+        uint64_t rotate_bytes =
+            (uint64_t)config_get_uint("metadata", "output_rotate_mb", 0) *
+            1024ULL * 1024ULL;
 
-        ret = metadata_output_init(meta_out_dir, g_app_config.num_workers);
+        ret = metadata_output_init(meta_out_dir, g_app_config.num_workers,
+                                   rotate_bytes);
         if (ret != DPI_SUCCESS) {
             LOG_WARN("Metadata output disabled: cannot open files in %s",
                      meta_out_dir);

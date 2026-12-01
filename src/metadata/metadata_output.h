@@ -34,11 +34,19 @@ extern "C" {
  * the data plane. Not configured (dir NULL or empty) is not an error:
  * output stays disabled.
  *
+ * When rotate_bytes is non-zero, a channel whose written size would
+ * exceed the threshold is rotated before the offending record: the
+ * current file is flushed and closed, and writing continues in
+ * <dir>/metadata_w<id>_<timestamp>.r<seq>.jsonl (seq starting at 1).
+ * If opening the next file fails, the channel disables itself.
+ *
  * @param dir Output directory (must exist)
  * @param num_workers Number of worker channels
+ * @param rotate_bytes Size threshold per file in bytes (0 = no rotation)
  * @return DPI_SUCCESS on success (including disabled), negative on failure
  */
-int metadata_output_init(const char *dir, uint32_t num_workers);
+int metadata_output_init(const char *dir, uint32_t num_workers,
+                         uint64_t rotate_bytes);
 
 /**
  * @brief Write one metadata record (already JSON-encoded) for a worker

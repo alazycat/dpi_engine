@@ -74,10 +74,10 @@ static void test_init_null_dir_disabled(void **state)
 {
     (void)state;
 
-    assert_int_equal(metadata_output_init(NULL, 2), DPI_SUCCESS);
+    assert_int_equal(metadata_output_init(NULL, 2, 0), DPI_SUCCESS);
     assert_false(metadata_output_enabled());
 
-    assert_int_equal(metadata_output_init("", 2), DPI_SUCCESS);
+    assert_int_equal(metadata_output_init("", 2, 0), DPI_SUCCESS);
     assert_false(metadata_output_enabled());
 }
 
@@ -85,7 +85,7 @@ static void test_init_zero_workers(void **state)
 {
     (void)state;
 
-    assert_int_equal(metadata_output_init("/tmp", 0), -DPI_EINVAL);
+    assert_int_equal(metadata_output_init("/tmp", 0, 0), -DPI_EINVAL);
     assert_false(metadata_output_enabled());
 }
 
@@ -93,7 +93,7 @@ static void test_init_bad_dir_fails(void **state)
 {
     (void)state;
 
-    assert_int_equal(metadata_output_init("/nonexistent_dir_for_dpi_test", 1),
+    assert_int_equal(metadata_output_init("/nonexistent_dir_for_dpi_test", 1, 0),
                      -DPI_EINVAL);
     assert_false(metadata_output_enabled());
 }
@@ -118,7 +118,7 @@ static void test_write_and_flush(void **state)
 
     (void)state;
 
-    assert_int_equal(metadata_output_init(g_test_dir, 1), DPI_SUCCESS);
+    assert_int_equal(metadata_output_init(g_test_dir, 1, 0), DPI_SUCCESS);
     assert_true(metadata_output_enabled());
 
     metadata_output_write(0, "{\"type\":\"DNS\",\"query_name\":\"a.com\"}");
@@ -143,7 +143,7 @@ static void test_worker_isolation(void **state)
 
     (void)state;
 
-    assert_int_equal(metadata_output_init(g_test_dir, 2), DPI_SUCCESS);
+    assert_int_equal(metadata_output_init(g_test_dir, 2, 0), DPI_SUCCESS);
 
     metadata_output_write(0, "{\"rec\":0}");
     metadata_output_write(1, "{\"rec\":1}");
@@ -172,7 +172,7 @@ static void test_invalid_worker_ignored(void **state)
 {
     (void)state;
 
-    assert_int_equal(metadata_output_init(g_test_dir, 1), DPI_SUCCESS);
+    assert_int_equal(metadata_output_init(g_test_dir, 1, 0), DPI_SUCCESS);
 
     /* Out-of-range worker ids must be ignored */
     metadata_output_write(1, "{\"rec\":1}");
@@ -190,7 +190,7 @@ static void test_cleanup_disables(void **state)
 
     (void)state;
 
-    assert_int_equal(metadata_output_init(g_test_dir, 1), DPI_SUCCESS);
+    assert_int_equal(metadata_output_init(g_test_dir, 1, 0), DPI_SUCCESS);
     assert_true(metadata_output_enabled());
     assert_true(metadata_output_get_path(0, path, sizeof(path)));
 
@@ -210,10 +210,10 @@ static void test_reinit_after_cleanup(void **state)
 
     (void)state;
 
-    assert_int_equal(metadata_output_init(g_test_dir, 1), DPI_SUCCESS);
+    assert_int_equal(metadata_output_init(g_test_dir, 1, 0), DPI_SUCCESS);
     metadata_output_cleanup();
 
-    assert_int_equal(metadata_output_init(g_test_dir, 1), DPI_SUCCESS);
+    assert_int_equal(metadata_output_init(g_test_dir, 1, 0), DPI_SUCCESS);
     assert_true(metadata_output_enabled());
 
     metadata_output_write(0, "{\"after\":1}");
@@ -237,10 +237,129 @@ static void test_write_null_json_ignored(void **state)
 {
     (void)state;
 
-    assert_int_equal(metadata_output_init(g_test_dir, 1), DPI_SUCCESS);
+    assert_int_equal(metadata_output_init(g_test_dir, 1, 0), DPI_SUCCESS);
 
     metadata_output_write(0, NULL);
     metadata_output_flush(0);
+}
+
+/* Strip cur_suffix from path and append new_suffix (e.g. derive the
+ * original ".jsonl" path or the ".r1.jsonl" path from a ".r2.jsonl") */
+static void build_rotated_path(const char *path, const char *cur_suffix,
+                               const char *new_suffix, char *buf, size_t size)
+{
+    size_t base_len = strlen(path) - strlen(cur_suffix);
+
+    assert_true(base_len + strlen(new_suffix) + 1 <= size);
+    memcpy(buf, path, base_len);
+    memcpy(buf + base_len, new_suffix, strlen(new_suffix) + 1);
+}
+
+static void read_file(const char *path, char *buf, size_t size)
+{
+    FILE *fp;
+    size_t n;
+
+    fp = fopen(path, "r");
+    assert_non_null(fp);
+    n = fread(buf, 1, size - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+}
+
+/* Records are 10 bytes each (9 + newline); threshold 20 rotates on the
+ * 3rd record, and again on the 5th */
+static void test_rotate_on_size_limit(void **state)
+{
+    char path[512];
+    char rotated[512];
+    char content[256];
+
+    (void)state;
+
+    assert_int_equal(metadata_output_init(g_test_dir, 1, 20), DPI_SUCCESS);
+    assert_true(metadata_output_get_path(0, path, sizeof(path)));
+    assert_null(strstr(path, ".r"));
+
+    /* Fill the first file up to the threshold exactly (2 x 10 bytes) */
+    metadata_output_write(0, "{\"rec\":0}");
+    metadata_output_write(0, "{\"rec\":1}");
+
+    /* 20 + 10 > 20: rotate before writing */
+    metadata_output_write(0, "{\"rec\":2}");
+    metadata_output_write(0, "{\"rec\":3}");
+    metadata_output_flush(0);
+
+    assert_true(metadata_output_get_path(0, path, sizeof(path)));
+    assert_non_null(strstr(path, ".r1.jsonl"));
+
+    /* 20 + 10 > 20: second rotation */
+    metadata_output_write(0, "{\"rec\":4}");
+    metadata_output_flush(0);
+
+    assert_true(metadata_output_get_path(0, path, sizeof(path)));
+    assert_non_null(strstr(path, ".r2.jsonl"));
+
+    /* First file keeps its original name and contents */
+    build_rotated_path(path, ".r2.jsonl", ".jsonl", rotated, sizeof(rotated));
+    read_file(rotated, content, sizeof(content));
+    assert_string_equal(content, "{\"rec\":0}\n{\"rec\":1}\n");
+
+    build_rotated_path(path, ".r2.jsonl", ".r1.jsonl", rotated, sizeof(rotated));
+    read_file(rotated, content, sizeof(content));
+    assert_string_equal(content, "{\"rec\":2}\n{\"rec\":3}\n");
+
+    read_file(path, content, sizeof(content));
+    assert_string_equal(content, "{\"rec\":4}\n");
+}
+
+static void test_rotate_disabled_zero(void **state)
+{
+    char path[512];
+    char content[512];
+
+    (void)state;
+
+    /* rotate_bytes = 0 must never rotate, regardless of volume */
+    assert_int_equal(metadata_output_init(g_test_dir, 1, 0), DPI_SUCCESS);
+    assert_true(metadata_output_get_path(0, path, sizeof(path)));
+
+    metadata_output_write(0, "{\"rec\":0}");
+    metadata_output_write(0, "{\"rec\":1}");
+    metadata_output_write(0, "{\"rec\":2}");
+    metadata_output_write(0, "{\"rec\":3}");
+    metadata_output_write(0, "{\"rec\":4}");
+    metadata_output_flush(0);
+
+    assert_true(metadata_output_get_path(0, path, sizeof(path)));
+    assert_null(strstr(path, ".r"));
+    read_file(path, content, sizeof(content));
+    assert_string_equal(content,
+        "{\"rec\":0}\n{\"rec\":1}\n{\"rec\":2}\n{\"rec\":3}\n{\"rec\":4}\n");
+}
+
+/* Oversized single record: rotates first, then the record lands whole
+ * in the fresh file */
+static void test_rotate_oversized_single_record(void **state)
+{
+    char path[512];
+    char content[256];
+
+    (void)state;
+
+    assert_int_equal(metadata_output_init(g_test_dir, 1, 20), DPI_SUCCESS);
+
+    metadata_output_write(0, "{\"rec\":0}");
+    metadata_output_write(0,
+        "{\"big\":\"0123456789012345678901234567890123456789\"}");
+    metadata_output_flush(0);
+
+    assert_true(metadata_output_get_path(0, path, sizeof(path)));
+    assert_non_null(strstr(path, ".r1.jsonl"));
+
+    read_file(path, content, sizeof(content));
+    assert_string_equal(content,
+        "{\"big\":\"0123456789012345678901234567890123456789\"}\n");
 }
 
 /* ============================================================================
@@ -263,6 +382,9 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_cleanup_disables, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_reinit_after_cleanup, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_write_null_json_ignored, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_rotate_on_size_limit, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_rotate_disabled_zero, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_rotate_oversized_single_record, dir_setup, dir_teardown),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
