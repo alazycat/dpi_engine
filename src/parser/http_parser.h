@@ -35,6 +35,7 @@ typedef struct proto_http_response {
     /* Response headers */
     char content_type[DPI_MAX_CONTENT_TYPE_LEN];    /**< Content-Type value (stripped of parameters) */
     char filename[DPI_MAX_HTTP_FILENAME_LEN];       /**< Filename from Content-Disposition */
+    char boundary[DPI_MAX_HTTP_BOUNDARY_LEN];       /**< multipart boundary (if multipart) */
     uint64_t content_length;        /**< Content-Length value */
 
     /* Transfer encoding */
@@ -46,14 +47,16 @@ typedef struct proto_http_response {
     /* Presence flags */
     bool has_content_length;        /**< Content-Length header present */
     bool has_content_disposition;   /**< Content-Disposition header present */
+    bool is_multipart;              /**< Content-Type is multipart/ */
 } proto_http_response_t;
 
 /**
  * @brief Parse HTTP response headers
  *
  * Parses the status line and headers of an HTTP response.
- * Extracts Content-Type, Content-Disposition filename, Content-Length,
- * Transfer-Encoding, and calculates the body offset.
+ * Extracts Content-Type (with multipart boundary), Content-Disposition
+ * filename, Content-Length, Transfer-Encoding, and calculates the body
+ * offset.
  *
  * @param data Raw HTTP response data
  * @param len Data length
@@ -65,6 +68,85 @@ typedef struct proto_http_response {
  */
 int parse_http_response(const uint8_t *data, uint32_t len,
                         proto_http_response_t *resp);
+
+/* ============================================================================
+ * HTTP Request Parsing
+ * ============================================================================ */
+
+/**
+ * @brief HTTP request header parsing result
+ *
+ * Contains extracted information from an HTTP request.
+ * Used by upload detection and other modules that need to parse raw HTTP.
+ */
+typedef struct proto_http_request {
+    /* Request line */
+    char method[DPI_MAX_HTTP_METHOD_LEN];   /**< Request method (GET, POST, ...) */
+    char uri[DPI_MAX_URL_LEN];              /**< Request URI */
+    char host[DPI_MAX_HOST_LEN];            /**< Host header */
+
+    /* Request headers */
+    char content_type[DPI_MAX_CONTENT_TYPE_LEN];    /**< Content-Type value (stripped of parameters) */
+    char boundary[DPI_MAX_HTTP_BOUNDARY_LEN];       /**< multipart boundary (if multipart) */
+    uint64_t content_length;        /**< Content-Length value */
+
+    /* Transfer encoding */
+    bool chunked;                   /**< Transfer-Encoding: chunked */
+
+    /* Parsing position */
+    uint32_t body_offset;           /**< Offset to HTTP body start */
+
+    /* Presence flags */
+    bool has_content_length;        /**< Content-Length header present */
+    bool is_multipart;              /**< Content-Type is multipart/ */
+} proto_http_request_t;
+
+/**
+ * @brief Parse HTTP request headers
+ *
+ * Parses the request line and headers of an HTTP request.
+ * Extracts method, URI, Host, Content-Type (with multipart boundary),
+ * Content-Length, Transfer-Encoding, and calculates the body offset.
+ * Tolerant of a missing HTTP/ version token (same as the response
+ * parser); requires at least a method and URI token on the first line.
+ *
+ * @param data Raw HTTP request data
+ * @param len Data length
+ * @param req Output: parsing result structure
+ * @return DPI_SUCCESS on success, negative error code on failure
+ *
+ * @note This function does not parse the HTTP body.
+ */
+int parse_http_request(const uint8_t *data, uint32_t len,
+                       proto_http_request_t *req);
+
+/* ============================================================================
+ * Chunked Body Decoding
+ * ============================================================================ */
+
+/**
+ * @brief Decode a chunked (Transfer-Encoding: chunked) body
+ *
+ * Reassembles hex-sized chunks into a contiguous buffer. Tolerates
+ * chunk extensions ("5;ext=1") and trailing headers after the
+ * terminating chunk. Line endings accept CRLF and bare LF.
+ *
+ * @param data Chunked body (starting at the first chunk-size line)
+ * @param len Data length
+ * @param out Output buffer (may be NULL to decode without storing,
+ *            in which case out_cap is ignored)
+ * @param out_cap Output buffer capacity
+ * @param out_len Output: decoded bytes written to out (never exceeds out_cap)
+ * @param consumed Output: input bytes consumed (complete only when
+ *                DPI_SUCCESS is returned)
+ * @return DPI_SUCCESS when the terminating chunk was reached;
+ *         -DPI_EAGAIN if input ended mid-stream (partial decode);
+ *         -DPI_EOVERFLOW when out_cap is exhausted (partial decode);
+ *         -DPI_EINVAL on malformed chunk framing
+ */
+int decode_http_chunked(const uint8_t *data, uint32_t len,
+                        uint8_t *out, uint32_t out_cap,
+                        uint32_t *out_len, uint32_t *consumed);
 
 #ifdef __cplusplus
 }

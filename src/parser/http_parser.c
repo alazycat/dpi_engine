@@ -12,6 +12,23 @@
 #include "common/log.h"
 
 /* ============================================================================
+ * Internal Types
+ * ============================================================================ */
+
+/* Header fields shared by the request and response parsers */
+struct http_hdr_fields {
+    char content_type[DPI_MAX_CONTENT_TYPE_LEN];
+    char boundary[DPI_MAX_HTTP_BOUNDARY_LEN];
+    char host[DPI_MAX_HOST_LEN];
+    char filename[DPI_MAX_HTTP_FILENAME_LEN];
+    uint64_t content_length;
+    bool chunked;
+    bool has_content_length;
+    bool has_content_disposition;
+    bool is_multipart;
+};
+
+/* ============================================================================
  * Internal Functions
  * ============================================================================ */
 
@@ -42,12 +59,157 @@ static int find_http_body(const uint8_t *data, uint32_t len, uint32_t *body_offs
         }
     }
 
-    if (offset >= len) {
+    /* offset == len means headers-only with an empty body (e.g. GET) */
+    if (offset > len) {
         return -DPI_EINVAL;
     }
 
     *body_offset = offset;
     return DPI_SUCCESS;
+}
+
+/**
+ * @brief Extract the multipart boundary parameter from a Content-Type line
+ *
+ * Handles quoted ("...") and bare values; bare values end at ';'.
+ */
+static void extract_boundary(const char *line, char *out, size_t size)
+{
+    const char *b = strcasestr(line, "boundary=");
+    const char *end;
+
+    if (b == NULL || size == 0) {
+        return;
+    }
+    b += strlen("boundary=");
+
+    if (*b == '"') {
+        b++;
+        end = strchr(b, '"');
+        if (end == NULL) {
+            return;
+        }
+    } else {
+        end = strchr(b, ';');
+        if (end == NULL) {
+            end = b + strlen(b);
+        }
+    }
+
+    if ((size_t)(end - b) + 1 > size) {
+        end = b + size - 1;
+    }
+    memcpy(out, b, (size_t)(end - b));
+    out[end - b] = '\0';
+}
+
+/**
+ * @brief Parse header lines until the blank line (or input end)
+ *
+ * Shared by the request and response parsers. Stops at the empty line
+ * separating headers from the body, or when input runs out (the caller
+ * decides whether that is acceptable via find_http_body).
+ */
+static void parse_header_lines(const char *ptr, const char *end,
+                               struct http_hdr_fields *f)
+{
+    const char *line_start, *line_end;
+    char line[512];
+
+    while (ptr < end) {
+        size_t line_len;
+
+        line_start = ptr;
+        line_end = memchr(ptr, '\n', (size_t)(end - ptr));
+        if (line_end == NULL) {
+            break;
+        }
+
+        /* Extract line (skip \r\n) */
+        line_len = (size_t)(line_end - line_start);
+        if (line_len > 0 && line_start[line_len - 1] == '\r') {
+            line_len--;
+        }
+
+        if (line_len == 0) {
+            /* End of headers */
+            break;
+        }
+
+        /* Copy line and null-terminate */
+        if (line_len >= sizeof(line)) {
+            line_len = sizeof(line) - 1;
+        }
+        memcpy(line, line_start, line_len);
+        line[line_len] = '\0';
+
+        /* Parse Host */
+        if (strncasecmp(line, "Host:", 5) == 0) {
+            char *start = line + 5;
+            while (*start == ' ') start++;
+            dpi_strlcpy(f->host, start, sizeof(f->host));
+        }
+        /* Parse Content-Length */
+        else if (strncasecmp(line, "Content-Length:", 15) == 0) {
+            f->content_length = strtoull(line + 15, NULL, 10);
+            f->has_content_length = true;
+        }
+        /* Parse Content-Type (with multipart boundary) */
+        else if (strncasecmp(line, "Content-Type:", 13) == 0) {
+            char *start = line + 13;
+            while (*start == ' ') start++;
+            dpi_strlcpy(f->content_type, start, sizeof(f->content_type));
+            /* Remove trailing parameters */
+            char *semi = strchr(f->content_type, ';');
+            if (semi) *semi = '\0';
+            /* Multipart boundary */
+            if (strncasecmp(f->content_type, "multipart/", 10) == 0) {
+                f->is_multipart = true;
+                extract_boundary(line, f->boundary, sizeof(f->boundary));
+            }
+        }
+        /* Parse Content-Disposition for filename */
+        else if (strncasecmp(line, "Content-Disposition:", 20) == 0) {
+            f->has_content_disposition = true;
+            const char *fn = strstr(line, "filename=");
+            if (fn != NULL) {
+                fn += strlen("filename=");
+                if (*fn == '"') {
+                    fn++;
+                    const char *end_quote = strchr(fn, '"');
+                    if (end_quote) {
+                        size_t fn_len = (size_t)(end_quote - fn);
+                        dpi_strlcpy(f->filename, fn,
+                                    fn_len + 1 < sizeof(f->filename) ?
+                                    fn_len + 1 : sizeof(f->filename));
+                    }
+                } else {
+                    /* No quotes, take until the first parameter
+                     * separator (';' separates header parameters per
+                     * RFC 6266, so it wins over spaces in the value),
+                     * or end of line */
+                    const char *end_fn = strchr(fn, ';');
+                    if (end_fn == NULL) {
+                        end_fn = strchr(fn, ' ');
+                    }
+                    if (end_fn) {
+                        size_t fn_len = (size_t)(end_fn - fn);
+                        dpi_strlcpy(f->filename, fn, fn_len + 1);
+                    } else {
+                        dpi_strlcpy(f->filename, fn, sizeof(f->filename));
+                    }
+                }
+            }
+        }
+        /* Check for Transfer-Encoding: chunked */
+        else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
+            if (strcasestr(line + 18, "chunked") != NULL) {
+                f->chunked = true;
+            }
+        }
+
+        ptr = line_end + 1;
+    }
 }
 
 /* ============================================================================
@@ -58,9 +220,8 @@ int parse_http_response(const uint8_t *data, uint32_t len,
                         proto_http_response_t *resp)
 {
     const char *ptr = (const char *)data;
-    const char *end = ptr + len;
-    const char *line_start, *line_end;
-    char line[512];
+    const char *line_end;
+    struct http_hdr_fields fields;
     int ret;
 
     if (data == NULL || resp == NULL) {
@@ -73,6 +234,7 @@ int parse_http_response(const uint8_t *data, uint32_t len,
 
     /* Initialize output */
     memset(resp, 0, sizeof(proto_http_response_t));
+    memset(&fields, 0, sizeof(fields));
 
     /* Parse status line: HTTP/1.1 XXX Reason */
     line_end = memchr(ptr, '\n', len);
@@ -103,90 +265,18 @@ int parse_http_response(const uint8_t *data, uint32_t len,
         }
     }
 
-    ptr = line_end + 1;
-
     /* Parse headers */
-    while (ptr < end) {
-        line_start = ptr;
-        line_end = memchr(ptr, '\n', end - ptr);
-        if (line_end == NULL) {
-            break;
-        }
+    parse_header_lines(line_end + 1, ptr + len, &fields);
 
-        /* Extract line (skip \r\n) */
-        size_t line_len = line_end - line_start;
-        if (line_len > 0 && line_start[line_len - 1] == '\r') {
-            line_len--;
-        }
-
-        if (line_len == 0) {
-            /* End of headers */
-            break;
-        }
-
-        /* Copy line and null-terminate */
-        if (line_len >= sizeof(line)) {
-            line_len = sizeof(line) - 1;
-        }
-        memcpy(line, line_start, line_len);
-        line[line_len] = '\0';
-
-        /* Parse Content-Length */
-        if (strncasecmp(line, "Content-Length:", 15) == 0) {
-            resp->content_length = strtoull(line + 15, NULL, 10);
-            resp->has_content_length = true;
-        }
-        /* Parse Content-Type */
-        else if (strncasecmp(line, "Content-Type:", 13) == 0) {
-            char *start = line + 13;
-            while (*start == ' ') start++;
-            dpi_strlcpy(resp->content_type, start, sizeof(resp->content_type));
-            /* Remove trailing parameters */
-            char *semi = strchr(resp->content_type, ';');
-            if (semi) *semi = '\0';
-        }
-        /* Parse Content-Disposition for filename */
-        else if (strncasecmp(line, "Content-Disposition:", 20) == 0) {
-            resp->has_content_disposition = true;
-            const char *fn = strstr(line, "filename=");
-            if (fn != NULL) {
-                fn += 9;  /* Skip "filename=" */
-                if (*fn == '"') {
-                    fn++;
-                    const char *end_quote = strchr(fn, '"');
-                    if (end_quote) {
-                        size_t fn_len = end_quote - fn;
-                        dpi_strlcpy(resp->filename, fn,
-                                    fn_len + 1 < sizeof(resp->filename) ?
-                                    fn_len + 1 : sizeof(resp->filename));
-                    }
-                } else {
-                    /* No quotes, take until the first parameter
-                     * separator (';' separates header parameters per
-                     * RFC 6266, so it wins over spaces in the value),
-                     * or end of line */
-                    const char *end_fn = strchr(fn, ';');
-                    if (end_fn == NULL) {
-                        end_fn = strchr(fn, ' ');
-                    }
-                    if (end_fn) {
-                        size_t fn_len = end_fn - fn;
-                        dpi_strlcpy(resp->filename, fn, fn_len + 1);
-                    } else {
-                        dpi_strlcpy(resp->filename, fn, sizeof(resp->filename));
-                    }
-                }
-            }
-        }
-        /* Check for Transfer-Encoding: chunked */
-        else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
-            if (strcasestr(line + 18, "chunked") != NULL) {
-                resp->chunked = true;
-            }
-        }
-
-        ptr = line_end + 1;
-    }
+    resp->content_length = fields.content_length;
+    resp->has_content_length = fields.has_content_length;
+    resp->has_content_disposition = fields.has_content_disposition;
+    resp->chunked = fields.chunked;
+    resp->is_multipart = fields.is_multipart;
+    dpi_strlcpy(resp->content_type, fields.content_type,
+                sizeof(resp->content_type));
+    dpi_strlcpy(resp->filename, fields.filename, sizeof(resp->filename));
+    dpi_strlcpy(resp->boundary, fields.boundary, sizeof(resp->boundary));
 
     /* Find body offset */
     ret = find_http_body(data, len, &resp->body_offset);
@@ -195,4 +285,190 @@ int parse_http_response(const uint8_t *data, uint32_t len,
     }
 
     return DPI_SUCCESS;
+}
+
+int parse_http_request(const uint8_t *data, uint32_t len,
+                       proto_http_request_t *req)
+{
+    const char *ptr = (const char *)data;
+    const char *line_end, *token;
+    struct http_hdr_fields fields;
+    int ret;
+
+    if (data == NULL || req == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    if (len < 16) {
+        return -DPI_EINVAL;
+    }
+
+    /* Initialize output */
+    memset(req, 0, sizeof(proto_http_request_t));
+    memset(&fields, 0, sizeof(fields));
+
+    /* Parse request line: METHOD URI HTTP/x.x */
+    line_end = memchr(ptr, '\n', len);
+    if (line_end == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    /* Method: token before the first space */
+    token = ptr;
+    while (ptr < line_end && *ptr != ' ' && *ptr != '\r') {
+        ptr++;
+    }
+    if (ptr == token || ptr >= line_end || *ptr != ' ') {
+        return -DPI_EINVAL;
+    }
+    dpi_strlcpy(req->method, token,
+                (size_t)(ptr - token) + 1 < sizeof(req->method) ?
+                (size_t)(ptr - token) + 1 : sizeof(req->method));
+
+    /* URI: token after the spaces */
+    while (ptr < line_end && *ptr == ' ') {
+        ptr++;
+    }
+    token = ptr;
+    while (ptr < line_end && *ptr != ' ' && *ptr != '\r') {
+        ptr++;
+    }
+    if (ptr == token) {
+        return -DPI_EINVAL;
+    }
+    /* RFC 7230 request-target: origin-form starts with '/', asterisk-form
+     * is '*'. Anything else (e.g. mistaking the version token for the
+     * URI when the target is missing) is not a valid request line. */
+    if (*token != '/' && *token != '*') {
+        return -DPI_EINVAL;
+    }
+    dpi_strlcpy(req->uri, token,
+                (size_t)(ptr - token) + 1 < sizeof(req->uri) ?
+                (size_t)(ptr - token) + 1 : sizeof(req->uri));
+
+    /* Parse headers */
+    parse_header_lines(line_end + 1, (const char *)data + len, &fields);
+
+    req->content_length = fields.content_length;
+    req->has_content_length = fields.has_content_length;
+    req->chunked = fields.chunked;
+    req->is_multipart = fields.is_multipart;
+    dpi_strlcpy(req->host, fields.host, sizeof(req->host));
+    dpi_strlcpy(req->content_type, fields.content_type,
+                sizeof(req->content_type));
+    dpi_strlcpy(req->boundary, fields.boundary, sizeof(req->boundary));
+
+    /* Find body offset */
+    ret = find_http_body(data, len, &req->body_offset);
+    if (ret != DPI_SUCCESS) {
+        return ret;
+    }
+
+    return DPI_SUCCESS;
+}
+
+int decode_http_chunked(const uint8_t *data, uint32_t len,
+                        uint8_t *out, uint32_t out_cap,
+                        uint32_t *out_len, uint32_t *consumed)
+{
+    uint32_t pos = 0;
+    uint32_t written = 0;
+
+    /* Pure function: no partial state on failure */
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (consumed != NULL) {
+        *consumed = 0;
+    }
+
+    if (data == NULL || out_len == NULL || consumed == NULL) {
+        return -DPI_EINVAL;
+    }
+    if (out == NULL && out_cap > 0) {
+        return -DPI_EINVAL;
+    }
+
+    for (;;) {
+        uint32_t size = 0;
+        int digits = 0;
+
+        /* Chunk-size line: HEXDIG[;ext] line-ending */
+        while (pos < len && data[pos] != '\r' && data[pos] != '\n') {
+            char c = (char)data[pos];
+            int v;
+
+            if (c == ';') {
+                /* Chunk extension: skip to line ending */
+                while (pos < len && data[pos] != '\r' && data[pos] != '\n') {
+                    pos++;
+                }
+                break;
+            }
+            if (c >= '0' && c <= '9') {
+                v = c - '0';
+            } else if (c >= 'a' && c <= 'f') {
+                v = c - 'a' + 10;
+            } else if (c >= 'A' && c <= 'F') {
+                v = c - 'A' + 10;
+            } else {
+                return -DPI_EINVAL;
+            }
+            if (digits >= 8) {
+                return -DPI_EINVAL;
+            }
+            size = size * 16 + (uint32_t)v;
+            digits++;
+            pos++;
+        }
+        if (digits == 0) {
+            return -DPI_EINVAL;
+        }
+
+        /* Line ending after the size */
+        if (pos < len && data[pos] == '\r') {
+            pos++;
+        }
+        if (pos >= len) {
+            return -DPI_EAGAIN;
+        }
+        if (data[pos] != '\n') {
+            return -DPI_EINVAL;
+        }
+        pos++;
+
+        if (size == 0) {
+            /* Terminating chunk: everything after (trailers, final
+             * CRLF) is consumed; its content carries no extracted
+             * information */
+            *out_len = written;
+            *consumed = len;
+            return DPI_SUCCESS;
+        }
+
+        /* Chunk payload */
+        if (pos + size > len) {
+            return -DPI_EAGAIN;
+        }
+        if (out != NULL && written + size > out_cap) {
+            return -DPI_EOVERFLOW;
+        }
+        if (out != NULL) {
+            memcpy(out + written, data + pos, size);
+        }
+        written += size;
+        pos += size;
+
+        /* Line ending after the payload */
+        if (pos < len && data[pos] == '\r') {
+            pos++;
+        }
+        if (pos >= len) {
+            return -DPI_EAGAIN;
+        }
+        if (data[pos] != '\n') {
+            return -DPI_EINVAL;
+        }
+        pos++;
+    }
 }

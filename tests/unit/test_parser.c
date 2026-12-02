@@ -332,6 +332,300 @@ static void test_body_offset_exact(void **state)
 }
 
 /* ============================================================================
+ * HTTP request parsing
+ * ============================================================================ */
+
+static void test_request_null_args(void **state)
+{
+    proto_http_request_t req;
+
+    (void)state;
+
+    assert_int_equal(parse_http_request(NULL, 100, &req), -DPI_EINVAL);
+    assert_int_equal(parse_http_request((const uint8_t *)"POST /x HTTP/1.1", 16,
+                                         NULL),
+                     -DPI_EINVAL);
+}
+
+static void test_request_too_short_or_malformed(void **state)
+{
+    proto_http_request_t req;
+
+    (void)state;
+
+    assert_int_equal(parse_http_request((const uint8_t *)"POST /u", 7, &req),
+                     -DPI_EINVAL);
+    /* No space after method */
+    assert_int_equal(parse_http_request((const uint8_t *)"POST/u HTTP/1.1\r\n"
+                                        "Content-Length: 1\r\n\r\nz", 36, &req),
+                     -DPI_EINVAL);
+}
+
+static void test_request_basic(void **state)
+{
+    const char *raw = "POST /upload/report.pdf HTTP/1.1\r\n"
+                      "Host: files.example.com\r\n"
+                      "Content-Type: application/pdf\r\n"
+                      "Content-Length: 4096\r\n"
+                      "\r\n"
+                      "BODY";
+    proto_http_request_t req;
+
+    (void)state;
+
+    assert_int_equal(parse_http_request((const uint8_t *)raw,
+                                        (uint32_t)strlen(raw), &req),
+                     DPI_SUCCESS);
+    assert_string_equal(req.method, "POST");
+    assert_string_equal(req.uri, "/upload/report.pdf");
+    assert_string_equal(req.host, "files.example.com");
+    assert_string_equal(req.content_type, "application/pdf");
+    assert_true(req.has_content_length);
+    assert_int_equal(req.content_length, 4096);
+    assert_false(req.chunked);
+    assert_false(req.is_multipart);
+    assert_int_equal(req.body_offset, body_offset_of(raw));
+}
+
+static void test_request_get_no_body(void **state)
+{
+    const char *raw = "GET /index.html HTTP/1.1\r\nHost: a.example.com\r\n\r\n";
+    proto_http_request_t req;
+
+    (void)state;
+
+    assert_int_equal(parse_http_request((const uint8_t *)raw,
+                                        (uint32_t)strlen(raw), &req),
+                     DPI_SUCCESS);
+    assert_string_equal(req.method, "GET");
+    assert_string_equal(req.uri, "/index.html");
+    assert_false(req.has_content_length);
+    assert_int_equal(req.body_offset, body_offset_of(raw));
+}
+
+static void test_request_missing_uri_token(void **state)
+{
+    proto_http_request_t req;
+    const char *raw = "GET  HTTP/1.1\r\nHost: a\r\n\r\nxxxx";
+
+    (void)state;
+
+    /* Method followed by spaces but no URI token */
+    assert_int_equal(parse_http_request((const uint8_t *)raw,
+                                        (uint32_t)strlen(raw), &req),
+                     -DPI_EINVAL);
+}
+
+/* ============================================================================
+ * multipart boundary extraction
+ * ============================================================================ */
+
+static void test_multipart_boundary_quoted(void **state)
+{
+    const char *raw = "POST /upload HTTP/1.1\r\n"
+                      "Host: h\r\n"
+                      "Content-Type: multipart/form-data; "
+                      "boundary=\"----WebKitFormBoundaryABC123\"\r\n"
+                      "Content-Length: 10\r\n\r\n0123456789";
+    proto_http_request_t req;
+
+    (void)state;
+
+    assert_int_equal(parse_http_request((const uint8_t *)raw,
+                                        (uint32_t)strlen(raw), &req),
+                     DPI_SUCCESS);
+    assert_true(req.is_multipart);
+    assert_string_equal(req.content_type, "multipart/form-data");
+    assert_string_equal(req.boundary, "----WebKitFormBoundaryABC123");
+}
+
+static void test_multipart_boundary_unquoted(void **state)
+{
+    const char *raw = "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: multipart/mixed; boundary=sep42; "
+                      "charset=binary\r\n"
+                      "Content-Length: 3\r\n\r\nabc";
+    proto_http_response_t resp;
+
+    (void)state;
+
+    assert_int_equal(parse_str(raw, &resp), DPI_SUCCESS);
+    assert_true(resp.is_multipart);
+    assert_string_equal(resp.boundary, "sep42");
+}
+
+static void test_not_multipart_no_boundary(void **state)
+{
+    proto_http_request_t req;
+    const char *raw = "POST /a HTTP/1.1\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Content-Length: 2\r\n\r\n{}";
+
+    (void)state;
+
+    assert_int_equal(parse_http_request((const uint8_t *)raw,
+                                        (uint32_t)strlen(raw), &req),
+                     DPI_SUCCESS);
+    assert_false(req.is_multipart);
+    assert_int_equal(req.boundary[0], '\0');
+}
+
+static void test_boundary_case_insensitive(void **state)
+{
+    const char *raw = "POST /a HTTP/1.1\r\n"
+                      "Content-Type: multipart/form-data; BOUNDARY=CapBound\r\n"
+                      "Content-Length: 2\r\n\r\n{}";
+    proto_http_request_t req;
+
+    (void)state;
+
+    assert_int_equal(parse_http_request((const uint8_t *)raw,
+                                        (uint32_t)strlen(raw), &req),
+                     DPI_SUCCESS);
+    assert_true(req.is_multipart);
+    assert_string_equal(req.boundary, "CapBound");
+}
+
+/* ============================================================================
+ * chunked body decoding
+ * ============================================================================ */
+
+static void test_chunked_decode_single(void **state)
+{
+    const char *raw = "5\r\nhello\r\n0\r\n\r\n";
+    uint8_t out[64];
+    uint32_t out_len = 0, consumed = 0;
+
+    (void)state;
+
+    assert_int_equal(decode_http_chunked((const uint8_t *)raw,
+                                         (uint32_t)strlen(raw),
+                                         out, sizeof(out), &out_len, &consumed),
+                     DPI_SUCCESS);
+    assert_int_equal(out_len, 5);
+    assert_int_equal(memcmp(out, "hello", 5), 0);
+    assert_int_equal(consumed, strlen(raw));
+}
+
+static void test_chunked_decode_multi_and_ext(void **state)
+{
+    const char *raw = "3;ext=1\r\nabc\r\n4\r\ndefg\r\n0\r\n\r\n";
+    uint8_t out[64];
+    uint32_t out_len = 0, consumed = 0;
+
+    (void)state;
+
+    assert_int_equal(decode_http_chunked((const uint8_t *)raw,
+                                         (uint32_t)strlen(raw),
+                                         out, sizeof(out), &out_len, &consumed),
+                     DPI_SUCCESS);
+    assert_int_equal(out_len, 7);
+    assert_int_equal(memcmp(out, "abcdefg", 7), 0);
+    assert_int_equal(consumed, strlen(raw));
+}
+
+static void test_chunked_decode_with_trailers(void **state)
+{
+    const char *raw = "2\r\nhi\r\n0\r\nX-Trailer: v\r\n\r\n";
+    uint8_t out[64];
+    uint32_t out_len = 0, consumed = 0;
+
+    (void)state;
+
+    assert_int_equal(decode_http_chunked((const uint8_t *)raw,
+                                         (uint32_t)strlen(raw),
+                                         out, sizeof(out), &out_len, &consumed),
+                     DPI_SUCCESS);
+    assert_int_equal(out_len, 2);
+    assert_int_equal(consumed, strlen(raw));
+}
+
+static void test_chunked_decode_uppercase_hex(void **state)
+{
+    const char *raw = "A\r\n0123456789\r\n0\r\n\r\n";
+    uint8_t out[64];
+    uint32_t out_len = 0, consumed = 0;
+
+    (void)state;
+
+    assert_int_equal(decode_http_chunked((const uint8_t *)raw,
+                                         (uint32_t)strlen(raw),
+                                         out, sizeof(out), &out_len, &consumed),
+                     DPI_SUCCESS);
+    assert_int_equal(out_len, 10);
+}
+
+static void test_chunked_decode_null_out_counts(void **state)
+{
+    const char *raw = "4\r\nabcd\r\n0\r\n\r\n";
+    uint32_t out_len = 99, consumed = 99;
+
+    (void)state;
+
+    /* NULL out with zero cap: measure-only decode */
+    assert_int_equal(decode_http_chunked((const uint8_t *)raw,
+                                         (uint32_t)strlen(raw),
+                                         NULL, 0, &out_len, &consumed),
+                     DPI_SUCCESS);
+    assert_int_equal(out_len, 4);
+    assert_int_equal(consumed, strlen(raw));
+}
+
+static void test_chunked_decode_incomplete_eagain(void **state)
+{
+    const char *raw = "10\r\nonly5";
+    uint32_t out_len = 99, consumed = 99;
+
+    (void)state;
+
+    /* Payload announces 16 bytes but only 5 present */
+    assert_int_equal(decode_http_chunked((const uint8_t *)raw,
+                                         (uint32_t)strlen(raw),
+                                         (uint8_t[64]){0}, 64,
+                                         &out_len, &consumed),
+                     -DPI_EAGAIN);
+    /* No partial state on failure */
+    assert_int_equal(out_len, 0);
+    assert_int_equal(consumed, 0);
+}
+
+static void test_chunked_decode_overflow(void **state)
+{
+    const char *raw = "8\r\n12345678\r\n0\r\n\r\n";
+    uint8_t out[4];
+    uint32_t out_len = 99, consumed = 99;
+
+    (void)state;
+
+    assert_int_equal(decode_http_chunked((const uint8_t *)raw,
+                                         (uint32_t)strlen(raw),
+                                         out, sizeof(out), &out_len, &consumed),
+                     -DPI_EOVERFLOW);
+    assert_int_equal(out_len, 0);
+    assert_int_equal(consumed, 0);
+}
+
+static void test_chunked_decode_bad_framing(void **state)
+{
+    uint32_t out_len = 99, consumed = 99;
+
+    (void)state;
+
+    /* Non-hex size */
+    assert_int_equal(decode_http_chunked((const uint8_t *)"xyz\r\n", 5,
+                                         (uint8_t[16]){0}, 16,
+                                         &out_len, &consumed),
+                     -DPI_EINVAL);
+    /* Missing blank line before payload data end */
+    assert_int_equal(decode_http_chunked((const uint8_t *)"3\nabcX", 6,
+                                         (uint8_t[16]){0}, 16,
+                                         &out_len, &consumed),
+                     -DPI_EINVAL);
+    assert_int_equal(out_len, 0);
+    assert_int_equal(consumed, 0);
+}
+
+/* ============================================================================
  * Test Group
  * ============================================================================ */
 
@@ -355,6 +649,23 @@ int main(void)
         cmocka_unit_test(test_chunked),
         cmocka_unit_test(test_body_offset_lf_only),
         cmocka_unit_test(test_body_offset_exact),
+        cmocka_unit_test(test_request_null_args),
+        cmocka_unit_test(test_request_too_short_or_malformed),
+        cmocka_unit_test(test_request_basic),
+        cmocka_unit_test(test_request_get_no_body),
+        cmocka_unit_test(test_request_missing_uri_token),
+        cmocka_unit_test(test_multipart_boundary_quoted),
+        cmocka_unit_test(test_multipart_boundary_unquoted),
+        cmocka_unit_test(test_not_multipart_no_boundary),
+        cmocka_unit_test(test_boundary_case_insensitive),
+        cmocka_unit_test(test_chunked_decode_single),
+        cmocka_unit_test(test_chunked_decode_multi_and_ext),
+        cmocka_unit_test(test_chunked_decode_with_trailers),
+        cmocka_unit_test(test_chunked_decode_uppercase_hex),
+        cmocka_unit_test(test_chunked_decode_null_out_counts),
+        cmocka_unit_test(test_chunked_decode_incomplete_eagain),
+        cmocka_unit_test(test_chunked_decode_overflow),
+        cmocka_unit_test(test_chunked_decode_bad_framing),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
