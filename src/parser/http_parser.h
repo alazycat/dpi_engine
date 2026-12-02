@@ -148,6 +148,42 @@ int decode_http_chunked(const uint8_t *data, uint32_t len,
                         uint8_t *out, uint32_t out_cap,
                         uint32_t *out_len, uint32_t *consumed);
 
+/* ============================================================================
+ * Multipart Body Parsing
+ * ============================================================================ */
+
+/**
+ * @brief A file-carrying part inside a multipart body
+ */
+typedef struct proto_multipart_part {
+    char name[DPI_MAX_HTTP_PART_NAME_LEN];          /**< form-field name */
+    char filename[DPI_MAX_HTTP_FILENAME_LEN];       /**< uploaded filename */
+    char content_type[DPI_MAX_CONTENT_TYPE_LEN];    /**< part Content-Type */
+    uint32_t body_offset;   /**< part body start (absolute offset in input) */
+    uint32_t body_len;      /**< part body bytes (excludes the CRLF before
+                             *   the next boundary delimiter) */
+    bool has_filename;      /**< part carried a filename parameter */
+} proto_multipart_part_t;
+
+/**
+ * @brief Find the first file part in a multipart body
+ *
+ * Scans parts of a multipart body (boundary from the Content-Type
+ * header, see parse_http_request). Returns the first part that carries
+ * a filename parameter, typically the uploaded file of a form upload.
+ *
+ * @param data Multipart body (starting at the first boundary delimiter)
+ * @param len Body length
+ * @param boundary Boundary string (without the leading "--")
+ * @param part Output: the matching part
+ * @return DPI_SUCCESS when a file part was found; -DPI_ENOENT when the
+ *         body contains no file part (normal for text-only forms);
+ *         -DPI_EINVAL on bad arguments or malformed framing
+ */
+int find_multipart_file_part(const uint8_t *data, uint32_t len,
+                             const char *boundary,
+                             proto_multipart_part_t *part);
+
 #ifdef __cplusplus
 }
 #endif

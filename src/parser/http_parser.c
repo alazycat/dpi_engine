@@ -104,6 +104,47 @@ static void extract_boundary(const char *line, char *out, size_t size)
 }
 
 /**
+ * @brief Extract "param=value" from a header line
+ *
+ * Value may be quoted ("...") or bare; a bare value ends at ';'
+ * (';' separates header parameters per RFC 6266, so it wins over
+ * spaces in the value). Writes a NUL-terminated value to out.
+ * @return true when the parameter was present.
+ */
+static bool extract_header_param(const char *line, const char *param,
+                                 char *out, size_t size)
+{
+    const char *v = strcasestr(line, param);
+    const char *end;
+    size_t plen = strlen(param);
+
+    if (v == NULL || size == 0) {
+        return false;
+    }
+    v += plen;
+
+    if (*v == '"') {
+        v++;
+        end = strchr(v, '"');
+        if (end == NULL) {
+            return false;
+        }
+    } else {
+        end = strchr(v, ';');
+        if (end == NULL) {
+            end = v + strlen(v);
+        }
+    }
+
+    if ((size_t)(end - v) + 1 > size) {
+        end = v + size - 1;
+    }
+    memcpy(out, v, (size_t)(end - v));
+    out[end - v] = '\0';
+    return true;
+}
+
+/**
  * @brief Parse header lines until the blank line (or input end)
  *
  * Shared by the request and response parsers. Stops at the empty line
@@ -171,35 +212,8 @@ static void parse_header_lines(const char *ptr, const char *end,
         /* Parse Content-Disposition for filename */
         else if (strncasecmp(line, "Content-Disposition:", 20) == 0) {
             f->has_content_disposition = true;
-            const char *fn = strstr(line, "filename=");
-            if (fn != NULL) {
-                fn += strlen("filename=");
-                if (*fn == '"') {
-                    fn++;
-                    const char *end_quote = strchr(fn, '"');
-                    if (end_quote) {
-                        size_t fn_len = (size_t)(end_quote - fn);
-                        dpi_strlcpy(f->filename, fn,
-                                    fn_len + 1 < sizeof(f->filename) ?
-                                    fn_len + 1 : sizeof(f->filename));
-                    }
-                } else {
-                    /* No quotes, take until the first parameter
-                     * separator (';' separates header parameters per
-                     * RFC 6266, so it wins over spaces in the value),
-                     * or end of line */
-                    const char *end_fn = strchr(fn, ';');
-                    if (end_fn == NULL) {
-                        end_fn = strchr(fn, ' ');
-                    }
-                    if (end_fn) {
-                        size_t fn_len = (size_t)(end_fn - fn);
-                        dpi_strlcpy(f->filename, fn, fn_len + 1);
-                    } else {
-                        dpi_strlcpy(f->filename, fn, sizeof(f->filename));
-                    }
-                }
-            }
+            extract_header_param(line, "filename=", f->filename,
+                                 sizeof(f->filename));
         }
         /* Check for Transfer-Encoding: chunked */
         else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
@@ -472,3 +486,157 @@ int decode_http_chunked(const uint8_t *data, uint32_t len,
         pos++;
     }
 }
+
+/* ============================================================================
+ * Multipart Body Parsing
+ * ============================================================================ */
+
+/**
+ * @brief Parse one part's header block
+ *
+ * Parses Content-Disposition (name/filename) and Content-Type lines
+ * within [ptr, hdr_end).
+ */
+static void parse_part_headers(const char *ptr, const char *hdr_end,
+                               proto_multipart_part_t *part)
+{
+    const char *line_start, *line_end;
+    char line[512];
+
+    while (ptr < hdr_end) {
+        size_t line_len;
+
+        line_start = ptr;
+        line_end = memchr(ptr, '\n', (size_t)(hdr_end - ptr));
+        if (line_end == NULL) {
+            break;
+        }
+
+        line_len = (size_t)(line_end - line_start);
+        if (line_len > 0 && line_start[line_len - 1] == '\r') {
+            line_len--;
+        }
+        if (line_len == 0) {
+            /* Blank line: end of the part header block */
+            break;
+        }
+
+        if (line_len >= sizeof(line)) {
+            line_len = sizeof(line) - 1;
+        }
+        memcpy(line, line_start, line_len);
+        line[line_len] = '\0';
+
+        if (strncasecmp(line, "Content-Disposition:", 20) == 0) {
+            extract_header_param(line, "name=", part->name,
+                                 sizeof(part->name));
+            if (extract_header_param(line, "filename=", part->filename,
+                                     sizeof(part->filename))) {
+                part->has_filename = true;
+            }
+        } else if (strncasecmp(line, "Content-Type:", 13) == 0) {
+            char *start = line + 13;
+            while (*start == ' ') start++;
+            dpi_strlcpy(part->content_type, start,
+                        sizeof(part->content_type));
+            char *semi = strchr(part->content_type, ';');
+            if (semi) *semi = '\0';
+        }
+
+        ptr = line_end + 1;
+    }
+}
+
+int find_multipart_file_part(const uint8_t *data, uint32_t len,
+                             const char *boundary,
+                             proto_multipart_part_t *part)
+{
+    char delim[DPI_MAX_HTTP_BOUNDARY_LEN + 4];      /* "--" + boundary */
+    char body_end_delim[DPI_MAX_HTTP_BOUNDARY_LEN + 6]; /* CRLF + "--" + boundary */
+    size_t delim_len, body_end_len;
+    const char *ptr, *end;
+    const char *d;
+
+    if (data == NULL || part == NULL || boundary == NULL ||
+        boundary[0] == '\0') {
+        return -DPI_EINVAL;
+    }
+
+    memset(part, 0, sizeof(proto_multipart_part_t));
+
+    end = (const char *)data + len;
+    snprintf(delim, sizeof(delim), "--%s", boundary);
+    delim_len = strlen(delim);
+    snprintf(body_end_delim, sizeof(body_end_delim), "\r\n--%s", boundary);
+    body_end_len = strlen(body_end_delim);
+
+    /* First boundary delimiter (skips any preamble) */
+    d = memmem(data, len, delim, delim_len);
+    if (d == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    ptr = d + delim_len;
+    for (;;) {
+        const char *hdr_end, *body_start, *hit;
+        size_t remain;
+
+        memset(part, 0, sizeof(proto_multipart_part_t));
+
+        /* Boundary line ending: skip transport padding, accept CRLF
+         * and bare LF; "--" right after the boundary text marks the
+         * final delimiter */
+        while (ptr < end && *ptr == ' ') ptr++;
+        if (ptr < end && *ptr == '\r') ptr++;
+        if (ptr >= end) return -DPI_EINVAL;
+        if (*ptr == '-') {
+            return -DPI_ENOENT;
+        }
+        if (*ptr != '\n') return -DPI_EINVAL;
+        ptr++;
+
+        /* Part header block: up to the blank line. The parse range
+         * extends to the whole remaining input — parse_part_headers
+         * stops at the blank line, so the last header line's ending
+         * is always inside the range (a [ptr, hdr_end) range would
+         * chop the final CRLF and silently drop the last line). */
+        hdr_end = memmem(ptr, (size_t)(end - ptr), "\r\n\r\n", 4);
+        if (hdr_end != NULL) {
+            body_start = hdr_end + 4;
+        } else {
+            hdr_end = memmem(ptr, (size_t)(end - ptr), "\n\n", 2);
+            if (hdr_end == NULL) {
+                return -DPI_EINVAL;
+            }
+            body_start = hdr_end + 2;
+        }
+
+        parse_part_headers(ptr, end, part);
+
+        /* Part body ends at the CRLF preceding the next delimiter */
+        remain = (size_t)(end - body_start);
+        hit = memmem(body_start, remain, body_end_delim, body_end_len);
+        if (hit == NULL && remain >= delim_len &&
+            strncmp(body_start, delim, delim_len) == 0) {
+            /* Empty part body: delimiter directly after the blank line */
+            part->body_offset = (uint32_t)(body_start - (const char *)data);
+            part->body_len = 0;
+            hit = body_start;
+        }
+        if (hit == NULL) {
+            return -DPI_EINVAL;
+        }
+        part->body_offset = (uint32_t)(body_start - (const char *)data);
+        part->body_len = (uint32_t)(hit - body_start);
+
+        if (part->has_filename) {
+            return DPI_SUCCESS;
+        }
+
+        /* Not a file part: resume right after the consumed delimiter
+         * ("--" + boundary), where the loop expects to be */
+        ptr = (hit == body_start) ? body_start + delim_len
+                                  : hit + body_end_len;
+    }
+}
+

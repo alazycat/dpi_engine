@@ -96,6 +96,7 @@ extern "C" {
 #define DPI_MAX_HTTP_FILENAME_LEN   512         /**< Maximum Content-Disposition filename length */
 #define DPI_MAX_HTTP_METHOD_LEN     8           /**< Maximum HTTP method length (GET/POST/...) */
 #define DPI_MAX_HTTP_BOUNDARY_LEN   70          /**< Maximum multipart boundary length (RFC 2046) */
+#define DPI_MAX_HTTP_PART_NAME_LEN  64          /**< Maximum multipart part form-field name length */
 #define DPI_MAX_FILEPATH_LEN        512         /**< Maximum restored file path length */
 #define DPI_MAX_DIR_PATH_LEN        256         /**< Maximum directory path length (config fields) */
 #define DPI_MAX_POOL_NAME_LEN       64          /**< Maximum mempool name length */

@@ -626,6 +626,184 @@ static void test_chunked_decode_bad_framing(void **state)
 }
 
 /* ============================================================================
+ * multipart file-part extraction
+ * ============================================================================ */
+
+static const char *MULTIPART_BODY =
+    "preable text ignored\r\n"
+    "--SEP\r\n"
+    "Content-Disposition: form-data; name=\"comment\"\r\n"
+    "\r\n"
+    "hello world\r\n"
+    "--SEP\r\n"
+    "Content-Disposition: form-data; name=\"file1\"; "
+    "filename=\"photo.jpg\"\r\n"
+    "Content-Type: image/jpeg\r\n"
+    "\r\n"
+    "\xFF\xD8binary\x00data\r\n"
+    "--SEP--\r\n";
+
+static void test_multipart_null_args(void **state)
+{
+    proto_multipart_part_t part;
+
+    (void)state;
+
+    assert_int_equal(find_multipart_file_part(NULL, 10, "SEP", &part),
+                     -DPI_EINVAL);
+    assert_int_equal(find_multipart_file_part((const uint8_t *)"x", 1, NULL,
+                                              &part),
+                     -DPI_EINVAL);
+    assert_int_equal(find_multipart_file_part((const uint8_t *)"x", 1, "",
+                                              &part),
+                     -DPI_EINVAL);
+    assert_int_equal(find_multipart_file_part((const uint8_t *)"x", 1, "SEP",
+                                              NULL),
+                     -DPI_EINVAL);
+}
+
+static void test_multipart_no_delimiter(void **state)
+{
+    proto_multipart_part_t part;
+
+    (void)state;
+
+    assert_int_equal(find_multipart_file_part((const uint8_t *)"no delims",
+                                              9, "SEP", &part),
+                     -DPI_EINVAL);
+}
+
+static void test_multipart_first_file_part(void **state)
+{
+    proto_multipart_part_t part;
+    size_t body_len = strlen(MULTIPART_BODY);
+    const char *expect = "\xFF\xD8binary\x00data";
+    size_t expect_len = strlen(expect);
+
+    (void)state;
+
+    assert_int_equal(find_multipart_file_part((const uint8_t *)MULTIPART_BODY,
+                                              (uint32_t)body_len, "SEP",
+                                              &part),
+                     DPI_SUCCESS);
+    assert_true(part.has_filename);
+    assert_string_equal(part.name, "file1");
+    assert_string_equal(part.filename, "photo.jpg");
+    assert_string_equal(part.content_type, "image/jpeg");
+    assert_int_equal(part.body_len, expect_len);
+    /* body starts exactly at body_offset */
+    assert_int_equal(memcmp(MULTIPART_BODY + part.body_offset, expect,
+                            expect_len),
+                     0);
+    /* body ends before the CRLF preceding the next delimiter */
+    assert_int_equal(MULTIPART_BODY[part.body_offset + part.body_len], '\r');
+}
+
+static void test_multipart_picks_first_file_part(void **state)
+{
+    const char *raw = "--S\r\n"
+                      "Content-Disposition: form-data; "
+                      "filename=\"first.bin\"\r\n"
+                      "\r\n"
+                      "AA\r\n"
+                      "--S\r\n"
+                      "Content-Disposition: form-data; "
+                      "filename=\"second.bin\"\r\n"
+                      "\r\n"
+                      "BB\r\n"
+                      "--S--\r\n";
+    proto_multipart_part_t part;
+
+    (void)state;
+
+    assert_int_equal(find_multipart_file_part((const uint8_t *)raw,
+                                              (uint32_t)strlen(raw), "S",
+                                              &part),
+                     DPI_SUCCESS);
+    assert_string_equal(part.filename, "first.bin");
+    assert_int_equal(part.body_len, 2);
+    assert_int_equal(memcmp(raw + part.body_offset, "AA", 2), 0);
+}
+
+static void test_multipart_text_only_enoent(void **state)
+{
+    const char *raw = "--S\r\n"
+                      "Content-Disposition: form-data; name=\"a\"\r\n"
+                      "\r\n"
+                      "text\r\n"
+                      "--S--\r\n";
+    proto_multipart_part_t part;
+
+    (void)state;
+
+    /* No filename anywhere: ENOENT, part stays zeroed */
+    assert_int_equal(find_multipart_file_part((const uint8_t *)raw,
+                                              (uint32_t)strlen(raw), "S",
+                                              &part),
+                     -DPI_ENOENT);
+    assert_false(part.has_filename);
+    assert_int_equal(part.filename[0], '\0');
+}
+
+static void test_multipart_unquoted_filename(void **state)
+{
+    const char *raw = "--S\r\n"
+                      "Content-Disposition: form-data; name=f; "
+                      "filename=raw.bin; size=2\r\n"
+                      "\r\n"
+                      "xy\r\n"
+                      "--S--\r\n";
+    proto_multipart_part_t part;
+
+    (void)state;
+
+    assert_int_equal(find_multipart_file_part((const uint8_t *)raw,
+                                              (uint32_t)strlen(raw), "S",
+                                              &part),
+                     DPI_SUCCESS);
+    assert_string_equal(part.filename, "raw.bin");
+    assert_string_equal(part.name, "f");
+}
+
+static void test_multipart_empty_file_part(void **state)
+{
+    const char *raw = "--S\r\n"
+                      "Content-Disposition: form-data; "
+                      "filename=\"empty.txt\"\r\n"
+                      "\r\n"
+                      "\r\n--S--\r\n";
+    proto_multipart_part_t part;
+
+    (void)state;
+
+    /* Zero-length part body directly before the delimiter */
+    assert_int_equal(find_multipart_file_part((const uint8_t *)raw,
+                                              (uint32_t)strlen(raw), "S",
+                                              &part),
+                     DPI_SUCCESS);
+    assert_string_equal(part.filename, "empty.txt");
+    assert_int_equal(part.body_len, 0);
+}
+
+static void test_multipart_truncated_framing(void **state)
+{
+    proto_multipart_part_t part;
+    const char *raw = "--S\r\n"
+                      "Content-Disposition: form-data; "
+                      "filename=\"x.bin\"\r\n"
+                      "\r\n"
+                      "payload-without-terminator";
+
+    (void)state;
+
+    /* No terminating delimiter after the body */
+    assert_int_equal(find_multipart_file_part((const uint8_t *)raw,
+                                              (uint32_t)strlen(raw), "S",
+                                              &part),
+                     -DPI_EINVAL);
+}
+
+/* ============================================================================
  * Test Group
  * ============================================================================ */
 
@@ -666,6 +844,14 @@ int main(void)
         cmocka_unit_test(test_chunked_decode_incomplete_eagain),
         cmocka_unit_test(test_chunked_decode_overflow),
         cmocka_unit_test(test_chunked_decode_bad_framing),
+        cmocka_unit_test(test_multipart_null_args),
+        cmocka_unit_test(test_multipart_no_delimiter),
+        cmocka_unit_test(test_multipart_first_file_part),
+        cmocka_unit_test(test_multipart_picks_first_file_part),
+        cmocka_unit_test(test_multipart_text_only_enoent),
+        cmocka_unit_test(test_multipart_unquoted_filename),
+        cmocka_unit_test(test_multipart_empty_file_part),
+        cmocka_unit_test(test_multipart_truncated_framing),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
