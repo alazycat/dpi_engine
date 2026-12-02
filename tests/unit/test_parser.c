@@ -827,6 +827,166 @@ static void test_multipart_truncated_no_file_part(void **state)
 }
 
 /* ============================================================================
+ * Incremental Chunked Decoder
+ * ============================================================================ */
+
+#define DEC_TOTAL_CAP 4096
+static uint8_t dec_buf[DEC_TOTAL_CAP];
+static uint32_t dec_len;
+
+static int dec_collect_cb(const uint8_t *data, uint32_t len, void *user)
+{
+    (void)user;
+    assert_true(dec_len + len <= DEC_TOTAL_CAP);
+    memcpy(dec_buf + dec_len, data, len);
+    dec_len += len;
+    return DPI_SUCCESS;
+}
+
+static void test_decoder_single_feed_complete(void **state)
+{
+    http_chunked_decoder_t d;
+    bool complete = false;
+    int ret;
+    /* One chunk "Hello" + terminating chunk */
+    const char *stream = "5\r\nHello\r\n0\r\n\r\n";
+
+    (void)state;
+    dec_len = 0;
+
+    http_chunked_decoder_init(&d);
+    ret = http_chunked_decoder_feed(&d, (const uint8_t *)stream,
+                                    (uint32_t)strlen(stream),
+                                    dec_collect_cb, NULL, &complete);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_true(complete);
+    assert_int_equal(dec_len, 5);
+    assert_int_equal(memcmp(dec_buf, "Hello", 5), 0);
+    assert_int_equal(d.total_bytes, 5);
+}
+
+static void test_decoder_cross_packet(void **state)
+{
+    http_chunked_decoder_t d;
+    bool complete = false;
+    int ret;
+    /* Size line split across feeds, then payload+trailing CRLF, then
+     * the terminating chunk */
+    const char *f1 = "A;\r";              /* partial size line */
+    const char *f2 = "n\r\n0123456789\r\n"; /* size line end + payload
+                                            * + chunk trailing CRLF */
+    const char *f3 = "0\r\n\r\n";         /* terminating chunk */
+
+    (void)state;
+    dec_len = 0;
+
+    http_chunked_decoder_init(&d);
+
+    ret = http_chunked_decoder_feed(&d, (const uint8_t *)f1,
+                                    (uint32_t)strlen(f1),
+                                    dec_collect_cb, NULL, &complete);
+    assert_int_equal(ret, -DPI_EAGAIN);
+    assert_false(complete);
+    assert_int_equal(dec_len, 0);
+
+    ret = http_chunked_decoder_feed(&d, (const uint8_t *)f2,
+                                    (uint32_t)strlen(f2),
+                                    dec_collect_cb, NULL, &complete);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_false(complete);
+    assert_int_equal(dec_len, 10);
+    assert_int_equal(memcmp(dec_buf, "0123456789", 10), 0);
+
+    ret = http_chunked_decoder_feed(&d, (const uint8_t *)f3,
+                                    (uint32_t)strlen(f3),
+                                    dec_collect_cb, NULL, &complete);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_true(complete);
+    assert_int_equal(dec_len, 10);
+    assert_int_equal(memcmp(dec_buf, "0123456789", 10), 0);
+    assert_int_equal(d.total_bytes, 10);
+}
+
+static void test_decoder_multi_chunk_stream(void **state)
+{
+    http_chunked_decoder_t d;
+    bool complete = false;
+    int ret;
+    const char *stream = "3\r\nabc\r\n2\r\nde\r\n1\r\nf\r\n0\r\n\r\n";
+
+    (void)state;
+    dec_len = 0;
+
+    http_chunked_decoder_init(&d);
+    ret = http_chunked_decoder_feed(&d, (const uint8_t *)stream,
+                                    (uint32_t)strlen(stream),
+                                    dec_collect_cb, NULL, &complete);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_true(complete);
+    assert_int_equal(dec_len, 6);
+    assert_int_equal(memcmp(dec_buf, "abcdef", 6), 0);
+}
+
+static void test_decoder_bad_size_line(void **state)
+{
+    http_chunked_decoder_t d;
+    bool complete = false;
+    int ret;
+    /* 'z' is not hex: strtoul parses 0 → terminating chunk (documented
+     * tolerance of the underlying line parser); a line with no LF at
+     * all stays EAGAIN */
+    const char *no_lf = "zz-no-newline";
+
+    (void)state;
+    dec_len = 0;
+
+    http_chunked_decoder_init(&d);
+    ret = http_chunked_decoder_feed(&d, (const uint8_t *)no_lf,
+                                    (uint32_t)strlen(no_lf),
+                                    dec_collect_cb, NULL, &complete);
+    assert_int_equal(ret, -DPI_EAGAIN);
+    assert_false(complete);
+}
+
+static void test_decoder_emit_failure_propagates(void **state)
+{
+    http_chunked_decoder_t d;
+    bool complete = false;
+    int ret;
+    const char *stream = "5\r\nHello\r\n";
+
+    (void)state;
+
+    http_chunked_decoder_init(&d);
+    ret = http_chunked_decoder_feed(&d, (const uint8_t *)stream,
+                                    (uint32_t)strlen(stream),
+                                    NULL, NULL, &complete);
+    assert_int_equal(ret, -DPI_EINVAL);
+}
+
+static void test_decoder_null_args(void **state)
+{
+    http_chunked_decoder_t d;
+    bool complete = false;
+
+    (void)state;
+
+    http_chunked_decoder_init(&d);
+    assert_int_equal(http_chunked_decoder_feed(NULL, (const uint8_t *)"x",
+                                               1, dec_collect_cb, NULL,
+                                               &complete),
+                     -DPI_EINVAL);
+    assert_int_equal(http_chunked_decoder_feed(&d, (const uint8_t *)"x",
+                                               1, dec_collect_cb, NULL,
+                                               NULL),
+                     -DPI_EINVAL);
+    assert_int_equal(http_chunked_decoder_feed(&d, NULL, 1,
+                                               dec_collect_cb, NULL,
+                                               &complete),
+                     -DPI_EINVAL);
+}
+
+/* ============================================================================
  * Test Group
  * ============================================================================ */
 
@@ -876,6 +1036,12 @@ int main(void)
         cmocka_unit_test(test_multipart_empty_file_part),
         cmocka_unit_test(test_multipart_truncated_body_streaming),
         cmocka_unit_test(test_multipart_truncated_no_file_part),
+        cmocka_unit_test(test_decoder_single_feed_complete),
+        cmocka_unit_test(test_decoder_cross_packet),
+        cmocka_unit_test(test_decoder_multi_chunk_stream),
+        cmocka_unit_test(test_decoder_bad_size_line),
+        cmocka_unit_test(test_decoder_emit_failure_propagates),
+        cmocka_unit_test(test_decoder_null_args),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

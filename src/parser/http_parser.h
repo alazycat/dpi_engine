@@ -149,6 +149,73 @@ int decode_http_chunked(const uint8_t *data, uint32_t len,
                         uint32_t *out_len, uint32_t *consumed);
 
 /* ============================================================================
+ * Incremental Chunked Decoder (streaming)
+ * ============================================================================ */
+
+/**
+ * @brief Parse one chunk-size line ("5a;ext=1\r\n")
+ *
+ * @param data Line start
+ * @param len Available data length
+ * @param chunk_size Output: parsed chunk size (hex value)
+ * @param line_len Output: total line length including the line ending
+ * @return DPI_SUCCESS; -DPI_EINVAL when no complete line is present
+ */
+int http_parse_chunk_size(const uint8_t *data, uint32_t len,
+                          uint32_t *chunk_size, uint32_t *line_len);
+
+/**
+ * @brief Data sink for decoded chunk payload
+ *
+ * @return DPI_SUCCESS to continue; negative error aborts the feed and
+ *         is returned verbatim by http_chunked_decoder_feed
+ */
+typedef int (*http_chunked_emit_cb)(const uint8_t *data, uint32_t len,
+                                    void *user);
+
+/**
+ * @brief Cross-packet incremental chunked decoder
+ *
+ * Streaming counterpart of decode_http_chunked: retains the parse
+ * position across feed() calls so chunk frames split between TCP
+ * segments decode correctly. Feeds the decoded payload to the emit
+ * callback as soon as it is unambiguous.
+ */
+typedef struct http_chunked_decoder {
+    uint32_t chunk_remaining;        /**< Bytes remaining in current chunk */
+    bool in_chunk_data;              /**< Currently processing chunk data */
+    bool last_chunk_seen;            /**< Final chunk (size=0) received */
+    uint8_t partial_buf[32];         /**< Partial chunk-size line buffer */
+    uint32_t partial_len;            /**< Bytes buffered in partial_buf */
+    uint64_t total_bytes;            /**< Decoded payload bytes emitted */
+} http_chunked_decoder_t;
+
+/**
+ * @brief (Re)initialize a decoder to the start of a chunked stream
+ */
+void http_chunked_decoder_init(http_chunked_decoder_t *d);
+
+/**
+ * @brief Feed the next packet of the chunked stream
+ *
+ * @param d Decoder state
+ * @param data Packet payload
+ * @param len Payload length
+ * @param emit Decoded payload sink
+ * @param user Opaque emit context
+ * @param complete Output: true when the terminating chunk arrived
+ * @return DPI_SUCCESS when the whole packet was consumed (check
+ *         *complete); -DPI_EAGAIN when more data is needed to finish
+ *         the current frame (packet partially consumed, remainder is
+ *         buffered inside the decoder); a negative error from emit or
+ *         -DPI_EINVAL on bad arguments/invalid state
+ */
+int http_chunked_decoder_feed(http_chunked_decoder_t *d,
+                              const uint8_t *data, uint32_t len,
+                              http_chunked_emit_cb emit, void *user,
+                              bool *complete);
+
+/* ============================================================================
  * Multipart Body Parsing
  * ============================================================================ */
 

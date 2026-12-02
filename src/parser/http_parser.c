@@ -488,6 +488,181 @@ int decode_http_chunked(const uint8_t *data, uint32_t len,
 }
 
 /* ============================================================================
+ * Incremental Chunked Decoder (streaming)
+ * ============================================================================ */
+
+/**
+ * @brief Parse one chunk-size line ("5a;ext=1\r\n")
+ *
+ * @param line_len Output: total line length including the line ending
+ * @return DPI_SUCCESS; -DPI_EINVAL when no complete line is present
+ */
+int http_parse_chunk_size(const uint8_t *data, uint32_t len,
+                                 uint32_t *chunk_size, uint32_t *line_len)
+{
+    const char *ptr = (const char *)data;
+    const char *end;
+    char size_str[16];
+    size_t str_len;
+    char *semi;
+
+    if (len < 1) {
+        return -DPI_EINVAL;
+    }
+
+    /* Find end of chunk size line */
+    end = memchr(ptr, '\n', len);
+    if (end == NULL) {
+        /* Need more data - incomplete line */
+        return -DPI_EINVAL;
+    }
+
+    /* Extract size string (before \r\n or \n) */
+    str_len = end - ptr;
+    if (str_len > 0 && ptr[str_len - 1] == '\r') {
+        str_len--;
+    }
+
+    if (str_len >= sizeof(size_str)) {
+        str_len = sizeof(size_str) - 1;
+    }
+
+    memcpy(size_str, ptr, str_len);
+    size_str[str_len] = '\0';
+
+    /* Strip chunk extensions (after semicolon) */
+    semi = strchr(size_str, ';');
+    if (semi != NULL) {
+        *semi = '\0';
+    }
+
+    /* Parse hex chunk size */
+    *chunk_size = (uint32_t)strtoul(size_str, NULL, 16);
+    *line_len = (uint32_t)(end - ptr) + 1;  /* Include \n */
+
+    return DPI_SUCCESS;
+}
+
+void http_chunked_decoder_init(http_chunked_decoder_t *d)
+{
+    memset(d, 0, sizeof(*d));
+}
+
+int http_chunked_decoder_feed(http_chunked_decoder_t *d,
+                              const uint8_t *data, uint32_t len,
+                              http_chunked_emit_cb emit, void *user,
+                              bool *complete)
+{
+    const uint8_t *ptr = data;
+    const uint8_t *end = data + len;
+    uint32_t chunk_size, line_len;
+    int ret;
+
+    if (d == NULL || emit == NULL || complete == NULL ||
+        (data == NULL && len > 0)) {
+        return -DPI_EINVAL;
+    }
+    *complete = false;
+
+    /* Finish a chunk-size line buffered from the previous feed */
+    if (d->partial_len > 0) {
+        uint32_t old_partial = d->partial_len;
+        uint32_t needed = sizeof(d->partial_buf) - old_partial;
+        uint32_t available = len;
+
+        if (available > needed) {
+            available = needed;
+        }
+
+        memcpy(d->partial_buf + old_partial, data, available);
+        d->partial_len += available;
+
+        ret = http_parse_chunk_size(d->partial_buf, d->partial_len,
+                                    &chunk_size, &line_len);
+        if (ret == DPI_SUCCESS) {
+            d->chunk_remaining = chunk_size;
+            d->in_chunk_data = true;
+            d->partial_len = 0;
+
+            if (chunk_size == 0) {
+                d->last_chunk_seen = true;
+                *complete = true;
+                return DPI_SUCCESS;
+            }
+
+            /* The size line spans the old buffer plus the first
+             * (line_len - old_partial) bytes of this packet; resume
+             * after exactly those (using `available` here would
+             * swallow payload bytes when the packet carried more
+             * than the line needed) */
+            ptr = data + (line_len - old_partial);
+        } else {
+            /* Still incomplete */
+            return -DPI_EAGAIN;
+        }
+    }
+
+    while (ptr < end) {
+        if (!d->in_chunk_data || d->chunk_remaining == 0) {
+            /* Parse next chunk size */
+            ret = http_parse_chunk_size(ptr, (uint32_t)(end - ptr),
+                                        &chunk_size, &line_len);
+            if (ret != DPI_SUCCESS) {
+                /* Incomplete - buffer for next feed */
+                uint32_t remaining = (uint32_t)(end - ptr);
+                if (remaining < sizeof(d->partial_buf)) {
+                    memcpy(d->partial_buf, ptr, remaining);
+                    d->partial_len = remaining;
+                }
+                return -DPI_EAGAIN;
+            }
+
+            ptr += line_len;
+            d->chunk_remaining = chunk_size;
+            d->in_chunk_data = true;
+
+            if (chunk_size == 0) {
+                /* Last chunk */
+                d->last_chunk_seen = true;
+                *complete = true;
+                return DPI_SUCCESS;
+            }
+        }
+
+        /* Emit chunk payload */
+        if (d->chunk_remaining > 0) {
+            uint32_t available = (uint32_t)(end - ptr);
+            uint32_t to_emit = d->chunk_remaining;
+
+            if (to_emit > available) {
+                to_emit = available;
+            }
+
+            if (to_emit > 0) {
+                ret = emit(ptr, to_emit, user);
+                if (ret != DPI_SUCCESS) {
+                    return ret;
+                }
+
+                d->total_bytes += to_emit;
+                ptr += to_emit;
+                d->chunk_remaining -= to_emit;
+
+                /* Skip trailing \r\n after chunk data */
+                if (d->chunk_remaining == 0 && ptr + 2 <= end) {
+                    if (ptr[0] == '\r' && ptr[1] == '\n') {
+                        ptr += 2;
+                        d->in_chunk_data = false;
+                    }
+                }
+            }
+        }
+    }
+
+    return DPI_SUCCESS;
+}
+
+/* ============================================================================
  * Multipart Body Parsing
  * ============================================================================ */
 

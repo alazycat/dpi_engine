@@ -41,14 +41,8 @@ typedef enum http_xfer_mode {
 typedef struct http_chunked_state {
     http_xfer_mode_t mode;           /**< Pipeline mode */
 
-    /* Chunked mode */
-    uint32_t chunk_remaining;        /**< Bytes remaining in current chunk */
-    bool in_chunk_data;              /**< Currently processing chunk data */
-    bool last_chunk_seen;            /**< Final chunk (size=0) received */
-
-    /* Partial data buffer for incomplete chunk size lines */
-    uint8_t partial_buf[32];
-    uint32_t partial_len;
+    /* Chunked mode: decoding state lives in the shared parser layer */
+    http_chunked_decoder_t decoder;  /**< Incremental chunked decoder */
 
     /* Upload mode */
     char boundary[DPI_MAX_HTTP_BOUNDARY_LEN];   /**< Boundary (without "--") */
@@ -78,52 +72,6 @@ typedef struct http_chunked_state {
  * @param line_len Output: total line length including \r\n
  * @return DPI_SUCCESS or -DPI_EINVAL if incomplete/invalid
  */
-int http_parse_chunk_size(const uint8_t *data, uint32_t len,
-                          uint32_t *chunk_size, uint32_t *line_len)
-{
-    const char *ptr = (const char *)data;
-    const char *end;
-    char size_str[16];
-    size_t str_len;
-    char *semi;
-
-    if (len < 1) {
-        return -DPI_EINVAL;
-    }
-
-    /* Find end of chunk size line */
-    end = memchr(ptr, '\n', len);
-    if (end == NULL) {
-        /* Need more data - incomplete line */
-        return -DPI_EINVAL;
-    }
-
-    /* Extract size string (before \r\n or \n) */
-    str_len = end - ptr;
-    if (str_len > 0 && ptr[str_len - 1] == '\r') {
-        str_len--;
-    }
-
-    if (str_len >= sizeof(size_str)) {
-        str_len = sizeof(size_str) - 1;
-    }
-
-    memcpy(size_str, ptr, str_len);
-    size_str[str_len] = '\0';
-
-    /* Strip chunk extensions (after semicolon) */
-    semi = strchr(size_str, ';');
-    if (semi != NULL) {
-        *semi = '\0';
-    }
-
-    /* Parse hex chunk size */
-    *chunk_size = (uint32_t)strtoul(size_str, NULL, 16);
-    *line_len = (uint32_t)(end - ptr) + 1;  /* Include \n */
-
-    return DPI_SUCCESS;
-}
-
 /* ============================================================================
  * Handler Implementation
  * ============================================================================ */
@@ -456,9 +404,7 @@ static file_process_result_t http_process_data(void *state,
                                                 void *user)
 {
     http_chunked_state_t *s = (http_chunked_state_t *)state;
-    const uint8_t *ptr = data;
-    const uint8_t *end = data + len;
-    uint32_t chunk_size, line_len;
+    bool complete = false;
     int ret;
 
     if (s == NULL || callback == NULL) {
@@ -472,97 +418,19 @@ static file_process_result_t http_process_data(void *state,
         return FILE_PROCESS_OK;
     }
 
-    /* Process any partial data from previous call */
-    if (s->partial_len > 0) {
-        uint32_t needed = 32 - s->partial_len;  /* Max buffer size */
-        uint32_t available = len;
-
-        if (available > needed) {
-            available = needed;
-        }
-
-        memcpy(s->partial_buf + s->partial_len, data, available);
-        s->partial_len += available;
-
-        /* Try to parse the complete line */
-        ret = http_parse_chunk_size(s->partial_buf, s->partial_len,
-                                    &chunk_size, &line_len);
-        if (ret == DPI_SUCCESS) {
-            s->chunk_remaining = chunk_size;
-            s->in_chunk_data = true;
-            s->partial_len = 0;
-
-            if (chunk_size == 0) {
-                s->last_chunk_seen = true;
-                return FILE_PROCESS_COMPLETE;
-            }
-
-            ptr = data + available;
-        } else {
-            /* Still incomplete */
-            return FILE_PROCESS_NEED_MORE;
-        }
+    /* Chunked mode: shared parser-layer incremental decoder */
+    ret = http_chunked_decoder_feed(&s->decoder, data, len, callback,
+                                    user, &complete);
+    if (ret == -DPI_EAGAIN) {
+        return FILE_PROCESS_NEED_MORE;
     }
-
-    /* Process data */
-    while (ptr < end) {
-        if (!s->in_chunk_data || s->chunk_remaining == 0) {
-            /* Parse next chunk size */
-            ret = http_parse_chunk_size(ptr, end - ptr, &chunk_size, &line_len);
-            if (ret != DPI_SUCCESS) {
-                /* Incomplete - buffer for next call */
-                uint32_t remaining = end - ptr;
-                if (remaining < 32) {
-                    memcpy(s->partial_buf, ptr, remaining);
-                    s->partial_len = remaining;
-                }
-                return FILE_PROCESS_NEED_MORE;
-            }
-
-            ptr += line_len;
-            s->chunk_remaining = chunk_size;
-            s->in_chunk_data = true;
-
-            if (chunk_size == 0) {
-                /* Last chunk */
-                s->last_chunk_seen = true;
-                return FILE_PROCESS_COMPLETE;
-            }
-        }
-
-        /* Process chunk data */
-        if (s->chunk_remaining > 0) {
-            uint32_t available = end - ptr;
-            uint32_t to_process = s->chunk_remaining;
-
-            if (to_process > available) {
-                to_process = available;
-            }
-
-            if (to_process > 0) {
-                /* Output file data via callback */
-                ret = callback(ptr, to_process, user);
-                if (ret != DPI_SUCCESS) {
-                    LOG_ERROR("Callback failed: %d", ret);
-                    return FILE_PROCESS_ERROR;
-                }
-
-                s->total_bytes += to_process;
-                ptr += to_process;
-                s->chunk_remaining -= to_process;
-
-                /* Skip trailing \r\n after chunk data */
-                if (s->chunk_remaining == 0 && ptr + 2 <= end) {
-                    if (ptr[0] == '\r' && ptr[1] == '\n') {
-                        ptr += 2;
-                        s->in_chunk_data = false;
-                    }
-                }
-            }
-        }
+    if (ret != DPI_SUCCESS) {
+        LOG_ERROR("Chunked feed failed: %d", ret);
+        return FILE_PROCESS_ERROR;
     }
+    s->total_bytes = s->decoder.total_bytes;
 
-    return FILE_PROCESS_OK;
+    return complete ? FILE_PROCESS_COMPLETE : FILE_PROCESS_OK;
 }
 
 /* ============================================================================

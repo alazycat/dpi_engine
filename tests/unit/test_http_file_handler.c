@@ -14,6 +14,7 @@
 
 #include "filexfer/http_file_handler.h"
 #include "filexfer/file_protocol_handler.h"
+#include "parser/http_parser.h"
 #include "dpi/dpi_engine.h"
 #include "dpi_errno.h"
 
