@@ -111,8 +111,8 @@ static void extract_boundary(const char *line, char *out, size_t size)
  * spaces in the value). Writes a NUL-terminated value to out.
  * @return true when the parameter was present.
  */
-static bool extract_header_param(const char *line, const char *param,
-                                 char *out, size_t size)
+bool http_header_param(const char *line, const char *param,
+                       char *out, size_t size)
 {
     const char *v = strcasestr(line, param);
     const char *end;
@@ -212,7 +212,7 @@ static void parse_header_lines(const char *ptr, const char *end,
         /* Parse Content-Disposition for filename */
         else if (strncasecmp(line, "Content-Disposition:", 20) == 0) {
             f->has_content_disposition = true;
-            extract_header_param(line, "filename=", f->filename,
+            http_header_param(line, "filename=", f->filename,
                                  sizeof(f->filename));
         }
         /* Check for Transfer-Encoding: chunked */
@@ -703,9 +703,9 @@ static void parse_part_headers(const char *ptr, const char *hdr_end,
         line[line_len] = '\0';
 
         if (strncasecmp(line, "Content-Disposition:", 20) == 0) {
-            extract_header_param(line, "name=", part->name,
+            http_header_param(line, "name=", part->name,
                                  sizeof(part->name));
-            if (extract_header_param(line, "filename=", part->filename,
+            if (http_header_param(line, "filename=", part->filename,
                                      sizeof(part->filename))) {
                 part->has_filename = true;
             }

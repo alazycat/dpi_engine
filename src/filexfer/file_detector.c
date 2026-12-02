@@ -700,6 +700,138 @@ static int process_file_data(struct file_detector_ctx *ctx,
     return send_file_data(ctx, worker_id, transfer, data, len);
 }
 
+/**
+ * @brief Close the current multipart file and open the next one
+ *
+ * The handler's protocol state carries over to the new transfer (it
+ * holds the upload pipeline phase and any backlog from the packet
+ * that contained the file boundary), so set_mode is intentionally
+ * skipped — its state memset would destroy that context.
+ *
+ * @param transfer_pp Current transfer; updated to the new one
+ * @return DPI_SUCCESS or negative error
+ */
+static int detector_switch_upload_file(struct file_detector_ctx *ctx,
+                                       uint16_t worker_id,
+                                       struct active_transfer **transfer_pp)
+{
+    struct active_transfer *old = *transfer_pp;
+    struct active_transfer *fresh;
+    const file_protocol_handler_t *handler = old->handler;
+    file_transfer_response_info_t info;
+    void *state = old->protocol_state;
+    uint64_t flow_id = old->flow_id;
+    struct flow_key key = old->key;
+    int ret;
+
+    if (handler->next_file_info == NULL) {
+        return -DPI_ENOTSUP;
+    }
+    ret = handler->next_file_info(state, &info);
+    if (ret != DPI_SUCCESS) {
+        return ret;
+    }
+
+    /* Close the finished file */
+    send_file_end(ctx, worker_id, old, 1);
+    ctx->files_completed++;
+    ctx->bytes_transferred += old->info.bytes_received;
+    ctx->callback_transfer = NULL;
+
+    /* Handler state moves to the next transfer */
+    old->protocol_state = NULL;
+    free_transfer(ctx, old);
+
+    fresh = alloc_transfer(ctx, flow_id, &key, handler);
+    if (fresh == NULL) {
+        handler->destroy_state(state);
+        ctx->files_failed++;
+        return -DPI_ENOMEM;
+    }
+    /* Replace the freshly created state with the carried-over one */
+    if (handler->destroy_state != NULL) {
+        handler->destroy_state(fresh->protocol_state);
+    }
+    fresh->protocol_state = state;
+
+    fresh->info.file_id = fresh->file_id;
+    fresh->info.flow_id = flow_id;
+    fresh->info.expected_size = info.expected_size;
+    fresh->info.direction = FILE_DIR_UPLOAD;
+    fresh->info.state = FILE_STATE_STARTED;
+    fresh->info.start_time = time(NULL);
+    fresh->is_chunked = false;
+    fresh->is_upload = true;
+    dpi_strlcpy(fresh->info.filename, info.filename,
+                sizeof(fresh->info.filename));
+
+    ret = send_file_start(ctx, worker_id, fresh);
+    if (ret != DPI_SUCCESS) {
+        LOG_ERROR("Failed to send file start: %s", dpi_strerror(ret));
+        free_transfer(ctx, fresh);
+        ctx->files_failed++;
+        return ret;
+    }
+    ctx->files_started++;
+    fresh->info.state = FILE_STATE_DATA;
+    LOG_INFO("Multipart file switch: %s", fresh->info.filename);
+
+    *transfer_pp = fresh;
+    return DPI_SUCCESS;
+}
+
+/**
+ * @brief Drive the upload pipeline and react to COMPLETE/FILE_SWITCH
+ *
+ * @param data NULL triggers a backlog-only flush inside the handler
+ * @return DPI_SUCCESS or negative error
+ */
+static int detector_run_upload_pipeline(struct file_detector_ctx *ctx,
+                                        uint16_t worker_id,
+                                        const file_protocol_handler_t *handler,
+                                        struct active_transfer **transfer_pp,
+                                        const uint8_t *data, uint32_t len)
+{
+    file_process_result_t pr;
+
+    ctx->callback_transfer = *transfer_pp;
+    ctx->callback_worker_id = worker_id;
+    pr = handler->process_data((*transfer_pp)->protocol_state, data, len,
+                               process_file_data_callback, ctx);
+    ctx->callback_transfer = NULL;
+
+    if (pr == FILE_PROCESS_ERROR) {
+        LOG_ERROR("%s", "Failed to process pipeline data");
+        return DPI_SUCCESS;
+    }
+    while (pr == FILE_PROCESS_FILE_SWITCH) {
+        int ret = detector_switch_upload_file(ctx, worker_id, transfer_pp);
+        if (ret != DPI_SUCCESS) {
+            LOG_ERROR("Failed to switch multipart file: %s",
+                      dpi_strerror(ret));
+            return ret;
+        }
+        ctx->callback_transfer = *transfer_pp;
+        ctx->callback_worker_id = worker_id;
+        /* NULL data: flush the handler's switch backlog */
+        pr = handler->process_data((*transfer_pp)->protocol_state, NULL, 0,
+                                   process_file_data_callback, ctx);
+        ctx->callback_transfer = NULL;
+        if (pr == FILE_PROCESS_ERROR) {
+            LOG_ERROR("%s", "Failed to flush pipeline backlog");
+            return DPI_SUCCESS;
+        }
+    }
+    if (pr == FILE_PROCESS_COMPLETE) {
+        send_file_end(ctx, worker_id, *transfer_pp, 1);
+        ctx->files_completed++;
+        ctx->bytes_transferred += (*transfer_pp)->info.bytes_received;
+        free_transfer(ctx, *transfer_pp);
+        *transfer_pp = NULL;
+    }
+    return DPI_SUCCESS;
+}
+
 int file_detector_check(file_detector_ctx_t *ctx,
                          uint32_t worker_id,
                          struct dpi_flow_entry *flow,
@@ -713,7 +845,6 @@ int file_detector_check(file_detector_ctx_t *ctx,
     uint32_t body_len;
     bool is_upload;
     int ret;
-    file_process_result_t process_ret;
 
     if (ctx == NULL || flow == NULL ||
         payload == NULL || payload_len == 0) {
@@ -817,21 +948,14 @@ int file_detector_check(file_detector_ctx_t *ctx,
                     if (body_len > 0) {
                         if ((resp_info.is_chunked || is_upload) &&
                             handler->process_data != NULL) {
-                            ctx->callback_transfer = transfer;
-                            ctx->callback_worker_id = worker_id;
-                            process_ret = handler->process_data(transfer->protocol_state,
-                                                                 body_data, body_len,
-                                                                 process_file_data_callback, ctx);
-                            ctx->callback_transfer = NULL;
-
-                            if (process_ret == FILE_PROCESS_ERROR) {
-                                LOG_ERROR("%s", "Failed to process pipeline data");
-                            } else if (process_ret == FILE_PROCESS_COMPLETE) {
+                            ret = detector_run_upload_pipeline(ctx, worker_id,
+                                                               handler, &transfer,
+                                                               body_data, body_len);
+                            if (ret != DPI_SUCCESS) {
+                                return ret;
+                            }
+                            if (transfer == NULL) {
                                 /* Whole transfer arrived in this packet */
-                                send_file_end(ctx, worker_id, transfer, 1);
-                                ctx->files_completed++;
-                                ctx->bytes_transferred += transfer->info.bytes_received;
-                                free_transfer(ctx, transfer);
                                 return DPI_SUCCESS;
                             }
                         } else {
@@ -855,21 +979,13 @@ int file_detector_check(file_detector_ctx_t *ctx,
              * multipart upload) */
             if ((transfer->is_chunked || transfer->is_upload) &&
                 handler->process_data != NULL) {
-                ctx->callback_transfer = transfer;
-                ctx->callback_worker_id = worker_id;
-                process_ret = handler->process_data(transfer->protocol_state,
-                                                     payload, payload_len,
-                                                     process_file_data_callback, ctx);
-                ctx->callback_transfer = NULL;
-
-                if (process_ret == FILE_PROCESS_ERROR) {
-                    LOG_ERROR("%s", "Failed to process pipeline data");
-                } else if (process_ret == FILE_PROCESS_COMPLETE) {
+                ret = detector_run_upload_pipeline(ctx, worker_id, handler,
+                                                   &transfer, payload, payload_len);
+                if (ret != DPI_SUCCESS) {
+                    return ret;
+                }
+                if (transfer == NULL) {
                     /* Transfer complete */
-                    send_file_end(ctx, worker_id, transfer, 1);
-                    ctx->files_completed++;
-                    ctx->bytes_transferred += transfer->info.bytes_received;
-                    free_transfer(ctx, transfer);
                     return DPI_SUCCESS;
                 }
             } else {

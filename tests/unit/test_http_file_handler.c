@@ -17,6 +17,7 @@
 #include "parser/http_parser.h"
 #include "dpi/dpi_engine.h"
 #include "dpi_errno.h"
+#include "common/utils.h"
 
 /* ============================================================================
  * Test Data
@@ -383,6 +384,196 @@ static void test_upload_process_multi_packet(void **state)
     handler->destroy_state(s);
 }
 
+static void test_upload_process_two_files(void **state)
+{
+    const file_protocol_handler_t *handler = http_file_handler_get();
+    file_transfer_response_info_t info, info2;
+    void *s;
+    file_process_result_t pret;
+    const uint8_t *body;
+    /* File part "a.zip" followed by file part "b.txt", then the
+     * closing delimiter */
+    const char req[] =
+        "POST /upload HTTP/1.1\r\n"
+        "Host: up.example.com\r\n"
+        "Content-Type: multipart/form-data; boundary=XBNDY\r\n"
+        "Content-Length: 999\r\n"
+        "\r\n"
+        "--XBNDY\r\n"
+        "Content-Disposition: form-data; name=\"f1\"; "
+        "filename=\"a.zip\"\r\n"
+        "Content-Type: application/zip\r\n"
+        "\r\n"
+        "ZIPDATA1"
+        "\r\n--XBNDY\r\n"
+        "Content-Disposition: form-data; name=\"f2\"; "
+        "filename=\"b.txt\"\r\n"
+        "Content-Type: text/plain\r\n"
+        "\r\n"
+        "TEXTDATA2"
+        "\r\n--XBNDY--\r\n";
+
+    (void)state;
+    upbuf_len = 0;
+
+    assert_int_equal(handler->parse_file_response(NULL,
+(const uint8_t *)req, (uint32_t)sizeof(req) - 1, &info), DPI_SUCCESS);
+    s = handler->create_state();
+    assert_non_null(s);
+    assert_int_equal(handler->set_mode(s, &info), DPI_SUCCESS);
+
+    body = (const uint8_t *)req + info.body_offset;
+    pret = handler->process_data(s, body,
+                                 (uint32_t)(sizeof(req) - 1 - info.body_offset),
+                                 upload_collect_cb, NULL);
+    /* First delimiter carries a filename: switch, not complete */
+    assert_int_equal(pret, FILE_PROCESS_FILE_SWITCH);
+    assert_int_equal(upbuf_len, strlen("ZIPDATA1"));
+    assert_int_equal(memcmp(upbuf, "ZIPDATA1", upbuf_len), 0);
+
+    assert_int_equal(handler->next_file_info(s, &info2), DPI_SUCCESS);
+    assert_string_equal(info2.filename, "b.txt");
+    assert_string_equal(info2.content_type, "text/plain");
+    assert_int_equal(info2.direction, FILE_DIR_UPLOAD);
+    /* One-shot: a second query has nothing left */
+    assert_int_equal(handler->next_file_info(s, &info2), -DPI_ENOENT);
+
+    /* NULL data flushes the backlog saved at the switch */
+    pret = handler->process_data(s, NULL, 0, upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_COMPLETE);
+    assert_int_equal(upbuf_len, strlen("ZIPDATA1TEXTDATA2"));
+    assert_int_equal(memcmp(upbuf, "ZIPDATA1TEXTDATA2", upbuf_len), 0);
+
+    handler->destroy_state(s);
+}
+
+static void test_upload_process_field_between_files(void **state)
+{
+    const file_protocol_handler_t *handler = http_file_handler_get();
+    file_transfer_response_info_t info, info2;
+    void *s;
+    file_process_result_t pret;
+    const uint8_t *body;
+    /* File part, then a plain form field (dropped), then a file part */
+    const char req[] =
+        "POST /upload HTTP/1.1\r\n"
+        "Host: up.example.com\r\n"
+        "Content-Type: multipart/form-data; boundary=XBNDY\r\n"
+        "Content-Length: 999\r\n"
+        "\r\n"
+        "--XBNDY\r\n"
+        "Content-Disposition: form-data; name=\"f1\"; "
+        "filename=\"a.zip\"\r\n"
+        "Content-Type: application/zip\r\n"
+        "\r\n"
+        "ZIPDATA1"
+        "\r\n--XBNDY\r\n"
+        "Content-Disposition: form-data; name=\"note\"\r\n"
+        "\r\n"
+        "IGNORED"
+        "\r\n--XBNDY\r\n"
+        "Content-Disposition: form-data; name=\"f2\"; "
+        "filename=\"b.txt\"\r\n"
+        "Content-Type: text/plain\r\n"
+        "\r\n"
+        "TEXTDATA2"
+        "\r\n--XBNDY--\r\n";
+
+    (void)state;
+    upbuf_len = 0;
+
+    assert_int_equal(handler->parse_file_response(NULL,
+(const uint8_t *)req, (uint32_t)sizeof(req) - 1, &info), DPI_SUCCESS);
+    s = handler->create_state();
+    assert_non_null(s);
+    assert_int_equal(handler->set_mode(s, &info), DPI_SUCCESS);
+
+    body = (const uint8_t *)req + info.body_offset;
+    pret = handler->process_data(s, body,
+                                 (uint32_t)(sizeof(req) - 1 - info.body_offset),
+                                 upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_FILE_SWITCH);
+    /* Field payload must not leak into the file stream */
+    assert_int_equal(upbuf_len, strlen("ZIPDATA1"));
+    assert_int_equal(memcmp(upbuf, "ZIPDATA1", upbuf_len), 0);
+
+    assert_int_equal(handler->next_file_info(s, &info2), DPI_SUCCESS);
+    assert_string_equal(info2.filename, "b.txt");
+
+    pret = handler->process_data(s, NULL, 0, upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_COMPLETE);
+    assert_int_equal(upbuf_len, strlen("ZIPDATA1TEXTDATA2"));
+    assert_int_equal(memcmp(upbuf, "ZIPDATA1TEXTDATA2", upbuf_len), 0);
+
+    handler->destroy_state(s);
+}
+
+static void test_upload_switch_split_packets(void **state)
+{
+    const file_protocol_handler_t *handler = http_file_handler_get();
+    file_transfer_response_info_t info, info2;
+    void *s;
+    file_process_result_t pret;
+    /* Part 1 body + half a delimiter; the rest of the delimiter and
+     * part 2's headers arrive in the next packet */
+    const char pkt1[] = "ZIPDATA1\r\n--";
+    const char pkt2[] =
+        "XBNDY\r\n"
+        "Content-Disposition: form-data; name=\"f2\"; "
+        "filename=\"b.txt\"\r\n"
+        "Content-Type: text/plain\r\n"
+        "\r\n"
+        "TEXTDATA2";
+    const char pkt3[] = "\r\n--XBNDY--\r\n";
+
+    (void)state;
+    upbuf_len = 0;
+
+    memset(&info, 0, sizeof(info));
+    info.direction = FILE_DIR_UPLOAD;
+    dpi_strlcpy(info.filename, "a.zip", sizeof(info.filename));
+    dpi_strlcpy(info.content_type, "application/zip",
+                sizeof(info.content_type));
+    dpi_strlcpy(info.boundary, "XBNDY", sizeof(info.boundary));
+
+    s = handler->create_state();
+    assert_non_null(s);
+    assert_int_equal(handler->set_mode(s, &info), DPI_SUCCESS);
+
+    pret = handler->process_data(s, (const uint8_t *)pkt1,
+                                 (uint32_t)strlen(pkt1),
+                                 upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_OK);
+    assert_int_equal(upbuf_len, strlen("ZIPD"));  /* tail held back */
+
+    /* Delimiter completes here; part 2 headers trigger the switch and
+     * its body lands in the backlog */
+    pret = handler->process_data(s, (const uint8_t *)pkt2,
+                                 (uint32_t)strlen(pkt2),
+                                 upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_FILE_SWITCH);
+    assert_int_equal(upbuf_len, strlen("ZIPDATA1"));
+    assert_int_equal(memcmp(upbuf, "ZIPDATA1", upbuf_len), 0);
+
+    assert_int_equal(handler->next_file_info(s, &info2), DPI_SUCCESS);
+    assert_string_equal(info2.filename, "b.txt");
+
+    pret = handler->process_data(s, NULL, 0, upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_OK);  /* backlog flush, no delim */
+    /* Trailing reserve bytes stay cached until the next packet */
+    assert_int_equal(upbuf_len, strlen("ZIPDATA1T"));
+    assert_int_equal(memcmp(upbuf, "ZIPDATA1T", upbuf_len), 0);
+
+    pret = handler->process_data(s, (const uint8_t *)pkt3,
+                                 (uint32_t)strlen(pkt3),
+                                 upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_COMPLETE);
+    assert_int_equal(upbuf_len, strlen("ZIPDATA1TEXTDATA2"));
+    assert_int_equal(memcmp(upbuf, "ZIPDATA1TEXTDATA2", upbuf_len), 0);
+
+    handler->destroy_state(s);
+}
+
 /* ============================================================================
  * Test Group
  * ============================================================================ */
@@ -594,6 +785,9 @@ int main(void)
         cmocka_unit_test(test_upload_process_single_packet),
         cmocka_unit_test(test_upload_process_split_delimiter),
         cmocka_unit_test(test_upload_process_multi_packet),
+        cmocka_unit_test(test_upload_process_two_files),
+        cmocka_unit_test(test_upload_process_field_between_files),
+        cmocka_unit_test(test_upload_switch_split_packets),
 
         /* Edge cases */
         cmocka_unit_test(test_parse_null_response),

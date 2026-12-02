@@ -232,6 +232,52 @@ static void test_detect_upload_complete(void **state)
     assert_int_equal(file_detector_active_count(g_detector), 0);
 }
 
+static void test_detect_upload_multi_file(void **state)
+{
+    struct dpi_flow_entry flow = {0};
+    /* Second part carries a filename: closes file one, opens file two;
+     * its body is flushed into the new transfer */
+    static const char second[] =
+        "\r\n--UPB\r\n"
+        "Content-Disposition: form-data; name=\"f2\"; "
+        "filename=\"two.txt\"\r\n"
+        "Content-Type: text/plain\r\n"
+        "\r\n"
+        "second-file-payload";
+    static const char finish[] = "\r\n--UPB--\r\n";
+    uint64_t started, completed, failed, bytes;
+    int ret;
+
+    flow.protocol_id = NDPI_PROTOCOL_HTTP;
+    flow.flow_id = 12352;
+
+    /* First file part: one tracked transfer */
+    ret = file_detector_check(g_detector, 0, &flow,
+                               (const uint8_t *)http_upload_start,
+                               strlen(http_upload_start));
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(file_detector_active_count(g_detector), 1);
+
+    /* Second part header: switch (transfer stays active, count grows) */
+    ret = file_detector_check(g_detector, 0, &flow,
+                               (const uint8_t *)second, strlen(second));
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(file_detector_active_count(g_detector), 1);
+
+    /* Closing delimiter completes the second file */
+    ret = file_detector_check(g_detector, 0, &flow,
+                               (const uint8_t *)finish, strlen(finish));
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(file_detector_active_count(g_detector), 0);
+
+    /* Both files went through start/end exactly once */
+    file_detector_get_stats(g_detector, &started, &completed, &failed,
+                            &bytes);
+    assert_int_equal(started, 2);
+    assert_int_equal(completed, 2);
+    assert_int_equal(failed, 0);
+}
+
 static void test_no_file_html(void **state)
 {
     struct dpi_flow_entry flow = {0};
@@ -474,6 +520,8 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_detect_upload_start,
                                           test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_detect_upload_complete,
+                                          test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_detect_upload_multi_file,
                                           test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_large_file_no_content_type,
                                           test_setup, test_teardown),

@@ -148,6 +148,18 @@ int decode_http_chunked(const uint8_t *data, uint32_t len,
                         uint8_t *out, uint32_t out_cap,
                         uint32_t *out_len, uint32_t *consumed);
 
+/**
+ * @brief Extract "param=value" from a header line
+ *
+ * Value may be quoted ("...") or bare; a bare value ends at ';'
+ * (RFC 6266 parameter separator, wins over spaces). Writes a
+ * NUL-terminated value to out.
+ *
+ * @return true when the parameter was present
+ */
+bool http_header_param(const char *line, const char *param,
+                       char *out, size_t size);
+
 /* ============================================================================
  * Incremental Chunked Decoder (streaming)
  * ============================================================================ */

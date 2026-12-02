@@ -33,6 +33,15 @@ typedef enum http_xfer_mode {
 } http_xfer_mode_t;
 
 /**
+ * @brief Phase of the multipart upload stream
+ */
+typedef enum http_upload_phase {
+    UPLOAD_PHASE_DATA = 0,   /**< Inside a file part body */
+    UPLOAD_PHASE_HEADERS,    /**< Collecting the headers of the next part */
+    UPLOAD_PHASE_FIELD,      /**< Inside a non-file form field (dropped) */
+} http_upload_phase_t;
+
+/**
  * @brief HTTP handler transfer state
  *
  * Maintained across multiple data packets for incremental processing
@@ -51,6 +60,16 @@ typedef struct http_chunked_state {
      * up to (delimiter total length - 1) bytes across packets */
     uint8_t tail_buf[DPI_MAX_HTTP_BOUNDARY_LEN + 4];
     uint32_t tail_len;
+
+    /* Multi-part upload tracking */
+    http_upload_phase_t upload_phase;   /**< Current part phase (0 = DATA) */
+    char hdr_buf[512];                  /**< Part headers collected so far */
+    uint32_t hdr_len;
+    bool has_pending_info;              /**< next_file_info payload ready */
+    file_transfer_response_info_t pending_info;
+    uint8_t *backlog;                   /**< Unconsumed stream after a switch */
+    uint32_t backlog_len;
+    uint32_t backlog_cap;
 
     /* Statistics */
     uint64_t total_bytes;            /**< Total bytes decoded/forwarded */
@@ -215,6 +234,26 @@ static int http_set_mode(void *state, const file_transfer_response_info_t *info)
 }
 
 /**
+ * @brief next_file_info: metadata of the file part that follows a
+ *        FILE_PROCESS_FILE_SWITCH
+ */
+static int http_next_file_info(void *state,
+                               file_transfer_response_info_t *info)
+{
+    http_chunked_state_t *s = (http_chunked_state_t *)state;
+
+    if (s == NULL || info == NULL) {
+        return -DPI_EINVAL;
+    }
+    if (!s->has_pending_info) {
+        return -DPI_ENOENT;
+    }
+    *info = s->pending_info;
+    s->has_pending_info = false;
+    return DPI_SUCCESS;
+}
+
+/**
  * @brief Create HTTP handler state
  */
 static void *http_create_state(void)
@@ -235,8 +274,11 @@ static void *http_create_state(void)
  */
 static void http_destroy_state(void *state)
 {
-    if (state != NULL) {
-        free(state);
+    http_chunked_state_t *s = (http_chunked_state_t *)state;
+
+    if (s != NULL) {
+        free(s->backlog);
+        free(s);
     }
 }
 
@@ -248,6 +290,7 @@ static void http_reset_state(void *state)
     http_chunked_state_t *s = (http_chunked_state_t *)state;
 
     if (s != NULL) {
+        free(s->backlog);
         memset(s, 0, sizeof(*s));
     }
 }
@@ -279,22 +322,55 @@ static int http_upload_emit(http_chunked_state_t *s, file_data_callback cb,
 }
 
 /**
- * @brief Forward multipart upload part body, stopping at the next
- *        boundary delimiter
+ * @brief Append bytes to the switch backlog
  *
- * The part body has no explicit length: it ends at "\r\n--<boundary>".
- * Data is forwarded as it becomes unambiguously delimiter-free; the
- * last (delimiter length - 1) bytes are cached across packets so a
- * delimiter split between packets is still detected.
- *
- * Any next delimiter (final "--boundary--" or the start of another
- * part) completes the tracked file part.
+ * The backlog holds the stream after a FILE_SWITCH until the detector
+ * opened the next transfer and triggers the flush.
  */
-static file_process_result_t http_process_upload(http_chunked_state_t *s,
-                                                 const uint8_t *data,
-                                                 uint32_t len,
-                                                 file_data_callback callback,
-                                                 void *user)
+static void http_upload_backlog_append(http_chunked_state_t *s,
+                                       const uint8_t *data, uint32_t len)
+{
+    uint8_t *nb;
+    uint32_t ncap;
+
+    if (len == 0) {
+        return;
+    }
+    if (s->backlog_len + len > s->backlog_cap) {
+        ncap = s->backlog_cap ? s->backlog_cap : 256;
+        while (ncap < s->backlog_len + len) {
+            ncap *= 2;
+        }
+        nb = realloc(s->backlog, ncap);
+        if (nb == NULL) {
+            LOG_ERROR("%s", "Backlog realloc failed, dropping queued bytes");
+            s->backlog_len = 0;
+            return;
+        }
+        s->backlog = nb;
+        s->backlog_cap = ncap;
+    }
+    memcpy(s->backlog + s->backlog_len, data, len);
+    s->backlog_len += len;
+}
+
+/* Forward declaration: phases feed each other */
+static file_process_result_t http_upload_feed_headers(http_chunked_state_t *s,
+                                                      const uint8_t *data,
+                                                      uint32_t len);
+
+/**
+ * @brief Scan the stream for the delimiter, forwarding (or dropping)
+ *        bytes before it
+ *
+ * Shared by the file-data phase (emit enabled) and the form-field
+ * phase (emit disabled). On a delimiter hit the delimiter is consumed
+ * and the rest of the stream moves to the headers phase.
+ */
+static file_process_result_t http_upload_scan(http_chunked_state_t *s,
+                                              const uint8_t *data, uint32_t len,
+                                              bool do_emit,
+                                              file_data_callback cb, void *user)
 {
     char delim[DPI_MAX_HTTP_BOUNDARY_LEN + 8];  /* "\r\n--" + boundary */
     uint32_t delim_total;   /* full delimiter length */
@@ -318,15 +394,18 @@ static file_process_result_t http_process_upload(http_chunked_state_t *s,
         hit = memmem(join, front + back, delim, delim_total);
         if (hit != NULL && (uint32_t)(hit - join) < front) {
             uint32_t hit_rel = (uint32_t)(hit - join);
-            /* Tail bytes before the match are data; the rest of the
-             * tail plus the first bytes of data form the delimiter */
-            ret = http_upload_emit(s, callback, user,
-                                   s->tail_buf, hit_rel, NULL, 0);
-            if (ret != DPI_SUCCESS) {
-                return FILE_PROCESS_ERROR;
+            uint32_t need = delim_total - (front - hit_rel);
+
+            if (do_emit) {
+                /* Tail bytes before the match are data */
+                ret = http_upload_emit(s, cb, user,
+                                       s->tail_buf, hit_rel, NULL, 0);
+                if (ret != DPI_SUCCESS) {
+                    return FILE_PROCESS_ERROR;
+                }
             }
             s->tail_len = 0;
-            return FILE_PROCESS_COMPLETE;
+            return http_upload_feed_headers(s, data + need, len - need);
         }
     }
 
@@ -335,19 +414,23 @@ static file_process_result_t http_process_upload(http_chunked_state_t *s,
         const uint8_t *hit = memmem(data, len, delim, delim_total);
         if (hit != NULL) {
             uint32_t off = (uint32_t)(hit - data);
-            /* Pending tail bytes are pure data now */
-            ret = http_upload_emit(s, callback, user,
-                                   s->tail_buf, s->tail_len, data, off);
-            if (ret != DPI_SUCCESS) {
-                return FILE_PROCESS_ERROR;
+
+            if (do_emit) {
+                /* Pending tail bytes are pure data now */
+                ret = http_upload_emit(s, cb, user,
+                                       s->tail_buf, s->tail_len, data, off);
+                if (ret != DPI_SUCCESS) {
+                    return FILE_PROCESS_ERROR;
+                }
             }
             s->tail_len = 0;
-            return FILE_PROCESS_COMPLETE;
+            return http_upload_feed_headers(s, data + off + delim_total,
+                                            len - off - delim_total);
         }
     }
 
-    /* 3) No delimiter in sight: forward everything except the trailing
-     *    reserve bytes, which stay cached as the new tail */
+    /* 3) No delimiter in sight: forward (or drop) everything except
+     *    the trailing reserve bytes, which stay cached as the tail */
     {
         uint32_t avail = s->tail_len + len;
         if (avail >= reserve) {
@@ -356,21 +439,25 @@ static file_process_result_t http_process_upload(http_chunked_state_t *s,
                 uint32_t tail_rest = s->tail_len - emit_total;
                 uint32_t take = reserve - tail_rest;
                 if (take > len) take = len;
-                ret = http_upload_emit(s, callback, user,
-                                       s->tail_buf, emit_total, NULL, 0);
-                if (ret != DPI_SUCCESS) {
-                    return FILE_PROCESS_ERROR;
+                if (do_emit) {
+                    ret = http_upload_emit(s, cb, user,
+                                           s->tail_buf, emit_total, NULL, 0);
+                    if (ret != DPI_SUCCESS) {
+                        return FILE_PROCESS_ERROR;
+                    }
                 }
                 memmove(s->tail_buf, s->tail_buf + emit_total, tail_rest);
                 memcpy(s->tail_buf + tail_rest, data, take);
                 s->tail_len = tail_rest + take;
             } else {
                 uint32_t from_data = emit_total - s->tail_len;
-                ret = http_upload_emit(s, callback, user,
-                                       s->tail_buf, s->tail_len,
-                                       data, from_data);
-                if (ret != DPI_SUCCESS) {
-                    return FILE_PROCESS_ERROR;
+                if (do_emit) {
+                    ret = http_upload_emit(s, cb, user,
+                                           s->tail_buf, s->tail_len,
+                                           data, from_data);
+                    if (ret != DPI_SUCCESS) {
+                        return FILE_PROCESS_ERROR;
+                    }
                 }
                 memcpy(s->tail_buf, data + from_data, len - from_data);
                 s->tail_len = len - from_data;
@@ -393,6 +480,200 @@ static file_process_result_t http_process_upload(http_chunked_state_t *s,
     }
 
     return FILE_PROCESS_OK;
+}
+
+/**
+ * @brief Collect the headers of the next part
+ *
+ * The stream right after a delimiter starts with either "--" (final
+ * boundary), the delimiter line's trailing CRLF, or part headers
+ * directly. Headers are collected until the empty line; a filename=
+ * parameter switches to a new file, without one the part is a plain
+ * form field whose body gets dropped.
+ */
+static file_process_result_t http_upload_feed_headers(http_chunked_state_t *s,
+                                                      const uint8_t *data,
+                                                      uint32_t len)
+{
+    const uint8_t *p = data;
+    const uint8_t *end = data + len;
+    bool headers_done = false;
+
+    /* Final boundary marker: stream starts with "--" */
+    if (s->hdr_len == 0 && (uint32_t)(end - p) >= 2 &&
+        p[0] == '-' && p[1] == '-') {
+        return FILE_PROCESS_COMPLETE;
+    }
+    if (s->hdr_len == 0 && p < end && p[0] == '-') {
+        s->hdr_buf[s->hdr_len++] = '-';
+        p++;
+    }
+    if (s->hdr_len == 1 && s->hdr_buf[0] == '-' && p < end) {
+        if (p[0] == '-') {
+            return FILE_PROCESS_COMPLETE;
+        }
+        s->hdr_buf[s->hdr_len++] = p[0];
+        p++;
+    }
+    /* The delimiter line carries its own trailing CRLF (RFC 2046
+     * transport padding); drop it so the part headers start clean */
+    if (s->hdr_len == 0 && (uint32_t)(end - p) >= 2 &&
+        p[0] == '\r' && p[1] == '\n') {
+        p += 2;
+    } else if (s->hdr_len == 1 && s->hdr_buf[0] == '\r' && p < end &&
+               p[0] == '\n') {
+        /* Same CRLF split across packets: discard both halves */
+        s->hdr_len = 0;
+        p++;
+    }
+
+    /* Collect header lines */
+    while (p < end) {
+        const uint8_t *nl = memchr(p, '\n', (uint32_t)(end - p));
+        const uint8_t *line_end = nl ? nl + 1 : end;
+        uint32_t seg = (uint32_t)(line_end - p);
+
+        /* Empty line terminates the header block */
+        if (nl != NULL && seg <= 2 &&
+            (seg == 1 || (p[0] == '\r' && p[1] == '\n'))) {
+            p = line_end;
+            headers_done = true;
+            break;
+        }
+
+        if (s->hdr_len + seg > sizeof(s->hdr_buf)) {
+            /* Header overflow: treat as a plain form field part */
+            s->hdr_len = 0;
+            s->upload_phase = UPLOAD_PHASE_FIELD;
+            return http_upload_scan(s, line_end,
+                                    (uint32_t)(end - line_end), false,
+                                    NULL, NULL);
+        }
+        memcpy(s->hdr_buf + s->hdr_len, p, seg);
+        s->hdr_len += seg;
+        p = line_end;
+    }
+
+    if (!headers_done) {
+        return FILE_PROCESS_NEED_MORE;
+    }
+
+    /* Parse the collected headers */
+    {
+        char filename[DPI_MAX_FILENAME_LEN] = "";
+        char ctype[DPI_MAX_HTTP_FILENAME_LEN] = "";
+        uint32_t off = 0;
+
+        while (off < s->hdr_len) {
+            const char *line = s->hdr_buf + off;
+            const char *eol = memchr(line, '\n', s->hdr_len - off);
+            uint32_t llen = eol ? (uint32_t)(eol - line) + 1
+                                : s->hdr_len - off;
+
+            if (filename[0] == '\0' &&
+                http_header_param(line, "filename=", filename,
+                                  sizeof(filename))) {
+                /* keep scanning for Content-Type */
+            } else if (ctype[0] == '\0' && llen > 13 &&
+                       strncasecmp(line, "Content-Type:", 13) == 0) {
+                const char *v = line + 13;
+                const char *vend;
+                uint32_t clen;
+
+                while (v < line + llen && *v == ' ') {
+                    v++;
+                }
+                vend = v;
+                while (vend < line + llen && *vend != '\r' && *vend != '\n' &&
+                       *vend != ';') {
+                    vend++;
+                }
+                clen = (uint32_t)(vend - v);
+                if (clen >= sizeof(ctype)) {
+                    clen = sizeof(ctype) - 1;
+                }
+                memcpy(ctype, v, clen);
+                ctype[clen] = '\0';
+            }
+            off += llen;
+        }
+        s->hdr_len = 0;
+
+        if (filename[0] != '\0') {
+            memset(&s->pending_info, 0, sizeof(s->pending_info));
+            dpi_strlcpy(s->pending_info.filename, filename,
+                        sizeof(s->pending_info.filename));
+            dpi_strlcpy(s->pending_info.content_type,
+                        ctype[0] != '\0' ? ctype : "application/octet-stream",
+                        sizeof(s->pending_info.content_type));
+            s->pending_info.direction = FILE_DIR_UPLOAD;
+            s->pending_info.body_offset = 0;
+            s->has_pending_info = true;
+            s->upload_phase = UPLOAD_PHASE_DATA;
+            http_upload_backlog_append(s, p, (uint32_t)(end - p));
+            return FILE_PROCESS_FILE_SWITCH;
+        }
+
+        /* Plain form field: drop its body */
+        s->upload_phase = UPLOAD_PHASE_FIELD;
+        return http_upload_scan(s, p, (uint32_t)(end - p), false, NULL, NULL);
+    }
+}
+
+/**
+ * @brief Multipart upload pipeline entry: flushes a pending backlog
+ *        first (data == NULL means flush-only, called by the detector
+ *        right after it opened the next transfer)
+ */
+static file_process_result_t http_process_upload(http_chunked_state_t *s,
+                                                 const uint8_t *data,
+                                                 uint32_t len,
+                                                 file_data_callback callback,
+                                                 void *user)
+{
+    file_process_result_t ret;
+
+    while (s->backlog_len > 0) {
+        uint8_t *bl = s->backlog;
+        uint32_t blen = s->backlog_len;
+
+        s->backlog = NULL;
+        s->backlog_len = 0;
+        s->backlog_cap = 0;
+
+        switch (s->upload_phase) {
+        case UPLOAD_PHASE_HEADERS:
+            ret = http_upload_feed_headers(s, bl, blen);
+            break;
+        case UPLOAD_PHASE_FIELD:
+            ret = http_upload_scan(s, bl, blen, false, NULL, NULL);
+            break;
+        default:
+            ret = http_upload_scan(s, bl, blen, true, callback, user);
+            break;
+        }
+        free(bl);
+
+        if (ret != FILE_PROCESS_OK) {
+            return ret;
+        }
+        if (data == NULL) {
+            return FILE_PROCESS_OK;
+        }
+    }
+
+    if (data == NULL) {
+        return FILE_PROCESS_OK;
+    }
+
+    switch (s->upload_phase) {
+    case UPLOAD_PHASE_HEADERS:
+        return http_upload_feed_headers(s, data, len);
+    case UPLOAD_PHASE_FIELD:
+        return http_upload_scan(s, data, len, false, NULL, NULL);
+    default:
+        return http_upload_scan(s, data, len, true, callback, user);
+    }
 }
 
 /**
@@ -450,6 +731,7 @@ const file_protocol_handler_t http_file_handler = {
     .parse_file_response = http_parse_file_response,
     .create_state = http_create_state,
     .set_mode = http_set_mode,
+    .next_file_info = http_next_file_info,
     .destroy_state = http_destroy_state,
     .reset_state = http_reset_state,
     .process_data = http_process_data,

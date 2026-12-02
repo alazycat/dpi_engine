@@ -37,6 +37,10 @@ typedef enum file_process_result {
     FILE_PROCESS_NEED_MORE,    /**< Need more data to complete processing */
     FILE_PROCESS_ERROR,        /**< Parse/processing error */
     FILE_PROCESS_COMPLETE,     /**< File transfer complete (e.g., final chunk) */
+    FILE_PROCESS_FILE_SWITCH,  /**< Current file complete AND a new file
+                                *   part follows (multipart upload with
+                                *   several files); retrieve the new
+                                *   metadata via next_file_info() */
 } file_process_result_t;
 
 /* ============================================================================
@@ -166,6 +170,21 @@ typedef struct file_protocol_handler {
      * @return DPI_SUCCESS or negative error code
      */
     int (*set_mode)(void *state, const file_transfer_response_info_t *info);
+
+    /**
+     * @brief Retrieve metadata of the next file part
+     *
+     * Called by file_detector after process_data returned
+     * FILE_PROCESS_FILE_SWITCH: closes the previous transfer and opens
+     * a new one with the metadata this call provides. Optional; only
+     * meaningful for handlers that track multi-file streams (multipart
+     * upload with several file parts).
+     *
+     * @param state Protocol state
+     * @param info Output: metadata of the file that follows
+     * @return DPI_SUCCESS or negative error code
+     */
+    int (*next_file_info)(void *state, file_transfer_response_info_t *info);
 
     /**
      * @brief Destroy protocol-specific state
