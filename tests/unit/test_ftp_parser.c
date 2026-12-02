@@ -138,13 +138,14 @@ static void test_port_malformed(void **state)
 static void test_transfer_size(void **state)
 {
     uint64_t size;
+    const char *line =
+        "150 Opening BINARY mode data connection for "
+        "file.zip (12345 bytes)\r\n";
 
     (void)state;
 
-    assert_int_equal(ftp_parse_transfer_size(
-                         "150 Opening BINARY mode data connection for "
-                         "file.zip (12345 bytes)\r\n",
-                         72, &size),
+    assert_int_equal(ftp_parse_transfer_size((const char *)line,
+                                             (uint32_t)strlen(line), &size),
                      DPI_SUCCESS);
     assert_int_equal(size, 12345);
 }
@@ -152,17 +153,20 @@ static void test_transfer_size(void **state)
 static void test_transfer_size_missing(void **state)
 {
     uint64_t size;
+    const char *no_hint = "150 Opening BINARY mode data connection\r\n";
+    const char *not_150 = "226 Transfer complete\r\n";
 
     (void)state;
 
     /* No size hint */
-    assert_int_equal(ftp_parse_transfer_size(
-                         "150 Opening BINARY mode data connection\r\n",
-                         41, &size),
+    assert_int_equal(ftp_parse_transfer_size((const char *)no_hint,
+                                             (uint32_t)strlen(no_hint),
+                                             &size),
                      -DPI_ENOENT);
     /* Not a 150 reply */
-    assert_int_equal(ftp_parse_transfer_size("226 Transfer complete\r\n",
-                                             23, &size),
+    assert_int_equal(ftp_parse_transfer_size((const char *)not_150,
+                                             (uint32_t)strlen(not_150),
+                                             &size),
                      -DPI_ENOENT);
 }
 
