@@ -141,7 +141,7 @@ static void test_observe_trailing_line_without_lf(void **state)
     const file_protocol_handler_t *ctl = ftp_control_file_handler_get();
     const file_protocol_handler_t *data = ftp_data_file_handler_get();
     struct dpi_flow_entry control = mk_control_flow();
-    struct dpi_flow_entry data_flow = mk_data_flow(5001);
+    struct dpi_flow_entry data_flow = mk_data_flow(5003);
     file_transfer_response_info_t info;
     /* PASV announcement, then a RETR command without trailing CRLF
      * (packet boundary mid-line) */
