@@ -85,7 +85,8 @@ dpi_engine/
 │   │   └── ipc_msg.c/h            # 消息定义
 │   │
 │   ├── parser/                    # 共享载荷解析层
-│   │   └── http_parser.c/h        # HTTP响应解析（供文件检测消费）
+│   │   ├── http_parser.c/h        # HTTP 请求/响应解析、multipart、chunked 解码（阶段 9）
+│   │   └── ftp_parser.c/h         # FTP 控制行解析（RETR/STOR/PORT/227/150）
 │   │
 │   ├── dpi/                       # nDPI封装与流管理
 │   │   ├── dpi_engine.c/h         # nDPI封装
@@ -103,7 +104,8 @@ dpi_engine/
 │   │   ├── file_detector.c/h      # 传输生命周期管理
 │   │   ├── file_protocol_handler.h# 文件协议处理器接口
 │   │   ├── file_magic.c/h         # 文件魔数识别
-│   │   └── http_file_handler.c/h  # HTTP文件处理器
+│   │   ├── http_file_handler.c/h  # HTTP文件处理器（下载+multipart 上传）
+│   │   └── ftp_file_handler.c/h   # FTP 控制流/数据流双处理器（端口映射表关联）
 │   │
 │   └── file_restore/              # 文件还原模块（独立进程）
 │       ├── fr_main.c/h            # 文件还原主循环
@@ -933,9 +935,9 @@ typedef enum fr_result {
 ### 11.2 单元测试覆盖
 
 ```
-当前测试状态：29/29 测试组通过（meson test，WSL，2026-12-01）
+当前测试状态：33/33 测试组通过（meson test，WSL，2026-12-02）
 
-测试模块（29 组，注册于 tests/meson.build）：
+测试模块（33 组，注册于 tests/meson.build）：
 ├── test_utils             ✅
 ├── test_hash              ✅
 ├── test_log               ✅
@@ -963,8 +965,11 @@ typedef enum fr_result {
 ├── test_meta_mqtt         ✅（varint 状态机：CONNECT/PUBLISH/超限帧丢弃）
 ├── test_fr_stream         ✅
 ├── test_file_magic        ✅
-├── test_file_detector     ✅
-├── test_http_file_handler ✅
+├── test_file_detector     ✅（含 HTTP 上传端到端用例）
+├── test_http_file_handler ✅（下载/chunked/上传 pipeline：24 用例）
+├── test_parser            ✅（http_parser 全行为 + multipart/chunked：44 用例）
+├── test_ftp_parser        ✅（控制行解析边界：23 用例）
+├── test_ftp_file_handler  ✅（控制→数据流端口关联：4 用例）
 └── test_ipc_ring          ✅
 
 另有（不注册为 meson test）：

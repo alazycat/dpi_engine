@@ -246,7 +246,8 @@ dpi_engine/
 │   │   └── ipc_msg.c/h        # 消息定义
 │   │
 │   ├── parser/                # 共享载荷解析层
-│   │   └── http_parser.c/h    # HTTP 响应解析（供文件检测消费）
+│   │   ├── http_parser.c/h    # HTTP 请求/响应解析、multipart、chunked 解码
+│   │   └── ftp_parser.c/h     # FTP 控制行解析（RETR/STOR/PORT/227/150）
 │   │
 │   ├── dpi/                   # nDPI 封装与流管理
 │   │   ├── dpi_engine.c/h     # nDPI 封装
@@ -264,7 +265,8 @@ dpi_engine/
 │   │   ├── file_detector.c/h  # 传输生命周期管理
 │   │   ├── file_protocol_handler.h # 文件协议处理器接口
 │   │   ├── file_magic.c/h     # 文件魔数识别
-│   │   └── http_file_handler.c/h # HTTP 文件处理器
+│   │   ├── http_file_handler.c/h # HTTP 文件处理器（下载+multipart 上传）
+│   │   └── ftp_file_handler.c/h  # FTP 控制流/数据流双处理器（端口映射表关联）
 │   │
 │   └── file_restore/          # 文件还原（独立进程）
 │       ├── fr_main.c/h        # 主循环

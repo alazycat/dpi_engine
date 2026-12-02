@@ -4,9 +4,9 @@
 
 | 项目 | 内容 |
 |------|------|
-| 版本 | 1.10 |
-| 日期 | 2026-12-01 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节） |
+| 版本 | 1.11 |
+| 日期 | 2026-12-02 |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节） |
 
 ---
 
@@ -229,6 +229,31 @@ test_metadata_output 13 用例）；ASan 复核 test_fr_output/
 test_metadata_output 无告警。
 
 1.9 节遗留候选至此全部关闭，无新增遗留。
+
+### 1.11 阶段 9「共享解析层扩展与 FTP 文件传输检测」完成记录（2026-12-02）
+
+用户临时插入任务系列（每步带测试），横跨 parser/filexfer 两层，
+9 个提交。背景：`src/parser/` 为 2026-12-01 重构建立的共享裸字节
+解析层（此前仅 http_parser 一个模块、无独立测试）。
+
+| 提交 | 内容 |
+|------|------|
+| `4220ff3` | **头文件结构体数组尺寸宏化**：dpi_const.h 新增通用宏（DPI_MAX_HTTP_FILENAME_LEN/FILEPATH_LEN/DIR_PATH_LEN/POOL_NAME_LEN/ERROR_MSG_LEN）；metadata_types.h 新增按协议分组 DPI_META_* 宏节（38 个，含跨 MySQL/PG 的 DPI_META_SQL_* 共享组）；73 处字段替换；保留字面量（v6[16] RFC 8200、md5/sha256 算法内部、ipc reserved[] padding）注明原因；值不变零 ABI 变化。遗留决策：content_type（IPC/xfer 64 vs 通用 128）与 filename（512 vs 256）值不一致保持原状，统一需同步检查解析器截断与 IPC wire 大小 |
+| `c5d15a1` | **test_parser 独立测试组**（17 用例）覆盖 http_parser 全行为；暴露并修复 unquoted filename 截断缺陷——先空格后分号导致 `filename=report.pdf; size=1` 吞分号，改 `;` 优先（RFC 6266）；确认超长头行先被内部 line[512] 钳制，测试按防御性截断语义断言 |
+| `d889252` | **parser 扩展三项**：`parse_http_request`（请求行 method/URI，URI 强制 `/`/`*` 开头防版本号误当 URI；与响应共享抽取的 parse_header_lines helper 消除 60 行重复）；multipart boundary 提取（is_multipart/boundary 字段进请求与响应两结构，大小写不敏感 quoted/裸值）；`decode_http_chunked` 纯函数（chunk 扩展/裸 LF/trailers 全消耗；out=NULL 测量模式；无部分状态：EAGAIN/EOVERFLOW/EINVAL 失败清零出参）；`find_http_body` 空 body（offset==len）不再误拒；新宏 METHOD_LEN(8)/BOUNDARY_LEN(70)；test_parser 35 用例 |
+| `9e95eec` | **multipart 文件 part 提取**：`find_multipart_file_part`（首个含 filename 的 part：name/filename/content_type/body_offset/body_len）；抽取 extract_header_param 共享 helper；修复隐蔽截断缺陷——parse_part_headers 收 `[ptr, hdr_end)` 而 hdr_end 指 `\r\n\r\n` 首 \r，最后一行头行尾 \n 被排除致 memchr 失败**静默丢行**，改为传完整范围+空行 break（continue 会把 body 当头解析）；test_parser 42 用例 |
+| `6bc8d20` | **HTTP 上传检测闭环**：接口加 boundary 字段+可选 set_mode 指针（parse 后 detector 回调定 pipeline 模式 CHUNKED/UPLOAD）；is_file_response_start 加 `"POST "`；parse 分支走 parse_http_request+multipart；process_data 上传分支=part body 直传+delimiter 扫描（跨界命中先于包内、tail 缓存 delimiter-1 字节处理跨包拆半、任何下一 delimiter=COMPLETE 单文件模型）；detector UPLOAD 跳过白名单直接建 transfer、首包即 COMPLETE 正确收尾（chunked 顺带修复既有缺口）；find_multipart_file_part 流式语义（截断输入 body_len=剩余全部）；已知限制：文件 part 头必须在 POST 起始包 |
+| `a08e7c3` | **FTP 文件传输检测**：FTP 控制流/数据流分离在不同 TCP 连接——新增 `src/parser/ftp_parser.{c,h}`（RETR/STOR/PORT/227/150 行级纯函数）+ `src/filexfer/ftp_file_handler.{c,h}` 双 handler 经**端口映射表**（32 项，TTL 60s）跨流关联：ftp_control_file_handler（FTP_CONTROL）observe 每包嗅探 PORT/227→RETR/STOR 绑定文件名+方向入表→150 补 size；ftp_data_file_handler（FTP_DATA）数据流首包查表建 transfer（纯文件字节走直传分支，完成=150 size 达量/流结束兜底）；接口 is_start/parse 加 flow 首参、新增可选 observe_packet；已知限制：控制连接串行传输假设、FTP_DATA 识别依赖 nDPI |
+| `47b0465`/`897a73d` | 测试修正：数据端口换算笔误（19*256+139=5003）；size 用例手写长度超实际串长被 ASan 抓越界读——改 strlen 传长 |
+| `3510b06` | **ftp_parser 边界加固**：修 3 处边界缺陷——command 第 5 字符不再写死空格（`"RETR\r\n"` 无参命令漏判）；227/150 NULL 参数误返 ENOENT 改 EINVAL；新增第 4 字符非数字检查防 `"2277"`/`"1500"` 前缀误判；test_ftp_parser 11→23 用例 |
+
+验证：WSL 全量 **33/33** 测试组绿（30 + test_parser/test_ftp_parser/
+test_ftp_file_handler 三组新增）；ASan 复核 parser/ftp/detector/
+http/file_handler 全部受影响组无告警（其中一次 ASan 抓到测试
+手写长度越界的真实缺陷）。
+
+遗留候选：chunked 下载接入 handler pipeline 统一解码、上传多文件
+part 支持（现取首个）、控制连接并发传输的映射表按连接分片。
 
 ---
 
