@@ -170,6 +170,198 @@ static void test_transfer_size_missing(void **state)
                      -DPI_ENOENT);
 }
 
+static void test_command_lowercase(void **state)
+{
+    ftp_cmd_t cmd;
+    char filename[256];
+
+    (void)state;
+
+    assert_int_equal(ftp_parse_command("retr lower.zip\r\n", 16, &cmd,
+                                       filename, sizeof(filename)),
+                     DPI_SUCCESS);
+    assert_int_equal(cmd, FTP_CMD_RETR);
+    assert_string_equal(filename, "lower.zip");
+}
+
+static void test_command_no_argument(void **state)
+{
+    ftp_cmd_t cmd;
+    char filename[256];
+
+    (void)state;
+
+    /* Command without an argument: parses, filename empty */
+    assert_int_equal(ftp_parse_command("RETR\r\n", 6, &cmd,
+                                       filename, sizeof(filename)),
+                     DPI_SUCCESS);
+    assert_int_equal(cmd, FTP_CMD_RETR);
+    assert_int_equal(filename[0], '\0');
+
+    assert_int_equal(ftp_parse_command("STOR \r\n", 7, &cmd,
+                                       filename, sizeof(filename)),
+                     DPI_SUCCESS);
+    assert_int_equal(cmd, FTP_CMD_STOR);
+    assert_int_equal(filename[0], '\0');
+}
+
+static void test_command_filename_out_capacity(void **state)
+{
+    ftp_cmd_t cmd;
+    char filename[8];
+    size_t i;
+
+    (void)state;
+
+    /* Filename longer than the output buffer: truncated, NUL-safe */
+    assert_int_equal(ftp_parse_command("RETR ", 5, &cmd, filename,
+                                       sizeof(filename)),
+                     DPI_SUCCESS);
+    for (i = 0; i < 64; i++) {
+        assert_int_equal(ftp_parse_command(
+                             "RETR aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n",
+                             130, &cmd, filename, sizeof(filename)),
+                         DPI_SUCCESS);
+    }
+    assert_int_equal(strlen(filename), sizeof(filename) - 1);
+    assert_int_equal(filename[sizeof(filename) - 1], '\0');
+}
+
+static void test_command_filename_size_one(void **state)
+{
+    ftp_cmd_t cmd;
+    char one[1];
+
+    (void)state;
+
+    assert_int_equal(ftp_parse_command("RETR file\r\n", 11, &cmd,
+                                       one, sizeof(one)),
+                     DPI_SUCCESS);
+    assert_int_equal(one[0], '\0');
+}
+
+static void test_command_prefix_lookalikes(void **state)
+{
+    ftp_cmd_t cmd;
+    char filename[256];
+
+    (void)state;
+
+    /* Bare "RETR" with no argument and no line ending: valid command */
+    assert_int_equal(ftp_parse_command("RETR", 4, &cmd, filename,
+                                       sizeof(filename)),
+                     DPI_SUCCESS);
+    assert_int_equal(cmd, FTP_CMD_RETR);
+    assert_int_equal(filename[0], '\0');
+
+    /* Same for STORX/RETRX (5th char is not a separator) */
+    assert_int_equal(ftp_parse_command("RETRX file", 10, &cmd, NULL, 0),
+                     -DPI_ENOENT);
+    assert_int_equal(ftp_parse_command("STORE file", 10, &cmd, NULL, 0),
+                     -DPI_ENOENT);
+}
+
+static void test_port_parenthesised(void **state)
+{
+    uint16_t port;
+
+    (void)state;
+
+    /* Rare but seen in the wild: PORT with a parenthesised tuple */
+    assert_int_equal(ftp_parse_port("PORT (1,2,3,4,5,6)\r\n", 19, &port),
+                     DPI_SUCCESS);
+    assert_int_equal(port, 5 * 256 + 6);
+}
+
+static void test_tuple_trailing_junk(void **state)
+{
+    uint16_t port;
+
+    (void)state;
+
+    /* Trailing characters after the tuple do not affect the port */
+    assert_int_equal(ftp_parse_pasv_reply(
+                         "227 Entering Passive Mode (10,0,0,1,20,5)9\r\n",
+                         43, &port),
+                     DPI_SUCCESS);
+    assert_int_equal(port, 20 * 256 + 5);
+}
+
+static void test_pasv_no_tuple(void **state)
+{
+    uint16_t port;
+
+    (void)state;
+
+    assert_int_equal(ftp_parse_pasv_reply("227 Entering Passive Mode\r\n",
+                                          27, &port),
+                     -DPI_EINVAL);
+    assert_int_equal(ftp_parse_pasv_reply(NULL, 3, &port), -DPI_EINVAL);
+}
+
+static void test_reply_prefix_lookalikes(void **state)
+{
+    uint16_t port;
+    uint64_t size;
+
+    (void)state;
+
+    /* 4-digit replies sharing a 3-digit prefix must not parse */
+    assert_int_equal(ftp_parse_pasv_reply(
+                         "2277 x (10,0,0,1,20,5)\r\n", 24, &port),
+                     -DPI_ENOENT);
+    assert_int_equal(ftp_parse_transfer_size(
+                         "1500 (12345 bytes)\r\n", 20, &size),
+                     -DPI_ENOENT);
+    /* A legitimate 227 still parses */
+    assert_int_equal(ftp_parse_pasv_reply(
+                         "227 (10,0,0,1,20,5)\r\n", 21, &port),
+                     DPI_SUCCESS);
+}
+
+static void test_transfer_size_zero(void **state)
+{
+    uint64_t size;
+    const char *line = "150 Opening data connection (0 bytes)\r\n";
+
+    (void)state;
+
+    assert_int_equal(ftp_parse_transfer_size((const char *)line,
+                                             (uint32_t)strlen(line), &size),
+                     DPI_SUCCESS);
+    assert_int_equal(size, 0);
+}
+
+static void test_transfer_size_multiple_parens(void **state)
+{
+    uint64_t size;
+    const char *line = "150 OK (ignored) (5 bytes)\r\n";
+
+    (void)state;
+
+    /* The last '(' on the line wins */
+    assert_int_equal(ftp_parse_transfer_size((const char *)line,
+                                             (uint32_t)strlen(line), &size),
+                     DPI_SUCCESS);
+    assert_int_equal(size, 5);
+}
+
+static void test_transfer_size_large(void **state)
+{
+    uint64_t size;
+    const char *line =
+        "150 Opening data connection for big.bin "
+        "(18446744073709551615 bytes)\r\n";
+
+    (void)state;
+
+    assert_int_equal(ftp_parse_transfer_size((const char *)line,
+                                             (uint32_t)strlen(line), &size),
+                     DPI_SUCCESS);
+    assert_true(size > 1000000000ULL);
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -178,11 +370,23 @@ int main(void)
         cmocka_unit_test(test_command_filename_with_space),
         cmocka_unit_test(test_command_not_transfer),
         cmocka_unit_test(test_command_null_args),
+        cmocka_unit_test(test_command_lowercase),
+        cmocka_unit_test(test_command_no_argument),
+        cmocka_unit_test(test_command_filename_out_capacity),
+        cmocka_unit_test(test_command_filename_size_one),
+        cmocka_unit_test(test_command_prefix_lookalikes),
         cmocka_unit_test(test_port),
+        cmocka_unit_test(test_port_parenthesised),
         cmocka_unit_test(test_pasv_reply),
         cmocka_unit_test(test_pasv_reply_no_parens),
+        cmocka_unit_test(test_pasv_no_tuple),
+        cmocka_unit_test(test_tuple_trailing_junk),
         cmocka_unit_test(test_port_malformed),
+        cmocka_unit_test(test_reply_prefix_lookalikes),
         cmocka_unit_test(test_transfer_size),
+        cmocka_unit_test(test_transfer_size_zero),
+        cmocka_unit_test(test_transfer_size_multiple_parens),
+        cmocka_unit_test(test_transfer_size_large),
         cmocka_unit_test(test_transfer_size_missing),
     };
 

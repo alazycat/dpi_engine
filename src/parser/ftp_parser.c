@@ -51,16 +51,24 @@ int ftp_parse_command(const char *line, uint32_t len, ftp_cmd_t *cmd,
         return -DPI_ENOENT;
     }
 
-    if (len >= 5 && strncasecmp(line, "RETR ", 5) == 0) {
+    /* "RETR"/"STOR" followed by a space, a line ending, or nothing */
+    if (len >= 4 && strncasecmp(line, "RETR", 4) == 0 &&
+        (len == 4 || line[4] == ' ' || line[4] == '\r' || line[4] == '\n')) {
         *cmd = FTP_CMD_RETR;
-    } else if (len >= 5 && strncasecmp(line, "STOR ", 5) == 0) {
+    } else if (len >= 4 && strncasecmp(line, "STOR", 4) == 0 &&
+               (len == 4 || line[4] == ' ' || line[4] == '\r' ||
+                line[4] == '\n')) {
         *cmd = FTP_CMD_STOR;
     } else {
         return -DPI_ENOENT;
     }
 
     if (filename != NULL && filename_size > 0) {
-        ftp_copy_token(line + 5, len - 5, filename, filename_size);
+        if (len > 5) {
+            ftp_copy_token(line + 5, len - 5, filename, filename_size);
+        } else {
+            filename[0] = '\0';
+        }
     }
     return DPI_SUCCESS;
 }
@@ -131,8 +139,13 @@ int ftp_parse_port(const char *line, uint32_t len, uint16_t *port)
 
 int ftp_parse_pasv_reply(const char *line, uint32_t len, uint16_t *port)
 {
-    if (line == NULL || port == NULL || len < 3 ||
-        strncasecmp(line, "227", 3) != 0) {
+    if (line == NULL || port == NULL) {
+        return -DPI_EINVAL;
+    }
+    if (len < 3 ||
+        strncasecmp(line, "227", 3) != 0 ||
+        /* FTP replies are exactly 3 digits: reject "2277 ..." */
+        (len > 3 && isdigit((unsigned char)line[3]))) {
         return -DPI_ENOENT;
     }
     return ftp_parse_address_tuple(line, len, port);
@@ -143,8 +156,13 @@ int ftp_parse_transfer_size(const char *line, uint32_t len, uint64_t *size)
     const char *p, *end;
     const char *paren = NULL;
 
-    if (line == NULL || size == NULL || len < 3 ||
-        strncasecmp(line, "150", 3) != 0) {
+    if (line == NULL || size == NULL) {
+        return -DPI_EINVAL;
+    }
+    if (len < 3 ||
+        strncasecmp(line, "150", 3) != 0 ||
+        /* Reject longer numeric prefixes like "1500 ..." */
+        (len > 3 && isdigit((unsigned char)line[3]))) {
         return -DPI_ENOENT;
     }
 
