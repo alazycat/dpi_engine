@@ -38,7 +38,7 @@ struct dpi_ip_addr {
     uint8_t family;                 /**< Address family: DPI_IP_FAMILY_IPV4 or DPI_IP_FAMILY_IPV6 */
     union {
         uint32_t v4;                /**< IPv4 address (network byte order) */
-        uint8_t v6[16];             /**< IPv6 address (network byte order) */
+        uint8_t v6[16];             /**< IPv6 address (network byte order); fixed by RFC 8200, not a tunable capacity */
     };
 } __attribute__((packed));
 

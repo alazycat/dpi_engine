@@ -59,7 +59,7 @@ typedef enum log_output {
 typedef struct log_config {
     log_level_t level;              /**< Minimum log level */
     log_output_t output;            /**< Output destinations */
-    char log_path[256];             /**< Log file path */
+    char log_path[DPI_MAX_DIR_PATH_LEN];        /**< Log file path */
     uint32_t max_file_size;         /**< Maximum log file size */
     uint32_t max_files;             /**< Maximum rotated files */
     bool use_colors;                /**< Use ANSI colors in console */

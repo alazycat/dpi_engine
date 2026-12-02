@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "dpi_const.h"
 #include "dpi_errno.h"
 
 #ifdef __cplusplus
@@ -32,8 +33,8 @@ typedef struct proto_http_response {
     uint16_t status_code;           /**< HTTP status code (200, 404, etc.) */
 
     /* Response headers */
-    char content_type[128];         /**< Content-Type value (stripped of parameters) */
-    char filename[512];             /**< Filename from Content-Disposition */
+    char content_type[DPI_MAX_CONTENT_TYPE_LEN];    /**< Content-Type value (stripped of parameters) */
+    char filename[DPI_MAX_HTTP_FILENAME_LEN];       /**< Filename from Content-Disposition */
     uint64_t content_length;        /**< Content-Length value */
 
     /* Transfer encoding */

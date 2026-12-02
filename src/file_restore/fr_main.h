@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "dpi_const.h"
 #include "dpi_flow_types.h"
 #include "dpi_ipc_types.h"
 #include "dpi_errno.h"
@@ -27,8 +28,8 @@ struct fr_internal_ctx;
 typedef struct fr_process_ctx {
     void *ipc;                  /**< IPC context */
     void *files_table;          /**< Internal context (fr_internal_ctx) */
-    char output_dir[256];       /**< Output directory */
-    char structured_output_dir[256]; /**< JSONL output directory ("" = disabled) */
+    char output_dir[DPI_MAX_DIR_PATH_LEN];       /**< Output directory */
+    char structured_output_dir[DPI_MAX_DIR_PATH_LEN]; /**< JSONL output directory ("" = disabled) */
     uint32_t max_files;         /**< Maximum concurrent files */
     uint64_t files_processed;   /**< Total files processed */
     uint64_t bytes_written;     /**< Total bytes written */

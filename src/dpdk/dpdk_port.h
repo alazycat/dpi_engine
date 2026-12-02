@@ -14,6 +14,7 @@
 #include <rte_mempool.h>
 #include <rte_ethdev.h>
 
+#include "dpi_const.h"
 #include "dpi_errno.h"
 
 #ifdef __cplusplus
@@ -69,7 +70,7 @@ typedef struct dpdk_port_stats dpdk_port_stats_t;
 struct dpdk_port_ctx {
     uint16_t port_id;           /**< Port ID */
     struct rte_mempool *mbuf_pool; /**< mbuf memory pool */
-    char pool_name[64];         /**< Memory pool name */
+    char pool_name[DPI_MAX_POOL_NAME_LEN];      /**< Memory pool name */
     uint16_t nb_rx_queues;      /**< Number of RX queues */
     uint16_t nb_tx_queues;      /**< Number of TX queues */
     struct rte_ether_addr mac_addr; /**< MAC address */

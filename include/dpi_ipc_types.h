@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 
+#include "dpi_const.h"
 #include "dpi_flow_types.h"
 
 #ifdef __cplusplus
@@ -44,12 +45,18 @@ struct dpi_ipc_msg_hdr {
 
 /**
  * @brief File start message
+ *
+ * content_type uses a narrower limit than the generic
+ * DPI_MAX_CONTENT_TYPE_LEN to keep the wire message compact; the
+ * two values are intentionally independent.
  */
+#define DPI_IPC_CONTENT_TYPE_LEN    64          /**< MIME content type in FILE_START */
+
 struct dpi_ipc_file_start {
     struct dpi_ipc_msg_hdr hdr;
     struct flow_key key;
-    char filename[256];
-    char content_type[64];
+    char filename[DPI_MAX_FILENAME_LEN];
+    char content_type[DPI_IPC_CONTENT_TYPE_LEN];
     uint64_t file_id;
 };
 
@@ -70,7 +77,7 @@ struct dpi_ipc_file_data {
 struct dpi_ipc_file_complete {
     struct dpi_ipc_msg_hdr hdr;
     uint64_t file_id;
-    char filepath[512];
+    char filepath[DPI_MAX_FILEPATH_LEN];
     uint8_t  success;
     uint32_t file_size;
 };

@@ -254,14 +254,15 @@ uint32_t dpi_crc32(const void *data, size_t len, uint32_t init);
 /** SHA256 digest size */
 #define DPI_SHA256_DIGEST_SIZE 32
 
-/** MD5 context structure */
+/** MD5 context structure (array sizes are fixed by the MD5 algorithm,
+ * not tunable capacities — intentionally kept as literals) */
 struct dpi_md5_ctx {
     uint32_t state[4];
     uint32_t count[2];
     uint8_t buffer[64];
 };
 
-/** SHA256 context structure */
+/** SHA256 context structure (sizes fixed by the SHA-256 algorithm) */
 struct dpi_sha256_ctx {
     uint32_t state[8];
     uint64_t count;

@@ -93,6 +93,11 @@ extern "C" {
 #define DPI_MAX_DNS_NAME_LEN        256         /**< Maximum DNS name length */
 #define DPI_MAX_FILENAME_LEN        256         /**< Maximum filename length */
 #define DPI_MAX_CONTENT_TYPE_LEN    128         /**< Maximum Content-Type length */
+#define DPI_MAX_HTTP_FILENAME_LEN   512         /**< Maximum Content-Disposition filename length */
+#define DPI_MAX_FILEPATH_LEN        512         /**< Maximum restored file path length */
+#define DPI_MAX_DIR_PATH_LEN        256         /**< Maximum directory path length (config fields) */
+#define DPI_MAX_POOL_NAME_LEN       64          /**< Maximum mempool name length */
+#define DPI_MAX_ERROR_MSG_LEN       256         /**< Maximum IPC error message text length */
 
 /* Metadata output batch */
 #define DPI_META_BATCH_SIZE         1000        /**< Batch output size */

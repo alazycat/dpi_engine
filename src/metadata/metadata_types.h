@@ -15,11 +15,85 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+#include "dpi_const.h"
 #include "dpi_ip_types.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ============================================================================
+ * Field Size Constants
+ *
+ * Capacities of the string/array fields inside the metadata result
+ * structures below. Grouped per protocol so capacities can be tuned
+ * independently; fields matching a generic dpi_const.h limit reference
+ * that macro instead. Values must stay in sync with parser truncation.
+ * ============================================================================ */
+
+/* HTTP */
+#define DPI_META_HTTP_METHOD_LEN        8           /**< GET, POST, PUT, etc. */
+#define DPI_META_HTTP_REFERER_LEN       512         /**< Referer header */
+
+/* TLS */
+#define DPI_META_TLS_CERT_FIELD_LEN     256         /**< Certificate issuer/subject */
+
+/* DNS */
+#define DPI_META_DNS_MAX_RSP_ADDRS      16          /**< Response IP address slots */
+
+/* SMTP */
+#define DPI_META_SMTP_MAIL_FROM_LEN     256         /**< MAIL FROM address */
+#define DPI_META_SMTP_RCPT_LEN          1024        /**< RCPT TO list */
+#define DPI_META_SMTP_SUBJECT_LEN       512         /**< Email subject */
+#define DPI_META_SMTP_AUTH_USER_LEN     128         /**< AUTH username */
+#define DPI_META_SMTP_ID_LEN            256         /**< EHLO/220 identifiers */
+#define DPI_META_SMTP_LINE_BUF_LEN      1024        /**< Partial line buffer */
+
+/* FTP */
+#define DPI_META_FTP_USER_LEN           128         /**< USER command value */
+#define DPI_META_FTP_ID_LEN             256         /**< SYST/220 identifiers */
+#define DPI_META_FTP_FILENAME_LEN       512         /**< Transfer filename */
+#define DPI_META_FTP_DATA_IP_LEN        64          /**< Data channel IP string */
+#define DPI_META_FTP_LINE_BUF_LEN       512         /**< Partial line buffer */
+
+/* SSH */
+#define DPI_META_SSH_VERSION_LEN        64          /**< Client/server version string */
+#define DPI_META_SSH_HASSH_LEN          33          /**< HASSH fingerprint (MD5 hex + NUL) */
+#define DPI_META_SSH_KEX_LEN            256         /**< Key exchange algorithm list */
+#define DPI_META_SSH_CIPHER_LEN         128         /**< Encryption algorithm */
+#define DPI_META_SSH_MAC_LEN            64          /**< MAC algorithm */
+#define DPI_META_SSH_HOSTKEY_LEN        32          /**< Host key type */
+#define DPI_META_SSH_LINE_BUF_LEN       512         /**< Partial line buffer */
+
+/* MySQL / PostgreSQL shared */
+#define DPI_META_SQL_USER_LEN           64          /**< Login username */
+#define DPI_META_SQL_DB_LEN             64          /**< Database name */
+#define DPI_META_SQL_VERSION_LEN        32          /**< Server/client version */
+#define DPI_META_SQL_QUERY_LEN          2048        /**< SQL query text */
+#define DPI_META_SQL_TABLE_LEN          128         /**< Extracted table name */
+#define DPI_META_MYSQL_PLUGIN_LEN       32          /**< Auth plugin name */
+#define DPI_META_MYSQL_FRAME_BUF_LEN    2048        /**< Partial frame buffer */
+#define DPI_META_PG_ENCODING_LEN        32          /**< Client encoding */
+#define DPI_META_PG_APP_NAME_LEN        64          /**< Application name parameter */
+#define DPI_META_PG_ERR_LEN             256         /**< Error message */
+#define DPI_META_PG_FRAME_BUF_LEN       2048        /**< Partial message buffer */
+
+/* Redis */
+#define DPI_META_REDIS_CMD_LEN          32          /**< Command name */
+#define DPI_META_REDIS_KEY_LEN          512         /**< First key argument */
+#define DPI_META_REDIS_PATTERN_LEN      256         /**< KEYS/SCAN pattern */
+#define DPI_META_REDIS_ADDR_LEN         64          /**< Client address string */
+#define DPI_META_REDIS_VERSION_LEN      16          /**< Server version */
+#define DPI_META_REDIS_ERR_LEN          128         /**< Error message */
+
+/* Modbus */
+#define DPI_META_MODBUS_FRAME_BUF_LEN   300         /**< Partial frame buffer (MBAP 7 + PDU 253 + margin) */
+
+/* MQTT */
+#define DPI_META_MQTT_CLIENT_ID_LEN     128         /**< CONNECT client identifier */
+#define DPI_META_MQTT_USER_LEN          64          /**< CONNECT username */
+#define DPI_META_MQTT_TOPIC_LEN         256         /**< PUBLISH topic */
+#define DPI_META_MQTT_FRAME_BUF_LEN     512         /**< Partial frame buffer */
 
 /* ============================================================================
  * Metadata Type Enumeration
@@ -191,12 +265,12 @@ typedef enum redis_op_type {
  */
 typedef struct meta_http_state {
     /* Public fields */
-    char method[8];                 /**< GET, POST, PUT, etc. */
-    char url[1024];                 /**< Full URL */
-    char host[256];                 /**< Host header */
-    char user_agent[512];           /**< User-Agent */
-    char content_type[128];         /**< Content-Type */
-    char referer[512];              /**< Referer */
+    char method[DPI_META_HTTP_METHOD_LEN];  /**< GET, POST, PUT, etc. */
+    char url[DPI_MAX_URL_LEN];              /**< Full URL */
+    char host[DPI_MAX_HOST_LEN];            /**< Host header */
+    char user_agent[DPI_MAX_USER_AGENT_LEN];    /**< User-Agent */
+    char content_type[DPI_MAX_CONTENT_TYPE_LEN];/**< Content-Type */
+    char referer[DPI_META_HTTP_REFERER_LEN];    /**< Referer */
     uint16_t status_code;           /**< Response status code */
 } meta_http_state_t;
 
@@ -209,9 +283,9 @@ typedef struct meta_http_state {
  */
 typedef struct meta_tls_state {
     /* Public fields */
-    char sni[256];                  /**< Server Name Indication */
-    char issuer[256];               /**< Certificate issuer */
-    char subject[256];              /**< Certificate subject */
+    char sni[DPI_MAX_SNI_LEN];              /**< Server Name Indication */
+    char issuer[DPI_META_TLS_CERT_FIELD_LEN];   /**< Certificate issuer */
+    char subject[DPI_META_TLS_CERT_FIELD_LEN];  /**< Certificate subject */
     uint16_t cipher_suite;          /**< Cipher suite ID */
     uint8_t tls_version;            /**< TLS version: 0x12=1.2, 0x13=1.3 */
     uint8_t validation;             /**< Certificate validation result */
@@ -226,10 +300,10 @@ typedef struct meta_tls_state {
  */
 typedef struct meta_dns_state {
     /* Public fields */
-    char query_name[256];           /**< Query domain name */
+    char query_name[DPI_MAX_DNS_NAME_LEN];  /**< Query domain name */
     uint16_t query_type;            /**< Query type: A=1, AAAA=28, etc. */
     uint16_t query_class;           /**< Query class: IN=1 */
-    struct dpi_ip_addr response_ips[16]; /**< Response IP addresses */
+    struct dpi_ip_addr response_ips[DPI_META_DNS_MAX_RSP_ADDRS]; /**< Response IP addresses */
     uint16_t response_ip_count;     /**< Number of response IPs */
     uint8_t response_code;          /**< DNS response code */
 } meta_dns_state_t;
@@ -247,12 +321,12 @@ typedef struct meta_dns_state {
  */
 typedef struct meta_smtp_state {
     /* Public fields */
-    char mail_from[256];            /**< MAIL FROM address */
-    char rcpt_to[1024];             /**< RCPT TO addresses (semicolon separated) */
-    char subject[512];              /**< Email subject */
-    char auth_user[128];            /**< AUTH username */
-    char client_id[256];            /**< EHLO client identifier */
-    char server_id[256];            /**< Server 220 response identifier */
+    char mail_from[DPI_META_SMTP_MAIL_FROM_LEN];    /**< MAIL FROM address */
+    char rcpt_to[DPI_META_SMTP_RCPT_LEN];           /**< RCPT TO addresses (semicolon separated) */
+    char subject[DPI_META_SMTP_SUBJECT_LEN];        /**< Email subject */
+    char auth_user[DPI_META_SMTP_AUTH_USER_LEN];    /**< AUTH username */
+    char client_id[DPI_META_SMTP_ID_LEN];           /**< EHLO client identifier */
+    char server_id[DPI_META_SMTP_ID_LEN];           /**< Server 220 response identifier */
     uint32_t mail_size;             /**< Email size from SIZE command */
     uint8_t auth_method;            /**< Authentication method */
     uint8_t use_tls;                /**< STARTTLS flag */
@@ -262,7 +336,7 @@ typedef struct meta_smtp_state {
     uint8_t parse_state;            /**< @internal Parser state machine */
     uint8_t in_data_mode;           /**< @internal Currently receiving DATA content */
     uint8_t last_was_ehlo;          /**< @internal Last command was EHLO */
-    char pending_line[1024];        /**< @internal Partial line buffer */
+    char pending_line[DPI_META_SMTP_LINE_BUF_LEN];  /**< @internal Partial line buffer */
     uint16_t pending_len;           /**< @internal Pending line length */
 } meta_smtp_state_t;
 
@@ -279,11 +353,11 @@ typedef struct meta_smtp_state {
  */
 typedef struct meta_ftp_state {
     /* Public fields */
-    char username[128];             /**< USER command value */
-    char client_id[256];            /**< Client SYST response */
-    char server_id[256];            /**< Server 220 response */
-    char filename[512];             /**< Current transfer filename */
-    char data_channel_ip[64];       /**< Data channel IP */
+    char username[DPI_META_FTP_USER_LEN];           /**< USER command value */
+    char client_id[DPI_META_FTP_ID_LEN];            /**< Client SYST response */
+    char server_id[DPI_META_FTP_ID_LEN];            /**< Server 220 response */
+    char filename[DPI_META_FTP_FILENAME_LEN];       /**< Current transfer filename */
+    char data_channel_ip[DPI_META_FTP_DATA_IP_LEN]; /**< Data channel IP */
     uint16_t data_channel_port;     /**< Data channel port */
     uint64_t file_size;             /**< File size */
     uint32_t bytes_transferred;     /**< Bytes transferred */
@@ -295,7 +369,7 @@ typedef struct meta_ftp_state {
     /* @internal Parser state - do not use */
     uint8_t parse_state;            /**< @internal Parser state machine */
     uint8_t expecting_port;         /**< @internal Expecting PORT response */
-    char pending_line[512];         /**< @internal Partial line buffer */
+    char pending_line[DPI_META_FTP_LINE_BUF_LEN];   /**< @internal Partial line buffer */
     uint16_t pending_len;           /**< @internal Pending line length */
 } meta_ftp_state_t;
 
@@ -312,16 +386,16 @@ typedef struct meta_ftp_state {
  */
 typedef struct meta_ssh_state {
     /* Public fields */
-    char client_version[64];        /**< Client version string */
-    char server_version[64];        /**< Server version string */
-    char hassh_client[33];          /**< HASSH client fingerprint */
-    char hassh_server[33];          /**< HASSH server fingerprint */
-    char kex_algorithms[256];       /**< Key exchange algorithms */
-    char encryption_client[128];    /**< Client-to-server encryption */
-    char encryption_server[128];    /**< Server-to-client encryption */
-    char mac_client[64];            /**< Client-to-server MAC */
-    char mac_server[64];            /**< Server-to-client MAC */
-    char host_key_type[32];         /**< Host key type */
+    char client_version[DPI_META_SSH_VERSION_LEN];  /**< Client version string */
+    char server_version[DPI_META_SSH_VERSION_LEN];  /**< Server version string */
+    char hassh_client[DPI_META_SSH_HASSH_LEN];      /**< HASSH client fingerprint */
+    char hassh_server[DPI_META_SSH_HASSH_LEN];      /**< HASSH server fingerprint */
+    char kex_algorithms[DPI_META_SSH_KEX_LEN];      /**< Key exchange algorithms */
+    char encryption_client[DPI_META_SSH_CIPHER_LEN];/**< Client-to-server encryption */
+    char encryption_server[DPI_META_SSH_CIPHER_LEN];/**< Server-to-client encryption */
+    char mac_client[DPI_META_SSH_MAC_LEN];          /**< Client-to-server MAC */
+    char mac_server[DPI_META_SSH_MAC_LEN];          /**< Server-to-client MAC */
+    char host_key_type[DPI_META_SSH_HOSTKEY_LEN];   /**< Host key type */
     uint8_t auth_method;            /**< Authentication method */
     uint8_t auth_success;           /**< Authentication success flag */
     uint8_t protocol_version;       /**< SSH protocol version */
@@ -332,7 +406,7 @@ typedef struct meta_ssh_state {
     uint8_t parse_state;            /**< @internal Parser state machine */
     uint8_t is_server;              /**< @internal Is server packet */
     uint8_t key_exchange_done;      /**< @internal Key exchange done */
-    char pending_line[512];         /**< @internal Partial line buffer */
+    char pending_line[DPI_META_SSH_LINE_BUF_LEN];   /**< @internal Partial line buffer */
     uint16_t pending_len;           /**< @internal Pending line length */
 } meta_ssh_state_t;
 
@@ -345,13 +419,13 @@ typedef struct meta_ssh_state {
  */
 typedef struct meta_mysql_state {
     /* Public fields */
-    char username[64];              /**< Login username */
-    char database[64];              /**< Current/selected database */
-    char server_version[32];        /**< MySQL server version */
-    char client_version[32];        /**< Client version */
-    char query[2048];               /**< SQL query */
-    char table[128];                /**< Extracted table name */
-    char auth_plugin[32];           /**< Authentication plugin name */
+    char username[DPI_META_SQL_USER_LEN];           /**< Login username */
+    char database[DPI_META_SQL_DB_LEN];             /**< Current/selected database */
+    char server_version[DPI_META_SQL_VERSION_LEN];  /**< MySQL server version */
+    char client_version[DPI_META_SQL_VERSION_LEN];  /**< Client version */
+    char query[DPI_META_SQL_QUERY_LEN];             /**< SQL query */
+    char table[DPI_META_SQL_TABLE_LEN];             /**< Extracted table name */
+    char auth_plugin[DPI_META_MYSQL_PLUGIN_LEN];    /**< Authentication plugin name */
     uint32_t connection_id;         /**< MySQL connection ID */
     uint16_t server_port;           /**< Server port */
     uint16_t error_code;            /**< Error code */
@@ -365,7 +439,7 @@ typedef struct meta_mysql_state {
     /* @internal Frame boundary state - do not use */
     uint16_t pending_len;           /**< @internal Partial frame buffer length */
     uint16_t frame_need;            /**< @internal Total bytes needed for current frame (0 = awaiting header) */
-    uint8_t pending[2048];          /**< @internal Partial frame buffer (4B header + truncated payload) */
+    uint8_t pending[DPI_META_MYSQL_FRAME_BUF_LEN];  /**< @internal Partial frame buffer (4B header + truncated payload) */
 } meta_mysql_state_t;
 
 /* ============================================================================
@@ -377,14 +451,14 @@ typedef struct meta_mysql_state {
  */
 typedef struct meta_postgres_state {
     /* Public fields */
-    char username[64];              /**< Login username */
-    char database[64];              /**< Target database */
-    char server_version[32];        /**< PostgreSQL server version */
-    char client_encoding[32];       /**< Client encoding */
-    char query[2048];               /**< SQL query */
-    char table[128];                /**< Extracted table name */
-    char error_message[256];        /**< Error message */
-    char application_name[64];      /**< Application name parameter */
+    char username[DPI_META_SQL_USER_LEN];           /**< Login username */
+    char database[DPI_META_SQL_DB_LEN];             /**< Target database */
+    char server_version[DPI_META_SQL_VERSION_LEN];  /**< PostgreSQL server version */
+    char client_encoding[DPI_META_PG_ENCODING_LEN]; /**< Client encoding */
+    char query[DPI_META_SQL_QUERY_LEN];             /**< SQL query */
+    char table[DPI_META_SQL_TABLE_LEN];             /**< Extracted table name */
+    char error_message[DPI_META_PG_ERR_LEN];        /**< Error message */
+    char application_name[DPI_META_PG_APP_NAME_LEN];/**< Application name parameter */
     uint32_t backend_pid;           /**< Backend process PID */
     uint32_t backend_key;           /**< Cancel key */
     uint16_t server_port;           /**< Server port */
@@ -397,7 +471,7 @@ typedef struct meta_postgres_state {
     /* @internal Frame boundary state - do not use */
     uint16_t pending_len;           /**< @internal Partial frame buffer length */
     uint16_t frame_need;            /**< @internal Total bytes needed for current message (0 = awaiting header) */
-    uint8_t pending[2048];          /**< @internal Partial message buffer */
+    uint8_t pending[DPI_META_PG_FRAME_BUF_LEN];     /**< @internal Partial message buffer */
 } meta_postgres_state_t;
 
 /* ============================================================================
@@ -409,12 +483,12 @@ typedef struct meta_postgres_state {
  */
 typedef struct meta_redis_state {
     /* Public fields */
-    char command[32];               /**< Redis command */
-    char key[512];                  /**< First key argument */
-    char pattern[256];              /**< Pattern for KEYS/SCAN */
-    char client_addr[64];           /**< Client address */
-    char server_version[16];        /**< Redis version */
-    char error_message[128];        /**< Error message */
+    char command[DPI_META_REDIS_CMD_LEN];           /**< Redis command */
+    char key[DPI_META_REDIS_KEY_LEN];               /**< First key argument */
+    char pattern[DPI_META_REDIS_PATTERN_LEN];       /**< Pattern for KEYS/SCAN */
+    char client_addr[DPI_META_REDIS_ADDR_LEN];      /**< Client address */
+    char server_version[DPI_META_REDIS_VERSION_LEN];/**< Redis version */
+    char error_message[DPI_META_REDIS_ERR_LEN];     /**< Error message */
     uint32_t db_index;              /**< Current database index */
     uint32_t key_count;             /**< Number of keys */
     uint32_t value_size;            /**< Value size */
@@ -451,7 +525,7 @@ typedef struct meta_modbus_state {
     uint8_t parse_state;            /**< @internal Reserved */
     uint16_t pending_len;           /**< @internal Partial frame buffer length */
     uint16_t frame_need;            /**< @internal Total bytes needed for current frame (0 = awaiting MBAP header) */
-    uint8_t pending[300];           /**< @internal Partial frame buffer (MBAP 7 + PDU 253 + margin) */
+    uint8_t pending[DPI_META_MODBUS_FRAME_BUF_LEN]; /**< @internal Partial frame buffer (MBAP 7 + PDU 253 + margin) */
 } meta_modbus_state_t;
 
 /* ============================================================================
@@ -463,9 +537,9 @@ typedef struct meta_modbus_state {
  */
 typedef struct meta_mqtt_state {
     /* Public fields */
-    char client_id[128];            /**< CONNECT client identifier */
-    char username[64];              /**< CONNECT username */
-    char topic[256];                /**< Most recent PUBLISH topic */
+    char client_id[DPI_META_MQTT_CLIENT_ID_LEN];    /**< CONNECT client identifier */
+    char username[DPI_META_MQTT_USER_LEN];          /**< CONNECT username */
+    char topic[DPI_META_MQTT_TOPIC_LEN];            /**< Most recent PUBLISH topic */
     uint8_t message_type;           /**< Most recent packet type (1-14) */
     uint8_t protocol_version;       /**< CONNECT protocol level (3=3.1, 4=3.1.1, 5=5.0) */
     uint8_t qos;                    /**< Most recent PUBLISH QoS level */
@@ -476,7 +550,7 @@ typedef struct meta_mqtt_state {
     uint8_t parse_state;            /**< @internal Reserved */
     uint16_t pending_len;           /**< @internal Partial frame buffer length */
     uint16_t frame_need;            /**< @internal Total bytes needed for current frame (0 = awaiting fixed header) */
-    uint8_t pending[512];           /**< @internal Partial frame buffer (typical CONNECT/PUBLISH) */
+    uint8_t pending[DPI_META_MQTT_FRAME_BUF_LEN];   /**< @internal Partial frame buffer (typical CONNECT/PUBLISH) */
 } meta_mqtt_state_t;
 
 /* ============================================================================

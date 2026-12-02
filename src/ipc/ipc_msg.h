@@ -60,6 +60,10 @@ struct ipc_msg_header {
  * Message Structures
  * ============================================================================ */
 
+/* reserved[] members are wire-format alignment padding, sized to the
+ * surrounding packed layout — intentionally kept as literals, not
+ * named macros. */
+
 /**
  * @brief File start message
  */
@@ -101,9 +105,11 @@ struct ipc_msg_file_end {
 struct ipc_msg_file_complete {
     struct ipc_msg_header hdr;
     uint64_t file_id;
-    char filepath[512];
+    char filepath[DPI_MAX_FILEPATH_LEN];
     uint8_t success;
     uint8_t integrity_ok;
+    /* reserved[6]: wire-format alignment padding, sized to the
+     * surrounding packed layout — intentionally not a named macro */
     uint8_t reserved[6];
     uint32_t file_size;
     uint32_t checksum;
@@ -126,7 +132,7 @@ struct ipc_msg_flow_expire {
 struct ipc_msg_error {
     struct ipc_msg_header hdr;
     int error_code;
-    char error_msg[256];
+    char error_msg[DPI_MAX_ERROR_MSG_LEN];
     uint64_t related_msg_id;
 } __attribute__((packed));
 

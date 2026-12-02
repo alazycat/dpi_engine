@@ -12,12 +12,17 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "dpi_const.h"
 #include "file_detector.h"
 #include "dpi_errno.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* MIME content type in transfer responses; narrower than the generic
+ * DPI_MAX_CONTENT_TYPE_LEN by design (compact handler result struct) */
+#define DPI_XFER_CONTENT_TYPE_LEN   64
 
 /* ============================================================================
  * Process Result
@@ -44,8 +49,8 @@ typedef enum file_process_result {
  * a file transfer response (e.g., HTTP response with file download).
  */
 typedef struct file_transfer_response_info {
-    char filename[256];              /**< Extracted filename */
-    char content_type[64];           /**< MIME content type */
+    char filename[DPI_MAX_FILENAME_LEN];     /**< Extracted filename */
+    char content_type[DPI_XFER_CONTENT_TYPE_LEN];    /**< MIME content type */
     uint64_t expected_size;          /**< Expected file size (if known) */
     file_direction_t direction;      /**< Transfer direction */
     bool has_expected_size;          /**< Whether expected_size is valid */
