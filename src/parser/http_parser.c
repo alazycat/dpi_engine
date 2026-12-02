@@ -161,10 +161,13 @@ int parse_http_response(const uint8_t *data, uint32_t len,
                                     fn_len + 1 : sizeof(resp->filename));
                     }
                 } else {
-                    /* No quotes, take until space, semicolon, or end */
-                    const char *end_fn = strchr(fn, ' ');
+                    /* No quotes, take until the first parameter
+                     * separator (';' separates header parameters per
+                     * RFC 6266, so it wins over spaces in the value),
+                     * or end of line */
+                    const char *end_fn = strchr(fn, ';');
                     if (end_fn == NULL) {
-                        end_fn = strchr(fn, ';');
+                        end_fn = strchr(fn, ' ');
                     }
                     if (end_fn) {
                         size_t fn_len = end_fn - fn;

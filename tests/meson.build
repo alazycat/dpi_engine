@@ -18,6 +18,7 @@ simple_test_sources = [
   'unit/test_ipv6_parse.c',
   'unit/test_ipv6_hash.c',
   'unit/test_metadata_output.c',
+  'unit/test_parser.c',
 ]
 
 # Unit test sources that use DPDK (avoid UNIT_TESTING macro conflict)
