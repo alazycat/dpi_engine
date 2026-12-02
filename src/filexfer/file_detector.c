@@ -732,13 +732,20 @@ int file_detector_check(file_detector_ctx_t *ctx,
         return DPI_SUCCESS;
     }
 
+    /* Cross-flow observation (e.g. FTP control channel publishes the
+     * data-channel correlation consumed by the FTP-DATA handler) */
+    if (handler->observe_packet != NULL) {
+        handler->observe_packet(flow, payload, payload_len);
+    }
+
     /* Check if this is a file transfer response start (or an upload
      * request start) */
     if (handler->is_file_response_start != NULL &&
-        handler->is_file_response_start(payload, payload_len)) {
+        handler->is_file_response_start(flow, payload, payload_len)) {
 
         /* Parse response to extract file info */
-        ret = handler->parse_file_response(payload, payload_len, &resp_info);
+        ret = handler->parse_file_response(flow, payload, payload_len,
+                                           &resp_info);
         if (ret == DPI_SUCCESS) {
             body_data = payload + resp_info.body_offset;
             body_len = payload_len - resp_info.body_offset;

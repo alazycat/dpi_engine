@@ -13,8 +13,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "dpi_const.h"
-#include "file_detector.h"
 #include "dpi_errno.h"
+#include "dpi/dpi_flow_shard.h"
+#include "file_detector.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -96,16 +97,35 @@ typedef struct file_protocol_handler {
     uint16_t protocol_id;            /**< nDPI protocol ID (e.g., NDPI_PROTOCOL_HTTP) */
 
     /**
+     * @brief Observe a packet without creating a transfer
+     *
+     * Called for every packet on flows handled by this handler before
+     * any transfer decision. Lets protocol-specific handlers maintain
+     * cross-flow context — e.g. the FTP control connection publishes
+     * the data-channel port, transfer filename and direction so the
+     * FTP-DATA handler can recognise its transfers. Optional: NULL
+     * skips the call.
+     *
+     * @param flow Flow entry (5-tuple, protocol id)
+     * @param payload Packet payload
+     * @param payload_len Payload length
+     */
+    void (*observe_packet)(const struct dpi_flow_entry *flow,
+                           const uint8_t *payload, uint32_t payload_len);
+
+    /**
      * @brief Check if data is a file transfer response start
      *
      * Used to determine if this packet contains the beginning of a
      * file transfer response (e.g., "HTTP/1.1 200 OK" for HTTP download).
      *
+     * @param flow Flow entry (may carry transfer correlation context)
      * @param data Packet payload
      * @param len Payload length
      * @return true if this is a file response start, false otherwise
      */
-    bool (*is_file_response_start)(const uint8_t *data, uint32_t len);
+    bool (*is_file_response_start)(const struct dpi_flow_entry *flow,
+                                   const uint8_t *data, uint32_t len);
 
     /**
      * @brief Parse file transfer response
@@ -113,13 +133,15 @@ typedef struct file_protocol_handler {
      * Extract file metadata from the protocol response headers.
      * Also returns the offset to body data for initial processing.
      *
+     * @param flow Flow entry
      * @param data Response data
      * @param len Data length
      * @param info Output: extracted file info
      * @return DPI_SUCCESS or negative error code
      */
-    int (*parse_file_response)(const uint8_t *data, uint32_t len,
-                                file_transfer_response_info_t *info);
+    int (*parse_file_response)(const struct dpi_flow_entry *flow,
+                               const uint8_t *data, uint32_t len,
+                               file_transfer_response_info_t *info);
 
     /**
      * @brief Create protocol-specific state

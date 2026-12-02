@@ -6,4 +6,5 @@ filexfer_sources = files(
   'file_detector.c',
   'file_magic.c',
   'http_file_handler.c',
+  'ftp_file_handler.c',
 )

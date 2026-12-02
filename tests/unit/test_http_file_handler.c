@@ -132,15 +132,15 @@ static void test_is_file_response_start(void **state)
 {
     const file_protocol_handler_t *handler = http_file_handler_get();
 
-    assert_true(handler->is_file_response_start(
-        (const uint8_t *)http_pdf_response, strlen(http_pdf_response)));
+    assert_true(handler->is_file_response_start(NULL,
+(const uint8_t *)http_pdf_response, strlen(http_pdf_response)));
 
     /* Not HTTP */
-    assert_false(handler->is_file_response_start(
-        (const uint8_t *)"GET /path\r\n", 11));
+    assert_false(handler->is_file_response_start(NULL,
+(const uint8_t *)"GET /path\r\n", 11));
 
-    assert_false(handler->is_file_response_start(
-        (const uint8_t *)"SMTP", 4));
+    assert_false(handler->is_file_response_start(NULL,
+(const uint8_t *)"SMTP", 4));
 }
 
 static void test_parse_file_response(void **state)
@@ -149,8 +149,8 @@ static void test_parse_file_response(void **state)
     file_transfer_response_info_t info;
     int ret;
 
-    ret = handler->parse_file_response(
-        (const uint8_t *)http_pdf_response, strlen(http_pdf_response),
+    ret = handler->parse_file_response(NULL,
+(const uint8_t *)http_pdf_response, strlen(http_pdf_response),
         &info);
 
     assert_int_equal(ret, DPI_SUCCESS);
@@ -168,8 +168,8 @@ static void test_parse_chunked_response(void **state)
     file_transfer_response_info_t info;
     int ret;
 
-    ret = handler->parse_file_response(
-        (const uint8_t *)http_chunked_start, strlen(http_chunked_start),
+    ret = handler->parse_file_response(NULL,
+(const uint8_t *)http_chunked_start, strlen(http_chunked_start),
         &info);
 
     assert_int_equal(ret, DPI_SUCCESS);
@@ -219,12 +219,12 @@ static void test_upload_start_detection(void **state)
 
     (void)state;
 
-    assert_true(handler->is_file_response_start(
-        (const uint8_t *)"POST /u HTTP/1.1\r\n", 19));
-    assert_false(handler->is_file_response_start(
-        (const uint8_t *)"GET /u HTTP/1.1\r\n", 17));
-    assert_false(handler->is_file_response_start(
-        (const uint8_t *)"POSTED/x", 8));  /* no space after POST */
+    assert_true(handler->is_file_response_start(NULL,
+(const uint8_t *)"POST /u HTTP/1.1\r\n", 19));
+    assert_false(handler->is_file_response_start(NULL,
+(const uint8_t *)"GET /u HTTP/1.1\r\n", 17));
+    assert_false(handler->is_file_response_start(NULL,
+(const uint8_t *)"POSTED/x", 8));  /* no space after POST */
 }
 
 static void test_upload_parse(void **state)
@@ -235,7 +235,7 @@ static void test_upload_parse(void **state)
 
     (void)state;
 
-    ret = handler->parse_file_response((const uint8_t *)http_upload_request,
+    ret = handler->parse_file_response(NULL, (const uint8_t *)http_upload_request,
                                        (uint32_t)sizeof(http_upload_request) - 1,
                                        &info);
     assert_int_equal(ret, DPI_SUCCESS);
@@ -262,7 +262,7 @@ static void test_upload_parse_not_multipart(void **state)
 
     (void)state;
 
-    assert_int_equal(handler->parse_file_response((const uint8_t *)raw,
+    assert_int_equal(handler->parse_file_response(NULL, (const uint8_t *)raw,
                                                   (uint32_t)strlen(raw),
                                                   &info),
                      -DPI_ENOENT);
@@ -279,8 +279,8 @@ static void test_upload_process_single_packet(void **state)
     (void)state;
     upbuf_len = 0;
 
-    assert_int_equal(handler->parse_file_response(
-                         (const uint8_t *)http_upload_request,
+    assert_int_equal(handler->parse_file_response(NULL,
+(const uint8_t *)http_upload_request,
                          (uint32_t)sizeof(http_upload_request) - 1, &info),
                      DPI_SUCCESS);
     s = handler->create_state();
@@ -313,8 +313,8 @@ static void test_upload_process_split_delimiter(void **state)
     (void)state;
     upbuf_len = 0;
 
-    assert_int_equal(handler->parse_file_response(
-                         (const uint8_t *)http_upload_request,
+    assert_int_equal(handler->parse_file_response(NULL,
+(const uint8_t *)http_upload_request,
                          (uint32_t)sizeof(http_upload_request) - 1, &info),
                      DPI_SUCCESS);
     s = handler->create_state();
@@ -351,8 +351,8 @@ static void test_upload_process_multi_packet(void **state)
     (void)state;
     upbuf_len = 0;
 
-    assert_int_equal(handler->parse_file_response(
-                         (const uint8_t *)http_upload_request,
+    assert_int_equal(handler->parse_file_response(NULL,
+(const uint8_t *)http_upload_request,
                          (uint32_t)sizeof(http_upload_request) - 1, &info),
                      DPI_SUCCESS);
     s = handler->create_state();
@@ -474,8 +474,8 @@ static void test_process_data_chunked_complete(void **state)
 
     /* Parse response to get body offset */
     file_transfer_response_info_t info;
-    handler->parse_file_response(
-        (const uint8_t *)http_chunked_start, strlen(http_chunked_start),
+    handler->parse_file_response(NULL,
+(const uint8_t *)http_chunked_start, strlen(http_chunked_start),
         &info);
 
     s = handler->create_state();
@@ -531,11 +531,11 @@ static void test_parse_null_response(void **state)
     file_transfer_response_info_t info;
     int ret;
 
-    ret = handler->parse_file_response(NULL, 0, &info);
+    ret = handler->parse_file_response(NULL, NULL, 0, &info);
     assert_int_equal(ret, -DPI_EINVAL);
 
-    ret = handler->parse_file_response(
-        (const uint8_t *)http_pdf_response, strlen(http_pdf_response), NULL);
+    ret = handler->parse_file_response(NULL,
+(const uint8_t *)http_pdf_response, strlen(http_pdf_response), NULL);
     assert_int_equal(ret, -DPI_EINVAL);
 }
 

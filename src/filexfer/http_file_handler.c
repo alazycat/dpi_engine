@@ -131,8 +131,11 @@ int http_parse_chunk_size(const uint8_t *data, uint32_t len,
 /**
  * @brief Check if data is a file transfer start (response or upload)
  */
-static bool http_is_file_response_start(const uint8_t *data, uint32_t len)
+static bool http_is_file_response_start(const struct dpi_flow_entry *flow,
+                                        const uint8_t *data, uint32_t len)
 {
+    (void)flow;
+
     /* HTTP response status line */
     if (len >= 5 && memcmp(data, "HTTP/", 5) == 0) {
         return true;
@@ -193,11 +196,14 @@ static int http_parse_file_upload(const uint8_t *data, uint32_t len,
 /**
  * @brief Parse HTTP response or upload request and extract file info
  */
-static int http_parse_file_response(const uint8_t *data, uint32_t len,
+static int http_parse_file_response(const struct dpi_flow_entry *flow,
+                                    const uint8_t *data, uint32_t len,
                                     file_transfer_response_info_t *info)
 {
     proto_http_response_t resp;
     int ret;
+
+    (void)flow;
 
     if (data == NULL || info == NULL) {
         return -DPI_EINVAL;
