@@ -233,7 +233,7 @@ test_metadata_output 无告警。
 ### 1.11 阶段 9「共享解析层扩展与 FTP 文件传输检测」完成记录（2026-12-02）
 
 用户临时插入任务系列（每步带测试），横跨 parser/filexfer 两层，
-9 个提交。背景：`src/parser/` 为 2026-12-01 重构建立的共享裸字节
+10 个提交。背景：`src/parser/` 为 2026-12-01 重构建立的共享裸字节
 解析层（此前仅 http_parser 一个模块、无独立测试）。
 
 | 提交 | 内容 |
@@ -246,14 +246,15 @@ test_metadata_output 无告警。
 | `a08e7c3` | **FTP 文件传输检测**：FTP 控制流/数据流分离在不同 TCP 连接——新增 `src/parser/ftp_parser.{c,h}`（RETR/STOR/PORT/227/150 行级纯函数）+ `src/filexfer/ftp_file_handler.{c,h}` 双 handler 经**端口映射表**（32 项，TTL 60s）跨流关联：ftp_control_file_handler（FTP_CONTROL）observe 每包嗅探 PORT/227→RETR/STOR 绑定文件名+方向入表→150 补 size；ftp_data_file_handler（FTP_DATA）数据流首包查表建 transfer（纯文件字节走直传分支，完成=150 size 达量/流结束兜底）；接口 is_start/parse 加 flow 首参、新增可选 observe_packet；已知限制：控制连接串行传输假设、FTP_DATA 识别依赖 nDPI |
 | `47b0465`/`897a73d` | 测试修正：数据端口换算笔误（19*256+139=5003）；size 用例手写长度超实际串长被 ASan 抓越界读——改 strlen 传长 |
 | `3510b06` | **ftp_parser 边界加固**：修 3 处边界缺陷——command 第 5 字符不再写死空格（`"RETR\r\n"` 无参命令漏判）；227/150 NULL 参数误返 ENOENT 改 EINVAL；新增第 4 字符非数字检查防 `"2277"`/`"1500"` 前缀误判；test_ftp_parser 11→23 用例 |
+| `7c0bb09` | **chunked 解码统一**：http_file_handler 内嵌约 150 行状态机整体迁移至 parser 层（`http_chunked_decoder_t` + init/feed 增量 API，emit 回调透传失败码，complete 出参），CHUNKED 分支改调 feed 行为零变化，`http_parse_chunk_size` 随迁导出（测试引用零改动链接切换）；`decode_http_chunked` 纯函数保留；**修复迁移暴露的存量缺陷**（内嵌实现同样存在、既有测试未覆盖）：partial 缓冲完成 size 行解析后 `ptr = data + available`（复制字节数）——size 行仅消耗新数据的部分字节，行后紧随 payload 被吞，改为 `data + (line_len - 旧缓冲长度)`；test_parser 新增 decoder 组 6 用例（44→50） |
 
 验证：WSL 全量 **33/33** 测试组绿（30 + test_parser/test_ftp_parser/
 test_ftp_file_handler 三组新增）；ASan 复核 parser/ftp/detector/
 http/file_handler 全部受影响组无告警（其中一次 ASan 抓到测试
 手写长度越界的真实缺陷）。
 
-遗留候选：chunked 下载接入 handler pipeline 统一解码、上传多文件
-part 支持（现取首个）、控制连接并发传输的映射表按连接分片。
+遗留候选：上传多文件 part 支持（现取首个）、控制连接并发传输的
+映射表按连接分片。
 
 ---
 
