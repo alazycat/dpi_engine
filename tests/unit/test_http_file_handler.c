@@ -177,6 +177,216 @@ static void test_parse_chunked_response(void **state)
 }
 
 /* ============================================================================
+ * Multipart Upload Tests
+ * ============================================================================ */
+
+/* POST multipart with a text field followed by a file part */
+static const char http_upload_request[] =
+    "POST /upload HTTP/1.1\r\n"
+    "Host: up.example.com\r\n"
+    "Content-Type: multipart/form-data; boundary=XBNDY\r\n"
+    "Content-Length: 999\r\n"
+    "\r\n"
+    "--XBNDY\r\n"
+    "Content-Disposition: form-data; name=\"note\"\r\n"
+    "\r\n"
+    "text field\r\n"
+    "--XBNDY\r\n"
+    "Content-Disposition: form-data; name=\"f\"; "
+    "filename=\"doc.zip\"\r\n"
+    "Content-Type: application/zip\r\n"
+    "\r\n"
+    "PK\x03\x04zipdata-payload"
+    "\r\n--XBNDY--\r\n";
+
+/* Collected output of the upload pipeline */
+#define UPBUF_CAP 4096
+static uint8_t upbuf[UPBUF_CAP];
+static uint32_t upbuf_len;
+
+static int upload_collect_cb(const uint8_t *data, uint32_t len, void *user)
+{
+    (void)user;
+    assert_true(upbuf_len + len <= UPBUF_CAP);
+    memcpy(upbuf + upbuf_len, data, len);
+    upbuf_len += len;
+    return DPI_SUCCESS;
+}
+
+static void test_upload_start_detection(void **state)
+{
+    const file_protocol_handler_t *handler = http_file_handler_get();
+
+    (void)state;
+
+    assert_true(handler->is_file_response_start(
+        (const uint8_t *)"POST /u HTTP/1.1\r\n", 19));
+    assert_false(handler->is_file_response_start(
+        (const uint8_t *)"GET /u HTTP/1.1\r\n", 17));
+    assert_false(handler->is_file_response_start(
+        (const uint8_t *)"POSTED/x", 8));  /* no space after POST */
+}
+
+static void test_upload_parse(void **state)
+{
+    const file_protocol_handler_t *handler = http_file_handler_get();
+    file_transfer_response_info_t info;
+    int ret;
+
+    (void)state;
+
+    ret = handler->parse_file_response((const uint8_t *)http_upload_request,
+                                       (uint32_t)sizeof(http_upload_request) - 1,
+                                       &info);
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(info.direction, FILE_DIR_UPLOAD);
+    assert_string_equal(info.filename, "doc.zip");
+    assert_string_equal(info.content_type, "application/zip");
+    assert_string_equal(info.boundary, "XBNDY");
+    assert_false(info.is_chunked);
+    assert_false(info.has_expected_size);
+    assert_int_equal(info.expected_size, 0);
+
+    /* body_offset must point at the file part body ("PK\x03\x04...") */
+    assert_int_equal(memcmp(http_upload_request + info.body_offset,
+                            "PK\x03\x04", 4), 0);
+}
+
+static void test_upload_parse_not_multipart(void **state)
+{
+    const file_protocol_handler_t *handler = http_file_handler_get();
+    file_transfer_response_info_t info;
+    const char *raw = "POST /api HTTP/1.1\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Content-Length: 2\r\n\r\n{}";
+
+    (void)state;
+
+    assert_int_equal(handler->parse_file_response((const uint8_t *)raw,
+                                                  (uint32_t)strlen(raw),
+                                                  &info),
+                     -DPI_ENOENT);
+}
+
+static void test_upload_process_single_packet(void **state)
+{
+    const file_protocol_handler_t *handler = http_file_handler_get();
+    file_transfer_response_info_t info;
+    void *s;
+    file_process_result_t pret;
+    const uint8_t *body;
+
+    (void)state;
+    upbuf_len = 0;
+
+    assert_int_equal(handler->parse_file_response(
+                         (const uint8_t *)http_upload_request,
+                         (uint32_t)sizeof(http_upload_request) - 1, &info),
+                     DPI_SUCCESS);
+    s = handler->create_state();
+    assert_non_null(s);
+    assert_int_equal(handler->set_mode(s, &info), DPI_SUCCESS);
+
+    body = (const uint8_t *)http_upload_request + info.body_offset;
+    pret = handler->process_data(s, body,
+                                 (uint32_t)(sizeof(http_upload_request) - 1 -
+                                            info.body_offset),
+                                 upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_COMPLETE);
+    assert_int_equal(upbuf_len, strlen("PK\x03\x04zipdata-payload"));
+    assert_int_equal(memcmp(upbuf, "PK\x03\x04zipdata-payload", upbuf_len), 0);
+
+    handler->destroy_state(s);
+}
+
+static void test_upload_process_split_delimiter(void **state)
+{
+    const file_protocol_handler_t *handler = http_file_handler_get();
+    file_transfer_response_info_t info;
+    void *s;
+    file_process_result_t pret;
+    /* File part body "ABCDEFGHIJ" + delimiter "\r\n--XBNDY" split after
+     * "\r\n--", then the final delimiter marker */
+    const char pkt1[] = "ABCDEFGHIJ\r\n--";
+    const char pkt2[] = "XBNDY--\r\n";
+
+    (void)state;
+    upbuf_len = 0;
+
+    assert_int_equal(handler->parse_file_response(
+                         (const uint8_t *)http_upload_request,
+                         (uint32_t)sizeof(http_upload_request) - 1, &info),
+                     DPI_SUCCESS);
+    s = handler->create_state();
+    assert_non_null(s);
+    assert_int_equal(handler->set_mode(s, &info), DPI_SUCCESS);
+
+    pret = handler->process_data(s, (const uint8_t *)pkt1,
+                                 (uint32_t)strlen(pkt1),
+                                 upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_OK);
+    assert_int_equal(upbuf_len, strlen("ABCDEF"));  /* tail held back */
+
+    pret = handler->process_data(s, (const uint8_t *)pkt2,
+                                 (uint32_t)strlen(pkt2),
+                                 upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_COMPLETE);
+    assert_int_equal(upbuf_len, strlen("ABCDEFGHIJ"));
+    assert_int_equal(memcmp(upbuf, "ABCDEFGHIJ", upbuf_len), 0);
+
+    handler->destroy_state(s);
+}
+
+static void test_upload_process_multi_packet(void **state)
+{
+    const file_protocol_handler_t *handler = http_file_handler_get();
+    file_transfer_response_info_t info;
+    void *s;
+    file_process_result_t pret;
+    /* Three packets; delimiter only completes in the last one */
+    const char p1[] = "0123456789ABCDEFGHIJ";       /* 20B, no delim part */
+    const char p2[] = "0123456789\r\n--X";           /* data + partial delim */
+    const char p3[] = "BNDY--\r\n";                  /* completes delimiter */
+
+    (void)state;
+    upbuf_len = 0;
+
+    assert_int_equal(handler->parse_file_response(
+                         (const uint8_t *)http_upload_request,
+                         (uint32_t)sizeof(http_upload_request) - 1, &info),
+                     DPI_SUCCESS);
+    s = handler->create_state();
+    assert_non_null(s);
+    assert_int_equal(handler->set_mode(s, &info), DPI_SUCCESS);
+
+    pret = handler->process_data(s, (const uint8_t *)p1,
+                                 (uint32_t)strlen(p1), upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_OK);
+
+    pret = handler->process_data(s, (const uint8_t *)p2,
+                                 (uint32_t)strlen(p2), upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_OK);
+
+    pret = handler->process_data(s, (const uint8_t *)p3,
+                                 (uint32_t)strlen(p3), upload_collect_cb, NULL);
+    assert_int_equal(pret, FILE_PROCESS_COMPLETE);
+
+    /* Every body byte forwarded exactly once, in order */
+    assert_int_equal(upbuf_len, strlen("0123456789ABCDEFGHIJ"
+                                       "0123456789"));
+    {
+        const char *expect = "0123456789ABCDEFGHIJ0123456789";
+        assert_int_equal(memcmp(upbuf, expect, strlen(expect)), 0);
+    }
+
+    handler->destroy_state(s);
+}
+
+/* ============================================================================
+ * Test Group
+ * ============================================================================ */
+
+/* ============================================================================
  * State Lifecycle Tests
  * ============================================================================ */
 
@@ -235,9 +445,14 @@ static void test_process_data_non_chunked(void **state)
     file_process_result_t ret;
     /* Chunked data: size "5", data "Hello", final chunk "0" */
     const char chunked_data[] = "5\r\nHello\r\n0\r\n\r\n";
+    file_transfer_response_info_t info;
+
+    memset(&info, 0, sizeof(info));
+    info.is_chunked = true;
 
     s = handler->create_state();
     assert_non_null(s);
+    assert_int_equal(handler->set_mode(s, &info), DPI_SUCCESS);
 
     /* Process chunked data - this is what HTTP handler supports */
     ret = handler->process_data(s, (const uint8_t *)chunked_data, strlen(chunked_data),
@@ -265,6 +480,7 @@ static void test_process_data_chunked_complete(void **state)
 
     s = handler->create_state();
     assert_non_null(s);
+    assert_int_equal(handler->set_mode(s, &info), DPI_SUCCESS);
 
     /* Process body data (starting after headers) */
     const uint8_t *body = (const uint8_t *)http_chunked_start + info.body_offset;
@@ -286,9 +502,14 @@ static void test_process_data_partial(void **state)
     void *s;
     uint32_t total = 0;
     file_process_result_t ret;
+    file_transfer_response_info_t info;
+
+    memset(&info, 0, sizeof(info));
+    info.is_chunked = true;
 
     s = handler->create_state();
     assert_non_null(s);
+    assert_int_equal(handler->set_mode(s, &info), DPI_SUCCESS);
 
     /* Send incomplete chunk size line */
     ret = handler->process_data(s, (const uint8_t *)"1", 1,
@@ -366,6 +587,12 @@ int main(void)
         cmocka_unit_test(test_process_data_non_chunked),
         cmocka_unit_test(test_process_data_chunked_complete),
         cmocka_unit_test(test_process_data_partial),
+        cmocka_unit_test(test_upload_start_detection),
+        cmocka_unit_test(test_upload_parse),
+        cmocka_unit_test(test_upload_parse_not_multipart),
+        cmocka_unit_test(test_upload_process_single_packet),
+        cmocka_unit_test(test_upload_process_split_delimiter),
+        cmocka_unit_test(test_upload_process_multi_packet),
 
         /* Edge cases */
         cmocka_unit_test(test_parse_null_response),

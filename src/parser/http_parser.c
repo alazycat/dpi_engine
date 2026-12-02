@@ -619,18 +619,24 @@ int find_multipart_file_part(const uint8_t *data, uint32_t len,
         if (hit == NULL && remain >= delim_len &&
             strncmp(body_start, delim, delim_len) == 0) {
             /* Empty part body: delimiter directly after the blank line */
-            part->body_offset = (uint32_t)(body_start - (const char *)data);
-            part->body_len = 0;
             hit = body_start;
         }
-        if (hit == NULL) {
-            return -DPI_EINVAL;
-        }
-        part->body_offset = (uint32_t)(body_start - (const char *)data);
-        part->body_len = (uint32_t)(hit - body_start);
 
+        part->body_offset = (uint32_t)(body_start - (const char *)data);
         if (part->has_filename) {
+            if (hit != NULL) {
+                part->body_len = (uint32_t)(hit - body_start);
+            } else {
+                /* Truncated input (streaming): the body extends to the
+                 * end of the available data */
+                part->body_len = (uint32_t)remain;
+            }
             return DPI_SUCCESS;
+        }
+        if (hit == NULL) {
+            /* Input ends mid-part and this part carries no file: no
+             * file part is reachable */
+            return -DPI_ENOENT;
         }
 
         /* Not a file part: resume right after the consumed delimiter

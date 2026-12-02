@@ -175,6 +175,63 @@ static void test_detect_chunked_transfer(void **state)
     assert_int_equal(ret, DPI_SUCCESS);
 }
 
+/* ============================================================================
+ * HTTP Upload Detection Tests
+ * ============================================================================ */
+
+/* multipart POST with an unterminated file part */
+static const char http_upload_start[] =
+    "POST /upload HTTP/1.1\r\n"
+    "Host: up.example.com\r\n"
+    "Content-Type: multipart/form-data; boundary=UPB\r\n"
+    "Content-Length: 512\r\n"
+    "\r\n"
+    "--UPB\r\n"
+    "Content-Disposition: form-data; name=\"file\"; "
+    "filename=\"up.bin\"\r\n"
+    "Content-Type: application/octet-stream\r\n"
+    "\r\n"
+    "partial-upload-data";
+
+static void test_detect_upload_start(void **state)
+{
+    struct dpi_flow_entry flow = {0};
+    int ret;
+
+    flow.protocol_id = NDPI_PROTOCOL_HTTP;
+    flow.flow_id = 12350;
+
+    ret = file_detector_check(g_detector, 0, &flow,
+                               (const uint8_t *)http_upload_start,
+                               strlen(http_upload_start));
+
+    /* multipart upload with a file part: transfer tracked */
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(file_detector_active_count(g_detector), 1);
+}
+
+static void test_detect_upload_complete(void **state)
+{
+    struct dpi_flow_entry flow = {0};
+    static const char finish[] = "\r\n--UPB--\r\n";
+    int ret;
+
+    flow.protocol_id = NDPI_PROTOCOL_HTTP;
+    flow.flow_id = 12351;
+
+    ret = file_detector_check(g_detector, 0, &flow,
+                               (const uint8_t *)http_upload_start,
+                               strlen(http_upload_start));
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(file_detector_active_count(g_detector), 1);
+
+    /* Terminating delimiter packet completes and frees the transfer */
+    ret = file_detector_check(g_detector, 0, &flow,
+                               (const uint8_t *)finish, strlen(finish));
+    assert_int_equal(ret, DPI_SUCCESS);
+    assert_int_equal(file_detector_active_count(g_detector), 0);
+}
+
 static void test_no_file_html(void **state)
 {
     struct dpi_flow_entry flow = {0};
@@ -413,6 +470,10 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_detect_chunked_transfer,
                                           test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_no_file_html,
+                                          test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_detect_upload_start,
+                                          test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_detect_upload_complete,
                                           test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_large_file_no_content_type,
                                           test_setup, test_teardown),

@@ -20,16 +20,28 @@
 #include "common/utils.h"
 
 /* ============================================================================
- * Chunked Encoding State
+ * Handler Transfer State
  * ============================================================================ */
 
 /**
- * @brief Chunked transfer encoding decoder state
+ * @brief Pipeline mode selected by set_mode
+ */
+typedef enum http_xfer_mode {
+    HTTP_MODE_NONE = 0,      /**< Not configured (no data expected) */
+    HTTP_MODE_CHUNKED,       /**< Download with Transfer-Encoding: chunked */
+    HTTP_MODE_UPLOAD,        /**< multipart upload part body passthrough */
+} http_xfer_mode_t;
+
+/**
+ * @brief HTTP handler transfer state
  *
- * This state is maintained across multiple data packets for incremental
- * chunked encoding processing.
+ * Maintained across multiple data packets for incremental processing
+ * of chunked downloads and multipart upload part bodies.
  */
 typedef struct http_chunked_state {
+    http_xfer_mode_t mode;           /**< Pipeline mode */
+
+    /* Chunked mode */
     uint32_t chunk_remaining;        /**< Bytes remaining in current chunk */
     bool in_chunk_data;              /**< Currently processing chunk data */
     bool last_chunk_seen;            /**< Final chunk (size=0) received */
@@ -38,8 +50,16 @@ typedef struct http_chunked_state {
     uint8_t partial_buf[32];
     uint32_t partial_len;
 
+    /* Upload mode */
+    char boundary[DPI_MAX_HTTP_BOUNDARY_LEN];   /**< Boundary (without "--") */
+    uint32_t boundary_len;
+    /* Tail of the stream that may contain a partial delimiter; holds
+     * up to (delimiter total length - 1) bytes across packets */
+    uint8_t tail_buf[DPI_MAX_HTTP_BOUNDARY_LEN + 4];
+    uint32_t tail_len;
+
     /* Statistics */
-    uint64_t total_bytes;            /**< Total bytes decoded */
+    uint64_t total_bytes;            /**< Total bytes decoded/forwarded */
 } http_chunked_state_t;
 
 /* ============================================================================
@@ -109,19 +129,69 @@ int http_parse_chunk_size(const uint8_t *data, uint32_t len,
  * ============================================================================ */
 
 /**
- * @brief Check if data is HTTP response start
+ * @brief Check if data is a file transfer start (response or upload)
  */
 static bool http_is_file_response_start(const uint8_t *data, uint32_t len)
 {
-    /* Check for HTTP response status line */
+    /* HTTP response status line */
     if (len >= 5 && memcmp(data, "HTTP/", 5) == 0) {
+        return true;
+    }
+    /* HTTP upload request line (method + space; only POST carries a
+     * body worth inspecting) */
+    if (len >= 5 && memcmp(data, "POST ", 5) == 0) {
         return true;
     }
     return false;
 }
 
 /**
- * @brief Parse HTTP response and extract file info
+ * @brief Parse a multipart upload request and extract the file part
+ */
+static int http_parse_file_upload(const uint8_t *data, uint32_t len,
+                                  file_transfer_response_info_t *info)
+{
+    proto_http_request_t req;
+    proto_multipart_part_t part;
+    int ret;
+
+    ret = parse_http_request(data, len, &req);
+    if (ret != DPI_SUCCESS) {
+        return ret;
+    }
+
+    /* Only multipart POSTs can carry an uploaded file */
+    if (!req.is_multipart || req.boundary[0] == '\0') {
+        return -DPI_ENOENT;
+    }
+
+    ret = find_multipart_file_part(data + req.body_offset,
+                                   len - req.body_offset,
+                                   req.boundary, &part);
+    if (ret != DPI_SUCCESS) {
+        return ret;
+    }
+
+    dpi_strlcpy(info->filename,
+                part.filename[0] ? part.filename : "upload.dat",
+                sizeof(info->filename));
+    dpi_strlcpy(info->content_type,
+                part.content_type[0] ? part.content_type
+                                     : "application/octet-stream",
+                sizeof(info->content_type));
+    dpi_strlcpy(info->boundary, req.boundary, sizeof(info->boundary));
+
+    info->expected_size = 0;   /* part body has no explicit length */
+    info->has_expected_size = false;
+    info->is_chunked = false;
+    info->body_offset = req.body_offset + part.body_offset;
+    info->direction = FILE_DIR_UPLOAD;
+
+    return DPI_SUCCESS;
+}
+
+/**
+ * @brief Parse HTTP response or upload request and extract file info
  */
 static int http_parse_file_response(const uint8_t *data, uint32_t len,
                                     file_transfer_response_info_t *info)
@@ -135,6 +205,11 @@ static int http_parse_file_response(const uint8_t *data, uint32_t len,
 
     /* Initialize output */
     memset(info, 0, sizeof(*info));
+
+    /* Upload request */
+    if (len >= 5 && memcmp(data, "POST ", 5) == 0) {
+        return http_parse_file_upload(data, len, info);
+    }
 
     /* Use existing HTTP response parser */
     ret = parse_http_response(data, len, &resp);
@@ -154,7 +229,33 @@ static int http_parse_file_response(const uint8_t *data, uint32_t len,
     info->has_expected_size = resp.has_content_length;
     info->is_chunked = resp.chunked;
     info->body_offset = resp.body_offset;
-    info->direction = FILE_DIR_DOWNLOAD;  /* HTTP file detection is download */
+    info->direction = FILE_DIR_DOWNLOAD;  /* HTTP response file detection is download */
+
+    return DPI_SUCCESS;
+}
+
+/**
+ * @brief set_mode: record the pipeline mode from parsed info
+ */
+static int http_set_mode(void *state, const file_transfer_response_info_t *info)
+{
+    http_chunked_state_t *s = (http_chunked_state_t *)state;
+
+    if (s == NULL || info == NULL) {
+        return -DPI_EINVAL;
+    }
+
+    memset(s, 0, sizeof(*s));
+
+    if (info->boundary[0] != '\0') {
+        s->mode = HTTP_MODE_UPLOAD;
+        dpi_strlcpy(s->boundary, info->boundary, sizeof(s->boundary));
+        s->boundary_len = (uint32_t)strlen(s->boundary);
+    } else if (info->is_chunked) {
+        s->mode = HTTP_MODE_CHUNKED;
+    } else {
+        s->mode = HTTP_MODE_NONE;
+    }
 
     return DPI_SUCCESS;
 }
@@ -198,7 +299,150 @@ static void http_reset_state(void *state)
 }
 
 /**
- * @brief Process HTTP data (handles chunked encoding)
+ * @brief Emit pending data via callback (both segments optional)
+ */
+static int http_upload_emit(http_chunked_state_t *s, file_data_callback cb,
+                            void *user, const uint8_t *a, uint32_t a_len,
+                            const uint8_t *b, uint32_t b_len)
+{
+    int ret;
+
+    if (a_len > 0) {
+        ret = cb(a, a_len, user);
+        if (ret != DPI_SUCCESS) {
+            return ret;
+        }
+        s->total_bytes += a_len;
+    }
+    if (b_len > 0) {
+        ret = cb(b, b_len, user);
+        if (ret != DPI_SUCCESS) {
+            return ret;
+        }
+        s->total_bytes += b_len;
+    }
+    return DPI_SUCCESS;
+}
+
+/**
+ * @brief Forward multipart upload part body, stopping at the next
+ *        boundary delimiter
+ *
+ * The part body has no explicit length: it ends at "\r\n--<boundary>".
+ * Data is forwarded as it becomes unambiguously delimiter-free; the
+ * last (delimiter length - 1) bytes are cached across packets so a
+ * delimiter split between packets is still detected.
+ *
+ * Any next delimiter (final "--boundary--" or the start of another
+ * part) completes the tracked file part.
+ */
+static file_process_result_t http_process_upload(http_chunked_state_t *s,
+                                                 const uint8_t *data,
+                                                 uint32_t len,
+                                                 file_data_callback callback,
+                                                 void *user)
+{
+    char delim[DPI_MAX_HTTP_BOUNDARY_LEN + 8];  /* "\r\n--" + boundary */
+    uint32_t delim_total;   /* full delimiter length */
+    uint32_t reserve;       /* tail bytes kept across packets */
+    int ret;
+
+    delim_total = s->boundary_len + 4;  /* "\r\n--" is 4 bytes */
+    reserve = delim_total - 1;
+    snprintf(delim, sizeof(delim), "\r\n--%s", s->boundary);
+
+    /* 1) Delimiter split across the tail/packet boundary (these start
+     *    earlier than any in-packet match, so they run first) */
+    if (s->tail_len > 0 && len > 0) {
+        uint8_t join[2 * (DPI_MAX_HTTP_BOUNDARY_LEN + 4)];
+        uint32_t front = s->tail_len < reserve ? s->tail_len : reserve;
+        uint32_t back = len < reserve ? len : reserve;
+        const uint8_t *hit;
+
+        memcpy(join, s->tail_buf + (s->tail_len - front), front);
+        memcpy(join + front, data, back);
+        hit = memmem(join, front + back, delim, delim_total);
+        if (hit != NULL && (uint32_t)(hit - join) < front) {
+            uint32_t hit_rel = (uint32_t)(hit - join);
+            /* Tail bytes before the match are data; the rest of the
+             * tail plus the first bytes of data form the delimiter */
+            ret = http_upload_emit(s, callback, user,
+                                   s->tail_buf, hit_rel, NULL, 0);
+            if (ret != DPI_SUCCESS) {
+                return FILE_PROCESS_ERROR;
+            }
+            s->tail_len = 0;
+            return FILE_PROCESS_COMPLETE;
+        }
+    }
+
+    /* 2) Full delimiter inside this packet */
+    {
+        const uint8_t *hit = memmem(data, len, delim, delim_total);
+        if (hit != NULL) {
+            uint32_t off = (uint32_t)(hit - data);
+            /* Pending tail bytes are pure data now */
+            ret = http_upload_emit(s, callback, user,
+                                   s->tail_buf, s->tail_len, data, off);
+            if (ret != DPI_SUCCESS) {
+                return FILE_PROCESS_ERROR;
+            }
+            s->tail_len = 0;
+            return FILE_PROCESS_COMPLETE;
+        }
+    }
+
+    /* 3) No delimiter in sight: forward everything except the trailing
+     *    reserve bytes, which stay cached as the new tail */
+    {
+        uint32_t avail = s->tail_len + len;
+        if (avail >= reserve) {
+            uint32_t emit_total = avail - reserve;
+            if (emit_total <= s->tail_len) {
+                uint32_t tail_rest = s->tail_len - emit_total;
+                uint32_t take = reserve - tail_rest;
+                if (take > len) take = len;
+                ret = http_upload_emit(s, callback, user,
+                                       s->tail_buf, emit_total, NULL, 0);
+                if (ret != DPI_SUCCESS) {
+                    return FILE_PROCESS_ERROR;
+                }
+                memmove(s->tail_buf, s->tail_buf + emit_total, tail_rest);
+                memcpy(s->tail_buf + tail_rest, data, take);
+                s->tail_len = tail_rest + take;
+            } else {
+                uint32_t from_data = emit_total - s->tail_len;
+                ret = http_upload_emit(s, callback, user,
+                                       s->tail_buf, s->tail_len,
+                                       data, from_data);
+                if (ret != DPI_SUCCESS) {
+                    return FILE_PROCESS_ERROR;
+                }
+                memcpy(s->tail_buf, data + from_data, len - from_data);
+                s->tail_len = len - from_data;
+            }
+        } else if (len > 0) {
+            /* Append to the tail, dropping oldest overflow */
+            uint32_t total = s->tail_len + len;
+            if (total <= reserve) {
+                memcpy(s->tail_buf + s->tail_len, data, len);
+                s->tail_len = total;
+            } else {
+                uint32_t drop = total - reserve;
+                memmove(s->tail_buf, s->tail_buf + drop,
+                        s->tail_len - drop);
+                s->tail_len -= drop;
+                memcpy(s->tail_buf + s->tail_len, data, len);
+                s->tail_len += len;
+            }
+        }
+    }
+
+    return FILE_PROCESS_OK;
+}
+
+/**
+ * @brief Process HTTP data (dispatches by pipeline mode)
  */
 static file_process_result_t http_process_data(void *state,
                                                 const uint8_t *data, uint32_t len,
@@ -213,6 +457,13 @@ static file_process_result_t http_process_data(void *state,
 
     if (s == NULL || callback == NULL) {
         return FILE_PROCESS_ERROR;
+    }
+
+    if (s->mode == HTTP_MODE_UPLOAD) {
+        return http_process_upload(s, data, len, callback, user);
+    }
+    if (s->mode == HTTP_MODE_NONE) {
+        return FILE_PROCESS_OK;
     }
 
     /* Process any partial data from previous call */
@@ -324,6 +575,7 @@ const file_protocol_handler_t http_file_handler = {
     .is_file_response_start = http_is_file_response_start,
     .parse_file_response = http_parse_file_response,
     .create_state = http_create_state,
+    .set_mode = http_set_mode,
     .destroy_state = http_destroy_state,
     .reset_state = http_reset_state,
     .process_data = http_process_data,

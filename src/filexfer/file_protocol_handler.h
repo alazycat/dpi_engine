@@ -51,6 +51,7 @@ typedef enum file_process_result {
 typedef struct file_transfer_response_info {
     char filename[DPI_MAX_FILENAME_LEN];     /**< Extracted filename */
     char content_type[DPI_XFER_CONTENT_TYPE_LEN];    /**< MIME content type */
+    char boundary[DPI_MAX_HTTP_BOUNDARY_LEN];        /**< multipart boundary (uploads) */
     uint64_t expected_size;          /**< Expected file size (if known) */
     file_direction_t direction;      /**< Transfer direction */
     bool has_expected_size;          /**< Whether expected_size is valid */
@@ -129,6 +130,20 @@ typedef struct file_protocol_handler {
      * @return Pointer to allocated state, or NULL on failure
      */
     void *(*create_state)(void);
+
+    /**
+     * @brief Configure the pipeline mode from parsed transfer info
+     *
+     * Called by file_detector after parse_file_response succeeded and
+     * the per-transfer state was created. Lets the handler record what
+     * the process_data pipeline must decode (chunked vs multipart
+     * upload, boundary, etc.). Optional: NULL skips the call.
+     *
+     * @param state Protocol state
+     * @param info Parsed transfer info
+     * @return DPI_SUCCESS or negative error code
+     */
+    int (*set_mode)(void *state, const file_transfer_response_info_t *info);
 
     /**
      * @brief Destroy protocol-specific state

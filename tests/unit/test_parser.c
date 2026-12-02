@@ -785,22 +785,45 @@ static void test_multipart_empty_file_part(void **state)
     assert_int_equal(part.body_len, 0);
 }
 
-static void test_multipart_truncated_framing(void **state)
+static void test_multipart_truncated_body_streaming(void **state)
 {
     proto_multipart_part_t part;
+    /* File part headers + partial body, no terminating delimiter */
     const char *raw = "--S\r\n"
                       "Content-Disposition: form-data; "
                       "filename=\"x.bin\"\r\n"
                       "\r\n"
-                      "payload-without-terminator";
+                      "partial-body";
 
     (void)state;
 
-    /* No terminating delimiter after the body */
+    /* Streaming input: file part found, body extends to input end */
     assert_int_equal(find_multipart_file_part((const uint8_t *)raw,
                                               (uint32_t)strlen(raw), "S",
                                               &part),
-                     -DPI_EINVAL);
+                     DPI_SUCCESS);
+    assert_string_equal(part.filename, "x.bin");
+    assert_string_equal(part.content_type, "");  /* no CT line */
+    assert_int_equal(part.body_len, strlen("partial-body"));
+    assert_int_equal(memcmp(raw + part.body_offset, "partial-body",
+                            part.body_len), 0);
+}
+
+static void test_multipart_truncated_no_file_part(void **state)
+{
+    proto_multipart_part_t part;
+    /* Text-only part without terminating delimiter: no file reachable */
+    const char *raw = "--S\r\n"
+                      "Content-Disposition: form-data; name=\"a\"\r\n"
+                      "\r\n"
+                      "text";    /* input ends mid-body */
+
+    (void)state;
+
+    assert_int_equal(find_multipart_file_part((const uint8_t *)raw,
+                                              (uint32_t)strlen(raw), "S",
+                                              &part),
+                     -DPI_ENOENT);
 }
 
 /* ============================================================================
@@ -851,7 +874,8 @@ int main(void)
         cmocka_unit_test(test_multipart_text_only_enoent),
         cmocka_unit_test(test_multipart_unquoted_filename),
         cmocka_unit_test(test_multipart_empty_file_part),
-        cmocka_unit_test(test_multipart_truncated_framing),
+        cmocka_unit_test(test_multipart_truncated_body_streaming),
+        cmocka_unit_test(test_multipart_truncated_no_file_part),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
