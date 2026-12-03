@@ -44,7 +44,7 @@ if [ ! -f "$BUILD_DIR/build.ninja" ]; then
 fi
 
 if [ "$TARGET" = "all" ]; then
-    for t in fuzz_scan_unpack fuzz_http_parser fuzz_scan_l0; do
+    for t in fuzz_scan_unpack fuzz_http_parser fuzz_scan_l0 fuzz_scan_dlp; do
         echo "=== $t ==="
         TARGET="$t" BUILD_DIR="$BUILD_DIR" CRASH_DIR="$CRASH_DIR"             "$0" "$ITERATIONS" "$@"
     done

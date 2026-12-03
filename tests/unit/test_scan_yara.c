@@ -111,7 +111,7 @@ static int env_setup(void **state)
 
 static int env_teardown(void **state)
 {
-    char cmd[512];
+    char cmd[640]; /* two 256-byte dirs plus the command */
 
     (void)state;
 

@@ -29,6 +29,7 @@
 #include "scan/scan_queue.h"
 #include "scan/scan_repute.h"
 #include "scan/scan_l0.h"
+#include "scan/scan_dlp.h"
 #include "scan/scan_unpack.h"
 #include "scan/scan_yara.h"
 #include "scan/scan_output.h"
@@ -87,6 +88,8 @@ static struct {
     char ti_whitelist[256];
     char yara_rules_dir[256];
     char unpack_temp_dir[256];
+    char dlp_rules[128];
+    char dlp_keywords[256];
     char log_path[256];
     log_level_t log_level;
     bool enabled;
@@ -98,6 +101,8 @@ static struct {
     uint32_t unpack_max_entries;
     uint32_t unpack_max_entry_bytes;
     uint32_t unpack_max_ratio;
+    uint32_t dlp_max_bytes;
+    uint32_t dlp_max_hits;
     uint32_t magic_sample_kb;
     uint32_t scan_timeout_ms;
     uint32_t max_queue_depth;
@@ -106,6 +111,8 @@ static struct {
     double entropy_high;
     bool unpack_enabled;
     bool unpack_flag_encrypted;
+    bool dlp_enabled;
+    bool dlp_flag;
     bool verbose;
     bool quiet;
 } g_app_config = {
@@ -118,6 +125,8 @@ static struct {
     .ti_whitelist = "",
     .yara_rules_dir = "",
     .unpack_temp_dir = "",
+    .dlp_rules = "",
+    .dlp_keywords = "",
     .log_path = "",
     .log_level = LOG_LEVEL_INFO,
     .enabled = true,
@@ -130,6 +139,10 @@ static struct {
     .unpack_max_entry_bytes = 16 * 1024 * 1024,
     .unpack_max_ratio = 200,
     .unpack_max_bytes = 64ull * 1024 * 1024,
+    .dlp_max_bytes = 4 * 1024 * 1024,
+    .dlp_max_hits = 64,
+    .dlp_enabled = true,
+    .dlp_flag = true,
     .unpack_enabled = true,
     .unpack_flag_encrypted = true,
     .magic_sample_kb = FS_DEFAULT_MAGIC_KB,
@@ -420,6 +433,35 @@ static int load_config(void)
                                               (1024 * 1024)));
         if (uint_val >= 1 && uint_val <= 4096) {
             g_app_config.unpack_max_bytes = (uint64_t)uint_val * 1024 * 1024;
+        }
+
+        /* L3 sensitive data detection (design docs/FILE_SCAN_L3_DLP_DESIGN.md) */
+        g_app_config.dlp_enabled = config_get_bool("file_scan", "dlp_enabled",
+                                                   g_app_config.dlp_enabled);
+        g_app_config.dlp_flag = config_get_bool("file_scan", "dlp_flag",
+                                                g_app_config.dlp_flag);
+
+        str_val = config_get_string("file_scan", "dlp_rules", NULL);
+        if (str_val != NULL) {
+            dpi_strlcpy(g_app_config.dlp_rules, str_val,
+                        sizeof(g_app_config.dlp_rules));
+        }
+        str_val = config_get_string("file_scan", "dlp_keywords", NULL);
+        if (str_val != NULL) {
+            dpi_strlcpy(g_app_config.dlp_keywords, str_val,
+                        sizeof(g_app_config.dlp_keywords));
+        }
+
+        uint_val = config_get_uint("file_scan", "dlp_max_bytes",
+                                   g_app_config.dlp_max_bytes);
+        if (uint_val >= 4096 && uint_val <= 268435456) {
+            g_app_config.dlp_max_bytes = uint_val;
+        }
+
+        uint_val = config_get_uint("file_scan", "dlp_max_hits",
+                                   g_app_config.dlp_max_hits);
+        if (uint_val >= 1 && uint_val <= 100000) {
+            g_app_config.dlp_max_hits = uint_val;
         }
     }
 
@@ -753,6 +795,17 @@ static void output_stats(void)
     }
     /* Result channel health: degraded = write failures disabled it and
      * results are being dropped until restart (design §8) */
+    {
+        struct scan_dlp_stats ds;
+
+        scan_dlp_get_stats(&ds);
+        LOG_INFO("  DLP scans/hits:     %llu files, %llu hits in %llu files",
+                 (unsigned long long)ds.files_scanned,
+                 (unsigned long long)ds.hits_total,
+                 (unsigned long long)ds.files_with_hits);
+        LOG_INFO("  DLP rules/keywords: %u rules, %u keywords",
+                 ds.rules_enabled, ds.keywords_loaded);
+    }
     LOG_INFO("  Output channel:     %s",
              scan_output_enabled() ? "enabled" : "DEGRADED (disabled)");
     if (scan_output_get_path(out_path, sizeof(out_path))) {
@@ -956,6 +1009,41 @@ int main(int argc, char **argv)
         }
     }
 
+    /* L3 rides on the same chain, so archive members get scanned too */
+    if (g_app_config.dlp_enabled) {
+        struct scan_dlp_config dlp_cfg;
+
+        memset(&dlp_cfg, 0, sizeof(dlp_cfg));
+        dlp_cfg.rules = (g_app_config.dlp_rules[0] != '\0')
+                            ? g_app_config.dlp_rules
+                            : NULL;
+        dlp_cfg.keywords_path = (g_app_config.dlp_keywords[0] != '\0')
+                                    ? g_app_config.dlp_keywords
+                                    : NULL;
+        dlp_cfg.max_bytes = g_app_config.dlp_max_bytes;
+        dlp_cfg.max_hits = g_app_config.dlp_max_hits;
+        dlp_cfg.flag_suspicious = g_app_config.dlp_flag;
+        dlp_cfg.scan_timeout_ms = g_app_config.scan_timeout_ms;
+
+        ret = scan_dlp_init(&dlp_cfg);
+        if (ret != DPI_SUCCESS) {
+            LOG_WARN("L3 DLP stage disabled: %s", dpi_strerror(ret));
+        } else {
+            ret = scan_stage_register("l3", scan_dlp_run);
+            if (ret < 0) {
+                LOG_ERROR("Failed to register L3 stage: %s",
+                          dpi_strerror(ret));
+                scan_dlp_cleanup();
+                scan_unpack_cleanup();
+                scan_yara_cleanup();
+                scan_repute_cleanup();
+                config_cleanup();
+                return 1;
+            }
+            LOG_INFO("L3 DLP stage registered");
+        }
+    }
+
     ret = scan_output_init(g_app_config.output_dir,
                            g_app_config.output_rotate_mb);
     if (ret != DPI_SUCCESS) {
@@ -1066,6 +1154,7 @@ int main(int argc, char **argv)
     scan_queue_destroy(g_queue);
     scan_output_cleanup();
     scan_yara_cleanup();
+    scan_dlp_cleanup();
     scan_repute_cleanup();
     config_cleanup();
     log_cleanup();

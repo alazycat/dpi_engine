@@ -306,6 +306,14 @@ void scan_output_scan_event(const struct scan_file_ctx *ctx,
         }
     }
 
+    if (result->dlp_hits > 0) {
+        n += snprintf(line + n, sizeof(line) - (size_t)n,
+                      ",\"dlp_hits\":%u", result->dlp_hits);
+        if (n < 0 || (size_t)n >= sizeof(line)) {
+            return;
+        }
+    }
+
     n += snprintf(line + n, sizeof(line) - (size_t)n,
                   ",\"entropy\":%.2f,\"verdict\":\"%s\"",
                   result->entropy, verdict_name(result->verdict));

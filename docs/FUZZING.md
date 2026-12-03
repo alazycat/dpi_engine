@@ -1,7 +1,7 @@
 # 模糊测试（fuzzing）
 
 > 目标：为解析/解包这类**直接吃不可信字节**的代码提供持续崩溃挖掘。
-> 当前覆盖三个目标：L2 归档解包、共享 HTTP 解析层（含 chunked 两套解码）、L0 文件检测。
+> 当前覆盖四个目标：L2 归档解包、共享 HTTP 解析层（含 chunked 两套解码）、L0 文件检测、L3 敏感数据扫描。
 > 同一套骨架可 5 行接入新目标。
 
 ## 1. 为什么是自研 driver
@@ -53,6 +53,7 @@ FUZZ_REPORT_STATS=1 scripts/run_fuzz.sh 0 -V
 | `tests/fuzz/fuzz_scan_unpack.c` | L2 解包目标 |
 | `tests/fuzz/fuzz_http_parser.c` | HTTP 响应/请求头、chunked 批量与流式解码、multipart 定位、header 参数 |
 | `tests/fuzz/fuzz_scan_l0.c` | L0 检测：魔数/扩展名/声明类型三方比对、分段熵、摘要信誉 |
+| `tests/fuzz/fuzz_scan_dlp.c` | L3 敏感数据扫描：9 条手写扫描器 + 校验算法（身份证/Luhn/日期）+ 关键词表 |
 | `tests/fuzz/meson.build` | `-Denable_fuzz=true` 时构建 |
 | `scripts/run_fuzz.sh` | 一键配置 + 构建 + 运行 |
 
@@ -125,6 +126,20 @@ mode、前若干字节当载荷，因此变异对六个入口都有意义。
 [fuzz] l0: verdict=1 reasons=1 magic=0 entropy=8.00
 ```
 
+### `fuzz_scan_dlp`
+
+输入末字节选「L0 报告的 magic type」（文本/未知/归档/可执行），其余字节
+作为文件内容，覆盖：二进制类别短路、可打印比例门、9 条扫描器的边界、
+校验算法对近邻的拒绝、命中上限与读入上限。自检输出：
+
+```
+[fuzz] dlp: magic=41 hits=7 reasons=6 scanned=1 binary_skipped=0
+[fuzz] dlp: magic=16 hits=0 reasons=0 scanned=0 binary_skipped=1
+[fuzz] dlp: magic=0 hits=4 reasons=3 scanned=1 binary_skipped=0
+```
+
+第二条即「魔数为归档 → 不读文件」，第三条是「校验位/Luhn 失败的近邻被拒」。
+
 ### 为什么没有 `meta_*` 目标
 
 元数据处理器依赖 DPDK 内存池（`metadata_handler.c` 用
@@ -140,6 +155,7 @@ mode、前若干字节当载荷，因此变异对六个入口都有意义。
 | 2026-12-04 | `fuzz_scan_unpack` | 20 000（ASan+UBSan+LSan） | 0 crash / 0 timeout / 0 failure，~487 exec/s |
 | 2026-12-04 | `fuzz_http_parser` | 20 000 | 0 crash / 0 timeout / 0 failure，~2 400 exec/s |
 | 2026-12-04 | `fuzz_scan_l0` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 660 exec/s |
+| 2026-12-04 | `fuzz_scan_dlp` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 540 exec/s |
 
 开发期 harness 自身被 ASan 抓到 2 个缺陷（内置语料数组少一个槽位越界写；变异器 base/len 取自不同语料下标导致堆越界读），均已修复——这也是检测链路有效的证据。
 

@@ -6,7 +6,7 @@
 |------|------|
 | 版本 | 1.11 |
 | 日期 | 2026-12-02 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节） |
 
 ---
 
@@ -384,6 +384,34 @@ part_file=1`（请求+multipart 生效）；`scan_l0` 输出
 
 诚实边界：无覆盖率反馈的变异效率远低于 libFuzzer，**只能证明「没崩」**，
 不能替代覆盖率统计。
+
+---
+
+### 1.16 阶段 14「L3 敏感数据检测（DLP）」完成记录（2026-12-04）
+
+设计：`docs/FILE_SCAN_L3_DLP_DESIGN.md`（与首版实现同批落地）。检测链
+升为 `l0 → l1 → l2 → l3`，L2 解出的归档成员自动获得 DLP 结论。
+
+| 内容 | 说明 |
+|------|------|
+| `src/scan/scan_dlp.{c,h}` | 9 条**手写**扫描器（不用 POSIX regex：目标形状有界、无回溯风险，见设计 D1）：email、cn_id、phone_cn、card、aws_key、gcp_key、jwt、private_key、password；外加自定义关键词表（每行一个，ASCII 大小写不敏感） |
+| 误报控制 | 能校验的一律校验（设计 D2）：身份证 **GB 11643 mod-11-2** 校验位 + 出生日期合法、银行卡 **Luhn**、手机号 `1[3-9]` 前缀 + 两侧非数字边界、email 要求域名含点且 TLD≥2 位字母；每个匹配都要求与同类字符断开 |
+| 内容门 | 先按 L0 的 `magic_type_id` 短路二进制类别（ARCHIVE/IMAGE/VIDEO/AUDIO/EXECUTABLE），再要求「可打印 ≥95% 且首 4KB 无 NUL」（设计 D3） |
+| 结果表达 | 每规则最多一条 reason（`dlp:<rule>`，关键词为 `dlp:kw:<term>`），命中总数进新字段 `dlp_hits`；**匹配值不落日志**（设计 D5，避免检测日志成为新的泄露源） |
+| 预算 | `dlp_max_bytes`（默认 4MB）读入上限、`dlp_max_hits`（默认 64）计数上限、复用 `scan_timeout_ms` 每分钟检查时钟；单遍线性扫描、无分配（除读缓冲与关键词表） |
+| 接线 | `scan_file_result` 增 `dlp_hits`；`scan_output` 在非 0 时追加 `,"dlp_hits":N`（其余字段不变）；`file_scan_main` 读 6 个 `dlp_*` 键、注册 `l3`、统计增两行、退出清理；`config/dpi_engine.conf` 加注释块 |
+| 测试 | 新增 `test_scan_dlp`（24 例）：9 条规则的**正命中 + 近邻不命中**（身份证改动校验位/月份 13、卡号 Luhn 失败、手机号嵌长数字、AKIA 长度不足、GCP 只出现一个标记、PEM 截断、口令过短、JWT 两段）、规则开关、关键词大小写、二进制/NUL 跳过、magic 短路、命中与读入上限、`dlp_flag` 关闭、malicious 不被降级；`test_scan_output` 覆盖 `dlp_hits` 字段出现/不出现 |
+| 集成 | `test_file_scan.sh` 13→**32 项**：新增明文 `secrets.txt`（AWS key + 邮箱）与含同文件的 `leak.zip`，断言父事件（归档=clean）与子事件（`dlp:aws_key`/`dlp:email`/`dlp_hits`/suspicious）——即 L2→L3 链路 |
+| Fuzz | 新增 `tests/fuzz/fuzz_scan_dlp.c`（第 4 个目标）：末字节选 magic type，覆盖二进制短路、文本门、扫描器边界与校验算法拒绝；20 000 输入 0 发现，~1 540 exec/s |
+
+顺带修复：`tests/unit/test_scan_yara.c` 的 `snprintf(cmd, 512, ...)` 在
+两个 256 字节路径下可能截断（`-Wformat-truncation`，此前仅在增量构建
+被掩盖）；`scan_dlp` 单元测试自身也被 ASan 抓到一处「未终止字符串
+交给 `strlen`」的栈越界读，已修。
+
+验证：WSL 普通构建 **42/42** 测试组、零警告；ASan 下 `test_scan_dlp`
+24/24、`test_scan_output` 21/21、`test_scan_unpack` 23/23 全绿；集成
+测试 32/32。
 
 ---
 

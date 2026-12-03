@@ -87,6 +87,7 @@ struct scan_file_result {
     char ti_label[SCAN_REASON_LEN];         /**< TI label on blacklist hit */
     char magic_name[SCAN_MAGIC_NAME_LEN];   /**< Identified type ("" if none) */
     int magic_type_id;                      /**< file_type_id_t; 0 = unknown */
+    uint32_t dlp_hits;                      /**< L3 sensitive-data hits */
     double entropy;                         /**< Shannon entropy 0..8 */
     uint64_t scan_us;                       /**< Wall time spent scanning */
 };

@@ -132,6 +132,18 @@ P_MD5=$(md5sum "$TEST_DIR/sample.exe" | awk '{print $1}')
 (cd "$TEST_DIR" && zip -q payload.zip sample.exe)
 cp "$TEST_DIR/payload.zip" "$RESTORE_DIR/payload.zip"
 
+# 5. Plaintext leak, and 6. the same file delivered inside a zip so the
+#    L2 child event has to carry the L3 verdict as well
+{
+    printf 'user=alice@example.com
+'
+    printf 'aws_access_key_id = AKIAIOSFODNN7EXAMPLE
+'
+} > "$TEST_DIR/secrets.txt"
+cp "$TEST_DIR/secrets.txt" "$RESTORE_DIR/secrets.txt"
+(cd "$TEST_DIR" && zip -q leak.zip secrets.txt)
+cp "$TEST_DIR/leak.zip" "$RESTORE_DIR/leak.zip"
+
 # Digests for the JSONL (must match the actual files)
 N_MD5=$(md5sum "$RESTORE_DIR/normal.bin" | awk '{print $1}')
 N_SHA=$(sha256sum "$RESTORE_DIR/normal.bin" | awk '{print $1}')
@@ -142,6 +154,12 @@ E_SHA=$(sha256sum "$RESTORE_DIR/evil.bin" | awk '{print $1}')
 A_MD5=$(md5sum "$RESTORE_DIR/payload.zip" | awk '{print $1}')
 A_SHA=$(sha256sum "$RESTORE_DIR/payload.zip" | awk '{print $1}')
 A_SIZE=$(stat -c %s "$RESTORE_DIR/payload.zip")
+S_MD5=$(md5sum "$RESTORE_DIR/secrets.txt" | awk '{print $1}')
+S_SHA=$(sha256sum "$RESTORE_DIR/secrets.txt" | awk '{print $1}')
+S_SIZE=$(stat -c %s "$RESTORE_DIR/secrets.txt")
+L_MD5=$(md5sum "$RESTORE_DIR/leak.zip" | awk '{print $1}')
+L_SHA=$(sha256sum "$RESTORE_DIR/leak.zip" | awk '{print $1}')
+L_SIZE=$(stat -c %s "$RESTORE_DIR/leak.zip")
 
 # TI blacklist: evil.bin + the executable packed inside payload.zip
 {
@@ -158,6 +176,8 @@ cat > "$JSONL_DIR/file_restore_20261203_120000.jsonl" << EOF
 {"ts":"2026-12-03T12:00:01","event":"complete","reason":"end","file_id":2,"flow_id":22,"path":"$RESTORE_DIR/report.zip","content_type":"application/zip","size":8188,"integrity_ok":true,"md5":"$R_MD5","sha256":"$R_SHA"}
 {"ts":"2026-12-03T12:00:02","event":"complete","reason":"end","file_id":3,"flow_id":33,"path":"$RESTORE_DIR/evil.bin","content_type":"application/octet-stream","size":262144,"integrity_ok":true,"md5":"$E_MD5","sha256":"$E_SHA"}
 {"ts":"2026-12-03T12:00:04","event":"complete","reason":"end","file_id":4,"flow_id":44,"path":"$RESTORE_DIR/payload.zip","content_type":"application/zip","size":$A_SIZE,"integrity_ok":true,"md5":"$A_MD5","sha256":"$A_SHA"}
+{"ts":"2026-12-03T12:00:05","event":"complete","reason":"end","file_id":5,"flow_id":55,"path":"$RESTORE_DIR/secrets.txt","content_type":"text/plain","size":$S_SIZE,"integrity_ok":true,"md5":"$S_MD5","sha256":"$S_SHA"}
+{"ts":"2026-12-03T12:00:06","event":"complete","reason":"end","file_id":6,"flow_id":66,"path":"$RESTORE_DIR/leak.zip","content_type":"application/zip","size":$L_SIZE,"integrity_ok":true,"md5":"$L_MD5","sha256":"$L_SHA"}
 {"ts":"2026-12-03T12:00:03","event":"failed","reason":"timeout","file_id":99,"flow_id":990,"path":"$RESTORE_DIR/partial.bin","content_type":"application/zip","size":100,"integrity_ok":false}
 EOF
 
@@ -180,6 +200,8 @@ max_ti_entries = 1000
 entropy_high = 7.5
 magic_sample_kb = 64
 max_queue_depth = 1024
+dlp_enabled = true
+dlp_flag = true
 unpack_enabled = true
 unpack_max_depth = 3
 unpack_max_entries = 64
@@ -206,7 +228,7 @@ for i in $(seq 1 50); do
         exit 1
     fi
     RESULT_FILE=$(ls "$SCAN_DIR"/scan_result_*.jsonl 2>/dev/null | head -1)
-    if [ -n "$RESULT_FILE" ] && [ "$(wc -l < "$RESULT_FILE")" -ge 5 ]; then
+    if [ -n "$RESULT_FILE" ] && [ "$(wc -l < "$RESULT_FILE")" -ge 8 ]; then
         break
     fi
     sleep 0.2
@@ -216,8 +238,8 @@ kill -TERM "$SCAN_PID" 2>/dev/null
 wait "$SCAN_PID" 2>/dev/null
 SCAN_PID=""
 
-if [ -z "$RESULT_FILE" ] || [ "$(wc -l < "$RESULT_FILE" 2>/dev/null || echo 0)" -lt 5 ]; then
-    log_error "Result JSONL never reached 5 scan events"
+if [ -z "$RESULT_FILE" ] || [ "$(wc -l < "$RESULT_FILE" 2>/dev/null || echo 0)" -lt 8 ]; then
+    log_error "Result JSONL never reached 8 scan events"
     cat "$LOG"
     exit 1
 fi
@@ -249,6 +271,32 @@ assert_line 2 "scanner" '"scanner":"l0"'
 
 # Failed restore events are skipped, not scanned
 assert_absent 99 "failed skipped"
+
+# file_id 5: plaintext leak -- L3 adds rule reasons plus a hit count
+assert_line 5 "dlp plaintext" '"verdict":"suspicious"'
+assert_line 5 "dlp plaintext" '"dlp:email"'
+assert_line 5 "dlp plaintext" '"dlp:aws_key"'
+assert_line 5 "dlp plaintext" '"dlp_hits":'
+
+# file_id 6: same content inside a zip -- the parent archive is binary and
+# stays clean, the extracted child carries the DLP reasons (L2 -> L3 chain)
+assert_line 6 "dlp archive parent" '"verdict":"clean"'
+TESTS_RUN=$((TESTS_RUN + 1))
+LEAK_CHILD=$(grep '"file_id":6,' "$RESULT_FILE" | grep '"sub_id":1,' | head -1)
+if [ -z "$LEAK_CHILD" ]; then
+    fail "dlp archive child: no sub_id 1 event for file_id 6"
+else
+    pass "dlp archive child: child event present"
+    for pattern in '"dlp:aws_key"' '"dlp:email"' '"dlp_hits":'                    '"verdict":"suspicious"'; do
+        TESTS_RUN=$((TESTS_RUN + 1))
+        if [[ "$LEAK_CHILD" == *"$pattern"* ]]; then
+            pass "dlp archive child: $pattern"
+        else
+            fail "dlp archive child: $pattern missing"
+            echo "      line: $LEAK_CHILD"
+        fi
+    done
+fi
 
 # file_id 4: the archive itself stays clean -- children get their own events
 # and never rewrite the parent's verdict (design §2 D3)

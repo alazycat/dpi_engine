@@ -12,6 +12,7 @@ fuzz_targets = {
   'fuzz_scan_unpack': 'fuzz_scan_unpack.c',
   'fuzz_http_parser': 'fuzz_http_parser.c',
   'fuzz_scan_l0': 'fuzz_scan_l0.c',
+  'fuzz_scan_dlp': 'fuzz_scan_dlp.c',
 }
 
 foreach name, src : fuzz_targets
