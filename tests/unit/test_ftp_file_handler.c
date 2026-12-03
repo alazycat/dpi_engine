@@ -18,6 +18,7 @@
 
 #include "filexfer/ftp_file_handler.h"
 #include "filexfer/file_protocol_handler.h"
+#include "dpi_ip_types.h"
 #include "dpi_errno.h"
 
 /* Mock flow entries (ports are network byte order) */
@@ -31,6 +32,16 @@ static struct dpi_flow_entry mk_control_flow(void)
     return flow;
 }
 
+/* Control flow from a specific IPv4 client (host-order address) */
+static struct dpi_flow_entry mk_control_flow4(uint32_t client_ip)
+{
+    struct dpi_flow_entry flow = mk_control_flow();
+
+    flow.key.src_ip.family = DPI_IP_FAMILY_IPV4;
+    flow.key.src_ip.v4 = htonl(client_ip);
+    return flow;
+}
+
 static struct dpi_flow_entry mk_data_flow(uint16_t host_port)
 {
     struct dpi_flow_entry flow = {0};
@@ -39,6 +50,16 @@ static struct dpi_flow_entry mk_data_flow(uint16_t host_port)
     /* Server listening port on one side of the data connection */
     flow.key.src_port = htons(host_port);
     flow.key.dst_port = htons(51001);
+    return flow;
+}
+
+/* Data flow from a specific IPv4 client (host-order address) */
+static struct dpi_flow_entry mk_data_flow4(uint16_t host_port, uint32_t client_ip)
+{
+    struct dpi_flow_entry flow = mk_data_flow(host_port);
+
+    flow.key.src_ip.family = DPI_IP_FAMILY_IPV4;
+    flow.key.src_ip.v4 = htonl(client_ip);
     return flow;
 }
 
@@ -165,6 +186,140 @@ static void test_observe_trailing_line_without_lf(void **state)
     assert_int_equal(info.direction, FILE_DIR_DOWNLOAD);
 }
 
+/* --- Concurrent control connections are isolated ----------------------- */
+
+static void test_concurrent_controls_no_crosstalk(void **state)
+{
+    const file_protocol_handler_t *ctl = ftp_control_file_handler_get();
+    const file_protocol_handler_t *data = ftp_data_file_handler_get();
+    struct dpi_flow_entry ctl_a = mk_control_flow4(0x0A000001); /* 10.0.0.1 */
+    struct dpi_flow_entry ctl_b = mk_control_flow4(0x0A000002); /* 10.0.0.2 */
+    struct dpi_flow_entry data_a = mk_data_flow4(51001, 0x0A000001);
+    struct dpi_flow_entry data_b = mk_data_flow4(51002, 0x0A000002);
+    file_transfer_response_info_t info;
+    const char *port_a = "PORT 10,0,0,1,199,57\r\n";   /* 51001 */
+    const char *port_b = "PORT 10,0,0,2,199,58\r\n";   /* 51002 */
+    const char *retr_a = "RETR a.zip\r\n";
+    const char *retr_b = "RETR b.zip\r\n";
+
+    (void)state;
+
+    /* Interleaved announcements: B's PORT lands between A's PORT and
+     * A's RETR — the old global-pending model would bind A's command
+     * to B's port */
+    ctl->observe_packet(&ctl_a, (const uint8_t *)port_a,
+                        (uint32_t)strlen(port_a));
+    ctl->observe_packet(&ctl_b, (const uint8_t *)port_b,
+                        (uint32_t)strlen(port_b));
+    ctl->observe_packet(&ctl_a, (const uint8_t *)retr_a,
+                        (uint32_t)strlen(retr_a));
+    ctl->observe_packet(&ctl_b, (const uint8_t *)retr_b,
+                        (uint32_t)strlen(retr_b));
+
+    /* Each data flow gets its own connection's file */
+    assert_true(data->is_file_response_start(&data_a,
+                                             (const uint8_t *)"ZA", 2));
+    assert_int_equal(data->parse_file_response(&data_a,
+                                               (const uint8_t *)"ZA", 2,
+                                               &info), DPI_SUCCESS);
+    assert_string_equal(info.filename, "a.zip");
+
+    assert_true(data->is_file_response_start(&data_b,
+                                             (const uint8_t *)"ZB", 2));
+    assert_int_equal(data->parse_file_response(&data_b,
+                                               (const uint8_t *)"ZB", 2,
+                                               &info), DPI_SUCCESS);
+    assert_string_equal(info.filename, "b.zip");
+}
+
+static void test_size_reply_scoped_to_owner(void **state)
+{
+    const file_protocol_handler_t *ctl = ftp_control_file_handler_get();
+    const file_protocol_handler_t *data = ftp_data_file_handler_get();
+    /* Fresh owner addresses: the port map is process-global and other
+     * tests in this binary may have left entries behind */
+    struct dpi_flow_entry ctl_a = mk_control_flow4(0x0A000004); /* 10.0.0.4 */
+    struct dpi_flow_entry ctl_b = mk_control_flow4(0x0A000005); /* 10.0.0.5 */
+    struct dpi_flow_entry data_a = mk_data_flow4(52001, 0x0A000004);
+    struct dpi_flow_entry data_b = mk_data_flow4(52002, 0x0A000005);
+    file_transfer_response_info_t info;
+    const char *pasv_a = "227 Entering Passive Mode (10,0,0,4,203,33)\r\n";
+    const char *pasv_b = "227 Entering Passive Mode (10,0,0,5,203,34)\r\n";
+    const char *retr_a = "RETR small.bin\r\n";
+    const char *retr_b = "RETR big.bin\r\n";
+    const char *reply150_b =
+        "150 Opening BINARY mode data connection for big.bin "
+        "(65536 bytes)\r\n";
+
+    (void)state;
+
+    ctl->observe_packet(&ctl_a, (const uint8_t *)pasv_a,
+                        (uint32_t)strlen(pasv_a));
+    ctl->observe_packet(&ctl_b, (const uint8_t *)pasv_b,
+                        (uint32_t)strlen(pasv_b));
+    ctl->observe_packet(&ctl_a, (const uint8_t *)retr_a,
+                        (uint32_t)strlen(retr_a));
+    ctl->observe_packet(&ctl_b, (const uint8_t *)retr_b,
+                        (uint32_t)strlen(retr_b));
+    /* B's 150 arrives last: it must attach to B's entry only */
+    ctl->observe_packet(&ctl_b, (const uint8_t *)reply150_b,
+                        (uint32_t)strlen(reply150_b));
+
+    assert_int_equal(data->parse_file_response(&data_b,
+                                               (const uint8_t *)"x", 1,
+                                               &info), DPI_SUCCESS);
+    assert_string_equal(info.filename, "big.bin");
+    assert_int_equal(info.expected_size, 65536);
+    assert_true(info.has_expected_size);
+
+    /* A's entry untouched by B's size reply */
+    assert_int_equal(data->parse_file_response(&data_a,
+                                               (const uint8_t *)"x", 1,
+                                               &info), DPI_SUCCESS);
+    assert_string_equal(info.filename, "small.bin");
+    assert_false(info.has_expected_size);
+    assert_int_equal(info.expected_size, 0);
+}
+
+static void test_same_port_different_clients(void **state)
+{
+    const file_protocol_handler_t *ctl = ftp_control_file_handler_get();
+    const file_protocol_handler_t *data = ftp_data_file_handler_get();
+    struct dpi_flow_entry ctl_a = mk_control_flow4(0x0A000006); /* 10.0.0.6 */
+    struct dpi_flow_entry ctl_c = mk_control_flow4(0x0A000007); /* 10.0.0.7 */
+    file_transfer_response_info_t info;
+    /* Both clients announce the same data port (e.g. fixed NAT rule);
+     * 207*256+8 = 53000 */
+    struct dpi_flow_entry data_a = mk_data_flow4(53000, 0x0A000006);
+    struct dpi_flow_entry data_c = mk_data_flow4(53000, 0x0A000007);
+    const char *port_a = "PORT 10,0,0,6,207,8\r\n";    /* 53000 */
+    const char *port_c = "PORT 10,0,0,7,207,8\r\n";
+    const char *retr_a = "RETR mine.bin\r\n";
+    const char *retr_c = "RETR theirs.bin\r\n";
+
+    (void)state;
+
+    ctl->observe_packet(&ctl_a, (const uint8_t *)port_a,
+                        (uint32_t)strlen(port_a));
+    ctl->observe_packet(&ctl_c, (const uint8_t *)port_c,
+                        (uint32_t)strlen(port_c));
+    ctl->observe_packet(&ctl_a, (const uint8_t *)retr_a,
+                        (uint32_t)strlen(retr_a));
+    ctl->observe_packet(&ctl_c, (const uint8_t *)retr_c,
+                        (uint32_t)strlen(retr_c));
+
+    /* Port alone is ambiguous; the owner address disambiguates */
+    assert_int_equal(data->parse_file_response(&data_a,
+                                               (const uint8_t *)"x", 1,
+                                               &info), DPI_SUCCESS);
+    assert_string_equal(info.filename, "mine.bin");
+
+    assert_int_equal(data->parse_file_response(&data_c,
+                                               (const uint8_t *)"x", 1,
+                                               &info), DPI_SUCCESS);
+    assert_string_equal(info.filename, "theirs.bin");
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -172,6 +327,9 @@ int main(void)
         cmocka_unit_test(test_observe_port_stor),
         cmocka_unit_test(test_data_flow_no_pending_entry),
         cmocka_unit_test(test_observe_trailing_line_without_lf),
+        cmocka_unit_test(test_concurrent_controls_no_crosstalk),
+        cmocka_unit_test(test_size_reply_scoped_to_owner),
+        cmocka_unit_test(test_same_port_different_clients),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

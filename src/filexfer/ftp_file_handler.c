@@ -42,10 +42,17 @@
 
 /**
  * @brief One pending FTP transfer correlated by data-channel port
+ *
+ * Each entry is owned by the control connection that announced the
+ * port (its client address); all lookups are scoped to that owner, so
+ * concurrent control connections cannot cross-bind each other's
+ * announcements.
  */
 struct ftp_port_entry {
     bool in_use;
+    bool has_cmd;           /**< RETR/STOR bound (port announced only) */
     uint16_t port;          /**< Data-channel port (host order) */
+    struct dpi_ip_addr owner; /**< Control-connection client address */
     char filename[DPI_MAX_FILENAME_LEN];
     file_direction_t direction;
     uint64_t expected_size;
@@ -54,62 +61,177 @@ struct ftp_port_entry {
 };
 
 /* Control and data handlers share one process-global map. Worker
- * sharding keeps a given flow on one worker; cross-flow correlation
- * between control and data flows is a best-effort v1 (serial transfers
- * per control connection, map slots reused in creation order). */
+ * sharding keeps a given flow on one worker; entries carry the
+ * owning control connection's client address and every lookup is
+ * filtered by it. Residual ambiguity: two concurrent sessions from
+ * the same client address reusing the same data port. */
 static struct ftp_port_entry g_ftp_port_map[FTP_PORT_MAP_ENTRIES];
 static uint32_t g_ftp_port_map_next;
 
 /**
- * @brief Find a free/oldest-expired slot and claim it
+ * @brief Compare flow-key IP addresses (family + bytes)
  */
-static struct ftp_port_entry *ftp_port_map_alloc(time_t now)
+static bool ftp_ip_equal(const struct dpi_ip_addr *a,
+                         const struct dpi_ip_addr *b)
 {
-    struct ftp_port_entry *slot = NULL;
+    if (a->family != b->family) {
+        return false;
+    }
+    if (a->family == DPI_IP_FAMILY_IPV4) {
+        return a->v4 == b->v4;
+    }
+    return memcmp(a->v6, b->v6, sizeof(a->v6)) == 0;
+}
+
+/**
+ * @brief Find a slot for a new announcement on this connection
+ *
+ * Re-announcing the same port on the same connection refreshes the
+ * existing entry; otherwise a free slot, an expired entry, or (full
+ * map) rotation in creation order is used.
+ */
+static struct ftp_port_entry *ftp_port_map_alloc(uint16_t port,
+                                                 const struct dpi_ip_addr *owner,
+                                                 time_t now)
+{
+    struct ftp_port_entry *free_slot = NULL;
+    struct ftp_port_entry *expired = NULL;
     uint32_t i;
 
     for (i = 0; i < FTP_PORT_MAP_ENTRIES; i++) {
         struct ftp_port_entry *e = &g_ftp_port_map[i];
-        if (!e->in_use) {
+        if (e->in_use && e->port == port && ftp_ip_equal(&e->owner, owner)) {
             return e;
         }
-        if (now - e->created > FTP_PORT_ENTRY_TTL) {
-            slot = e;   /* expired: reusable */
+        if (!e->in_use) {
+            free_slot = e;
+        } else if (expired == NULL && now - e->created > FTP_PORT_ENTRY_TTL) {
+            expired = e;
         }
     }
-    if (slot == NULL) {
-        /* Reuse in creation order */
-        slot = &g_ftp_port_map[g_ftp_port_map_next];
-        g_ftp_port_map_next = (g_ftp_port_map_next + 1) % FTP_PORT_MAP_ENTRIES;
+    if (free_slot != NULL) {
+        return free_slot;
     }
-    return slot;
+    if (expired != NULL) {
+        return expired;
+    }
+    /* Reuse in creation order */
+    free_slot = &g_ftp_port_map[g_ftp_port_map_next];
+    g_ftp_port_map_next = (g_ftp_port_map_next + 1) % FTP_PORT_MAP_ENTRIES;
+    return free_slot;
 }
 
 /**
- * @brief Look up a pending entry by any of the flow's ports
+ * @brief Record a data-channel port announcement (placeholder entry)
+ */
+static void ftp_port_map_announce(const struct dpi_flow_entry *flow,
+                                  uint16_t port, time_t now)
+{
+    struct ftp_port_entry *e = ftp_port_map_alloc(port, &flow->key.src_ip,
+                                                  now);
+
+    memset(e, 0, sizeof(*e));
+    e->in_use = true;
+    e->port = port;
+    e->owner = flow->key.src_ip;
+    e->created = now;
+}
+
+/**
+ * @brief Bind the latest unbound announcement of this connection to a
+ *        transfer command
+ *
+ * A missing announcement (its packet was never observed) cannot be
+ * correlated: the command stays unhandled, as before.
+ */
+static void ftp_port_map_bind(const struct dpi_flow_entry *flow,
+                              bool is_retr, const char *filename, time_t now)
+{
+    struct ftp_port_entry *best = NULL;
+    uint32_t i;
+
+    for (i = 0; i < FTP_PORT_MAP_ENTRIES; i++) {
+        struct ftp_port_entry *e = &g_ftp_port_map[i];
+        if (e->in_use && !e->has_cmd &&
+            ftp_ip_equal(&e->owner, &flow->key.src_ip) &&
+            (best == NULL || e->created >= best->created)) {
+            best = e;
+        }
+    }
+    if (best == NULL) {
+        return;
+    }
+
+    best->has_cmd = true;
+    /* Refresh so the following 150 reply picks this entry as the
+     * newest of this connection */
+    best->created = now;
+    dpi_strlcpy(best->filename, filename, sizeof(best->filename));
+    best->direction = is_retr ? FILE_DIR_DOWNLOAD : FILE_DIR_UPLOAD;
+
+    LOG_INFO("FTP transfer pending: %s %s (data port %u)",
+             is_retr ? "RETR" : "STOR", filename, best->port);
+}
+
+/**
+ * @brief Attach the 150 size hint to this connection's newest bound
+ *        entry
+ */
+static void ftp_port_map_attach_size(const struct dpi_flow_entry *flow,
+                                     uint64_t size)
+{
+    struct ftp_port_entry *best = NULL;
+    uint32_t i;
+
+    for (i = 0; i < FTP_PORT_MAP_ENTRIES; i++) {
+        struct ftp_port_entry *e = &g_ftp_port_map[i];
+        if (e->in_use && e->has_cmd &&
+            ftp_ip_equal(&e->owner, &flow->key.src_ip) &&
+            (best == NULL || e->created >= best->created)) {
+            best = e;
+        }
+    }
+    if (best != NULL) {
+        best->expected_size = size;
+        best->has_size = true;
+    }
+}
+
+/**
+ * @brief Look up a bound entry for this data connection
+ *
+ * The entry must carry a transfer command, its data port must be one
+ * of the flow's ports, and the flow's source address must match the
+ * owning control connection's client address.
  */
 static struct ftp_port_entry *ftp_port_map_find(const struct dpi_flow_entry *flow,
                                                 time_t now)
 {
     uint16_t sport = ntohs(flow->key.src_port);
     uint16_t dport = ntohs(flow->key.dst_port);
+    struct ftp_port_entry *best = NULL;
     uint32_t i;
 
     for (i = 0; i < FTP_PORT_MAP_ENTRIES; i++) {
         struct ftp_port_entry *e = &g_ftp_port_map[i];
-        if (e->in_use && e->port == sport && e->port == dport) {
-            /* Never matched by both (same port flow) — impossible here */
+        if (!e->in_use || !e->has_cmd) {
             continue;
         }
-        if (e->in_use && (e->port == sport || e->port == dport)) {
-            if (now - e->created > FTP_PORT_ENTRY_TTL) {
-                e->in_use = false;
-                return NULL;
-            }
-            return e;
+        if (e->port != sport && e->port != dport) {
+            continue;
+        }
+        if (!ftp_ip_equal(&e->owner, &flow->key.src_ip)) {
+            continue;
+        }
+        if (now - e->created > FTP_PORT_ENTRY_TTL) {
+            e->in_use = false;
+            continue;
+        }
+        if (best == NULL || e->created >= best->created) {
+            best = e;
         }
     }
-    return NULL;
+    return best;
 }
 
 /* ============================================================================
@@ -125,17 +247,9 @@ static struct ftp_port_entry *ftp_port_map_find(const struct dpi_flow_entry *flo
 static void ftp_control_observe(const struct dpi_flow_entry *flow,
                                 const uint8_t *payload, uint32_t payload_len)
 {
-    /* Pending port announced by PORT/227, applied to the next
-     * RETR/STOR (both active and passive mode announce the port before
-     * the transfer command on the same control connection) */
-    static uint16_t pending_port;
-    static bool pending_port_valid;
-
     const char *p = (const char *)payload;
     const char *end = p + payload_len;
     time_t now = time(NULL);
-
-    (void)flow;
 
     while (p < end) {
         const char *eol = memchr(p, '\n', (size_t)(end - p));
@@ -167,48 +281,22 @@ static void ftp_control_observe(const struct dpi_flow_entry *flow,
         memcpy(line, p, line_len);
         line[line_len] = '\0';
 
-        /* Data-channel port announcement */
+        /* Data-channel port announcement: placeholder entry owned by
+         * this control connection */
         if (ftp_parse_port(line, line_len, &port) == DPI_SUCCESS ||
             ftp_parse_pasv_reply(line, line_len, &port) == DPI_SUCCESS) {
-            pending_port = port;
-            pending_port_valid = true;
+            ftp_port_map_announce(flow, port, now);
         }
         /* Transfer command: bind the announced port to filename/direction */
         else if (ftp_parse_command(line, line_len, &cmd, filename,
                                    sizeof(filename)) == DPI_SUCCESS &&
-                 pending_port_valid && filename[0] != '\0') {
-            struct ftp_port_entry *e = ftp_port_map_alloc(now);
-
-            memset(e, 0, sizeof(*e));
-            e->in_use = true;
-            e->port = pending_port;
-            dpi_strlcpy(e->filename, filename, sizeof(e->filename));
-            e->direction = (cmd == FTP_CMD_RETR) ? FILE_DIR_DOWNLOAD
-                                                 : FILE_DIR_UPLOAD;
-            e->created = now;
-            pending_port_valid = false;
-
-            LOG_INFO("FTP transfer pending: %s %s (data port %u)",
-                     (cmd == FTP_CMD_RETR) ? "RETR" : "STOR",
-                     filename, pending_port);
+                 filename[0] != '\0') {
+            ftp_port_map_bind(flow, cmd == FTP_CMD_RETR, filename, now);
         }
-        /* Size hint from the 150 reply (applies to the latest entry) */
+        /* Size hint from the 150 reply (this connection's newest bound
+         * entry) */
         else if (ftp_parse_transfer_size(line, line_len, &size) == DPI_SUCCESS) {
-            uint32_t i;
-            time_t newest = 0;
-            struct ftp_port_entry *latest = NULL;
-
-            for (i = 0; i < FTP_PORT_MAP_ENTRIES; i++) {
-                struct ftp_port_entry *e = &g_ftp_port_map[i];
-                if (e->in_use && e->created >= newest) {
-                    newest = e->created;
-                    latest = e;
-                }
-            }
-            if (latest != NULL) {
-                latest->expected_size = size;
-                latest->has_size = true;
-            }
+            ftp_port_map_attach_size(flow, size);
         }
 
         p = (*line_end == '\n') ? line_end + 1 : end;
