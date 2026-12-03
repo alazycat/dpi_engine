@@ -244,6 +244,90 @@ static void test_strerror_unknown_error(void **state)
     assert_string_equal(msg, "Unknown error");
 }
 
+
+/* ============================================================================
+ * Digest Tests (RFC 1321 / FIPS 180-2 vectors)
+ *
+ * These were missing while both implementations were wrong: the MD5
+ * output loop interleaved the state words and SHA-256 mixed byte and bit
+ * length accounting, so every restored-file digest in the pipeline was
+ * garbage for non-empty input.
+ * ============================================================================ */
+
+static void assert_digest(const char *input, size_t len, const char *want_md5,
+                          const char *want_sha256)
+{
+    struct dpi_md5_ctx md5;
+    struct dpi_sha256_ctx sha;
+    uint8_t md5_digest[DPI_MD5_DIGEST_SIZE];
+    uint8_t sha_digest[DPI_SHA256_DIGEST_SIZE];
+    char hex[DPI_SHA256_DIGEST_SIZE * 2 + 1];
+
+    dpi_md5_init(&md5);
+    dpi_md5_update(&md5, input, len);
+    dpi_md5_final(&md5, md5_digest);
+    assert_string_equal(dpi_digest_to_hex(md5_digest, sizeof(md5_digest), hex),
+                        want_md5);
+
+    dpi_sha256_init(&sha);
+    dpi_sha256_update(&sha, input, len);
+    dpi_sha256_final(&sha, sha_digest);
+    assert_string_equal(dpi_digest_to_hex(sha_digest, sizeof(sha_digest), hex),
+                        want_sha256);
+}
+
+static void test_digest_empty(void **state)
+{
+    (void)state;
+
+    assert_digest("", 0, "d41d8cd98f00b204e9800998ecf8427e",
+                  "e3b0c44298fc1c149afbf4c8996fb924"
+                  "27ae41e4649b934ca495991b7852b855");
+}
+
+static void test_digest_abc(void **state)
+{
+    (void)state;
+
+    assert_digest("abc", 3, "900150983cd24fb0d6963f7d28e17f72",
+                  "ba7816bf8f01cfea414140de5dae2223"
+                  "b00361a396177a9cb410ff61f20015ad");
+}
+
+static void test_digest_rfc1321_vector(void **state)
+{
+    static const char input[] = "1234567890123456789012345678901234567890"
+                                "1234567890123456789012345678901234567890";
+    (void)state;
+
+    assert_digest(input, strlen(input),
+                  "57edf4a22be3c955ac49da2e2107b67a",
+                  "f371bc4a311f2b009eef952dd83ca80e"
+                  "2b60026c8e935592d0f9c308453c813e");
+}
+
+static void test_digest_streaming_matches_one_shot(void **state)
+{
+    static const char input[] = "The quick brown fox jumps over the lazy dog";
+    struct dpi_md5_ctx md5;
+    uint8_t whole[DPI_MD5_DIGEST_SIZE];
+    uint8_t chunked[DPI_MD5_DIGEST_SIZE];
+    size_t i;
+
+    (void)state;
+
+    dpi_md5(input, strlen(input), whole);
+
+    /* One byte at a time exercises the update() buffer boundaries */
+    dpi_md5_init(&md5);
+    for (i = 0; i < strlen(input); i++) {
+        dpi_md5_update(&md5, input + i, 1);
+    }
+    dpi_md5_final(&md5, chunked);
+
+    assert_memory_equal(whole, chunked, sizeof(whole));
+}
+
 /* ============================================================================
  * Main
  * ============================================================================ */
@@ -252,6 +336,11 @@ int main(void)
 {
     const struct CMUnitTest tests[] = {
         /* dpi_strlcpy tests */
+        /* digest vectors */
+        cmocka_unit_test(test_digest_empty),
+        cmocka_unit_test(test_digest_abc),
+        cmocka_unit_test(test_digest_rfc1321_vector),
+        cmocka_unit_test(test_digest_streaming_matches_one_shot),
         cmocka_unit_test_setup_teardown(test_strlcpy_normal, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_strlcpy_truncate, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_strlcpy_null_dest, test_setup, test_teardown),

@@ -681,13 +681,14 @@ static uint64_t siphash24(const uint8_t *in, size_t inlen, uint64_t k0, uint64_t
     }
 
     b = ((uint64_t)inlen) << 56;
+    /* SipHash tail: intentional fallthrough (reference implementation) */
     switch (inlen & 7) {
-    case 7: b |= ((uint64_t)in[6]) << 48;
-    case 6: b |= ((uint64_t)in[5]) << 40;
-    case 5: b |= ((uint64_t)in[4]) << 32;
-    case 4: b |= ((uint64_t)in[3]) << 24;
-    case 3: b |= ((uint64_t)in[2]) << 16;
-    case 2: b |= ((uint64_t)in[1]) << 8;
+    case 7: b |= ((uint64_t)in[6]) << 48; /* fall through */
+    case 6: b |= ((uint64_t)in[5]) << 40; /* fall through */
+    case 5: b |= ((uint64_t)in[4]) << 32; /* fall through */
+    case 4: b |= ((uint64_t)in[3]) << 24; /* fall through */
+    case 3: b |= ((uint64_t)in[2]) << 16; /* fall through */
+    case 2: b |= ((uint64_t)in[1]) << 8;  /* fall through */
     case 1: b |= ((uint64_t)in[0]); break;
     case 0: break;
     }
@@ -955,12 +956,12 @@ void dpi_md5_final(struct dpi_md5_ctx *ctx, uint8_t digest[DPI_MD5_DIGEST_SIZE])
     /* Append length */
     dpi_md5_update(ctx, bits, 8);
 
-    /* Output digest */
+    /* Output digest: little-endian bytes of state[0..3], in order */
     for (i = 0; i < 4; i++) {
-        digest[i] = (uint8_t)(ctx->state[i] & 0xFF);
-        digest[i + 4] = (uint8_t)((ctx->state[i] >> 8) & 0xFF);
-        digest[i + 8] = (uint8_t)((ctx->state[i] >> 16) & 0xFF);
-        digest[i + 12] = (uint8_t)((ctx->state[i] >> 24) & 0xFF);
+        digest[i * 4] = (uint8_t)(ctx->state[i] & 0xFF);
+        digest[i * 4 + 1] = (uint8_t)((ctx->state[i] >> 8) & 0xFF);
+        digest[i * 4 + 2] = (uint8_t)((ctx->state[i] >> 16) & 0xFF);
+        digest[i * 4 + 3] = (uint8_t)((ctx->state[i] >> 24) & 0xFF);
     }
 
     /* Clear sensitive data */
@@ -1078,9 +1079,13 @@ void dpi_sha256_final(struct dpi_sha256_ctx *ctx, uint8_t digest[DPI_SHA256_DIGE
     size_t index, pad_len;
     uint32_t i;
 
-    /* Save bits count */
-    for (i = 0; i < 8; i++) {
-        bits[i] = (uint8_t)(ctx->count >> (56 - i * 8));
+    /* Save bits count (ctx->count tracks bytes, FIPS 180-2 length is bits) */
+    {
+        uint64_t bit_len = ctx->count << 3;
+
+        for (i = 0; i < 8; i++) {
+            bits[i] = (uint8_t)(bit_len >> (56 - i * 8));
+        }
     }
 
     /* Pad to 56 mod 64 */
