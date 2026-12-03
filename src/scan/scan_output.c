@@ -416,3 +416,82 @@ void scan_output_timeout_event(uint64_t file_id, const char *reason,
 
     write_line(line);
 }
+
+/* ============================================================================
+ * Sandbox (L4) Events
+ * ============================================================================ */
+
+void scan_output_verdict_event(const struct scan_sandbox_result *result)
+{
+    char ts[32];
+    char corr[SCAN_SANDBOX_CORR_LEN * 2];
+    char label[SCAN_REASON_LEN * 2];
+    char line[1024];
+    int n;
+
+    if (result == NULL || !g_enabled) {
+        return;
+    }
+
+    append_timestamp(ts, sizeof(ts));
+    dpi_json_escape(result->correlation_id, corr, sizeof(corr));
+    dpi_json_escape(result->label, label, sizeof(label));
+
+    n = snprintf(line, sizeof(line),
+                 "{\"ts\":\"%s\",\"event\":\"verdict\",\"file_id\":%lu,"
+                 "\"sha256\":\"%s\",\"sandbox\":\"%s\",\"verdict\":\"%s\"",
+                 ts, (unsigned long)result->file_id, result->sha256, corr,
+                 verdict_name(result->verdict));
+    if (n < 0 || (size_t)n >= sizeof(line)) {
+        return;
+    }
+
+    if (result->sub_id != SCAN_SUB_ID_ROOT) {
+        n += snprintf(line + n, sizeof(line) - (size_t)n,
+                      ",\"sub_id\":%u", result->sub_id);
+        if (n < 0 || (size_t)n >= sizeof(line)) {
+            return;
+        }
+    }
+    if (label[0] != '\0') {
+        n += snprintf(line + n, sizeof(line) - (size_t)n,
+                      ",\"label\":\"%s\"", label);
+        if (n < 0 || (size_t)n >= sizeof(line)) {
+            return;
+        }
+    }
+
+    n += snprintf(line + n, sizeof(line) - (size_t)n,
+                  ",\"reason\":\"sandbox\"}\n");
+    if (n < 0 || (size_t)n >= sizeof(line)) {
+        return;
+    }
+
+    write_line(line);
+}
+
+void scan_output_sandbox_error_event(const struct scan_sandbox_result *result)
+{
+    char ts[32];
+    char line[512];
+    const char *event;
+    int n;
+
+    if (result == NULL || !g_enabled) {
+        return;
+    }
+
+    event = (result->kind == SANDBOX_RESULT_TIMEOUT) ? "sandbox_timeout"
+                                                     : "sandbox_unreachable";
+
+    append_timestamp(ts, sizeof(ts));
+    n = snprintf(line, sizeof(line),
+                 "{\"ts\":\"%s\",\"event\":\"%s\",\"file_id\":%lu,"
+                 "\"sha256\":\"%s\"}\n",
+                 ts, event, (unsigned long)result->file_id, result->sha256);
+    if (n < 0 || (size_t)n >= sizeof(line)) {
+        return;
+    }
+
+    write_line(line);
+}

@@ -30,6 +30,7 @@
 #include "scan/scan_repute.h"
 #include "scan/scan_l0.h"
 #include "scan/scan_dlp.h"
+#include "scan/scan_sandbox.h"
 #include "scan/scan_unpack.h"
 #include "scan/scan_yara.h"
 #include "scan/scan_output.h"
@@ -90,6 +91,8 @@ static struct {
     char unpack_temp_dir[256];
     char dlp_rules[128];
     char dlp_keywords[256];
+    char sandbox_url[256];
+    char sandbox_api_key[128];
     char log_path[256];
     log_level_t log_level;
     bool enabled;
@@ -103,6 +106,13 @@ static struct {
     uint32_t unpack_max_ratio;
     uint32_t dlp_max_bytes;
     uint32_t dlp_max_hits;
+    uint32_t sandbox_queue_depth;
+    uint32_t sandbox_timeout_ms;
+    uint32_t sandbox_verdict_timeout_ms;
+    uint32_t sandbox_poll_ms;
+    uint32_t sandbox_retries;
+    uint32_t sandbox_cache_entries;
+    uint32_t sandbox_cache_ttl_s;
     uint32_t magic_sample_kb;
     uint32_t scan_timeout_ms;
     uint32_t max_queue_depth;
@@ -113,6 +123,7 @@ static struct {
     bool unpack_flag_encrypted;
     bool dlp_enabled;
     bool dlp_flag;
+    bool sandbox_upload_files;
     bool verbose;
     bool quiet;
 } g_app_config = {
@@ -127,6 +138,8 @@ static struct {
     .unpack_temp_dir = "",
     .dlp_rules = "",
     .dlp_keywords = "",
+    .sandbox_url = "",
+    .sandbox_api_key = "",
     .log_path = "",
     .log_level = LOG_LEVEL_INFO,
     .enabled = true,
@@ -143,6 +156,14 @@ static struct {
     .dlp_max_hits = 64,
     .dlp_enabled = true,
     .dlp_flag = true,
+    .sandbox_upload_files = true,
+    .sandbox_queue_depth = 256,
+    .sandbox_timeout_ms = 5000,
+    .sandbox_verdict_timeout_ms = 60000,
+    .sandbox_poll_ms = 2000,
+    .sandbox_retries = 2,
+    .sandbox_cache_entries = 4096,
+    .sandbox_cache_ttl_s = 3600,
     .unpack_enabled = true,
     .unpack_flag_encrypted = true,
     .magic_sample_kb = FS_DEFAULT_MAGIC_KB,
@@ -462,6 +483,58 @@ static int load_config(void)
                                    g_app_config.dlp_max_hits);
         if (uint_val >= 1 && uint_val <= 100000) {
             g_app_config.dlp_max_hits = uint_val;
+        }
+
+        /* L4 external sandbox (design docs/FILE_SCAN_L4_SANDBOX_DESIGN.md) */
+        str_val = config_get_string("file_scan", "sandbox_url", NULL);
+        if (str_val != NULL) {
+            dpi_strlcpy(g_app_config.sandbox_url, str_val,
+                        sizeof(g_app_config.sandbox_url));
+        }
+        str_val = config_get_string("file_scan", "sandbox_api_key", NULL);
+        if (str_val != NULL) {
+            dpi_strlcpy(g_app_config.sandbox_api_key, str_val,
+                        sizeof(g_app_config.sandbox_api_key));
+        }
+
+        g_app_config.sandbox_upload_files =
+            config_get_bool("file_scan", "sandbox_upload_files",
+                            g_app_config.sandbox_upload_files);
+
+        uint_val = config_get_uint("file_scan", "sandbox_queue_depth",
+                                   g_app_config.sandbox_queue_depth);
+        if (uint_val >= 1 && uint_val <= 16384) {
+            g_app_config.sandbox_queue_depth = uint_val;
+        }
+        uint_val = config_get_uint("file_scan", "sandbox_timeout_ms",
+                                   g_app_config.sandbox_timeout_ms);
+        if (uint_val >= 100 && uint_val <= 300000) {
+            g_app_config.sandbox_timeout_ms = uint_val;
+        }
+        uint_val = config_get_uint("file_scan", "sandbox_verdict_timeout_ms",
+                                   g_app_config.sandbox_verdict_timeout_ms);
+        if (uint_val >= 1000 && uint_val <= 3600000) {
+            g_app_config.sandbox_verdict_timeout_ms = uint_val;
+        }
+        uint_val = config_get_uint("file_scan", "sandbox_poll_ms",
+                                   g_app_config.sandbox_poll_ms);
+        if (uint_val >= 100 && uint_val <= 600000) {
+            g_app_config.sandbox_poll_ms = uint_val;
+        }
+        uint_val = config_get_uint("file_scan", "sandbox_retries",
+                                   g_app_config.sandbox_retries);
+        if (uint_val <= 10) {
+            g_app_config.sandbox_retries = uint_val;
+        }
+        uint_val = config_get_uint("file_scan", "sandbox_cache_entries",
+                                   g_app_config.sandbox_cache_entries);
+        if (uint_val >= 16 && uint_val <= 1048576) {
+            g_app_config.sandbox_cache_entries = uint_val;
+        }
+        uint_val = config_get_uint("file_scan", "sandbox_cache_ttl_s",
+                                   g_app_config.sandbox_cache_ttl_s);
+        if (uint_val >= 1 && uint_val <= 604800) {
+            g_app_config.sandbox_cache_ttl_s = uint_val;
         }
     }
 
@@ -796,6 +869,25 @@ static void output_stats(void)
     /* Result channel health: degraded = write failures disabled it and
      * results are being dropped until restart (design §8) */
     {
+        struct scan_sandbox_stats ss;
+
+        scan_sandbox_get_stats(&ss);
+        LOG_INFO("  Sandbox:            %llu submitted, %llu verdicts, "
+                 "%llu inflight", (unsigned long long)ss.submitted,
+                 (unsigned long long)ss.verdicts,
+                 (unsigned long long)ss.inflight);
+        LOG_INFO("  Sandbox outcomes:   %llu bad, %llu suspicious, %llu clean,"
+                 " %llu dropped, %llu unreachable, %llu timeouts, %llu cache "
+                 "hits",
+                 (unsigned long long)ss.verdict_malicious,
+                 (unsigned long long)ss.verdict_suspicious,
+                 (unsigned long long)ss.verdict_clean,
+                 (unsigned long long)ss.dropped,
+                 (unsigned long long)ss.unreachable,
+                 (unsigned long long)ss.timeouts,
+                 (unsigned long long)ss.cache_hits);
+    }
+    {
         struct scan_dlp_stats ds;
 
         scan_dlp_get_stats(&ds);
@@ -823,6 +915,7 @@ int main(int argc, char **argv)
     struct scan_l0_config l0_cfg;
     log_config_t log_config;
     char state_file[512];
+    struct scan_sandbox_result sb_result;
     time_t last_stats_time;
     int ret;
 
@@ -1044,6 +1137,46 @@ int main(int argc, char **argv)
         }
     }
 
+    /* L4 submits samples out of band; results arrive as event=verdict */
+    if (g_app_config.sandbox_url[0] != '\0') {
+        struct scan_sandbox_config sb_cfg;
+
+        memset(&sb_cfg, 0, sizeof(sb_cfg));
+        sb_cfg.base_url = g_app_config.sandbox_url;
+        sb_cfg.api_key = (g_app_config.sandbox_api_key[0] != '\0')
+                             ? g_app_config.sandbox_api_key
+                             : NULL;
+        sb_cfg.queue_depth = g_app_config.sandbox_queue_depth;
+        sb_cfg.timeout_ms = g_app_config.sandbox_timeout_ms;
+        sb_cfg.verdict_timeout_ms = g_app_config.sandbox_verdict_timeout_ms;
+        sb_cfg.poll_ms = g_app_config.sandbox_poll_ms;
+        sb_cfg.retries = g_app_config.sandbox_retries;
+        sb_cfg.cache_entries = g_app_config.sandbox_cache_entries;
+        sb_cfg.cache_ttl_s = g_app_config.sandbox_cache_ttl_s;
+        sb_cfg.upload_files = g_app_config.sandbox_upload_files;
+
+        ret = scan_sandbox_init(&sb_cfg);
+        if (ret != DPI_SUCCESS) {
+            LOG_WARN("L4 sandbox stage disabled: %s", dpi_strerror(ret));
+        } else if (!scan_sandbox_enabled()) {
+            LOG_INFO("L4 sandbox not configured");
+        } else {
+            ret = scan_stage_register("l4", scan_sandbox_run);
+            if (ret < 0) {
+                LOG_ERROR("Failed to register L4 stage: %s",
+                          dpi_strerror(ret));
+                scan_sandbox_cleanup();
+                scan_dlp_cleanup();
+                scan_unpack_cleanup();
+                scan_yara_cleanup();
+                scan_repute_cleanup();
+                config_cleanup();
+                return 1;
+            }
+            LOG_INFO("L4 sandbox stage registered");
+        }
+    }
+
     ret = scan_output_init(g_app_config.output_dir,
                            g_app_config.output_rotate_mb);
     if (ret != DPI_SUCCESS) {
@@ -1104,6 +1237,16 @@ int main(int argc, char **argv)
             scan_unpack_release(&item_buf);
         }
 
+        /* Delayed sandbox results are written here, from the main thread
+         * only (design §2 D3) */
+        while (scan_sandbox_poll(&sb_result)) {
+            if (sb_result.kind == SANDBOX_RESULT_VERDICT) {
+                scan_output_verdict_event(&sb_result);
+            } else {
+                scan_output_sandbox_error_event(&sb_result);
+            }
+        }
+
         /* Keep results observable during idle rounds */
         scan_output_flush();
 
@@ -1155,6 +1298,7 @@ int main(int argc, char **argv)
     scan_output_cleanup();
     scan_yara_cleanup();
     scan_dlp_cleanup();
+    scan_sandbox_cleanup();
     scan_repute_cleanup();
     config_cleanup();
     log_cleanup();

@@ -10,7 +10,7 @@ dpdk_deps = [dpdk_dep]
 dpi_deps = [ndpi_dep, yara_dep]
 # Scan stack only (L2 unpacking); kept separate so the DPDK entrypoints do
 # not have to link an archive library they never call
-scan_deps = [archive_dep]
+scan_deps = [archive_dep, curl_dep]
 
 # Module source lists
 subdir('common')

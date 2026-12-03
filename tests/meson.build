@@ -24,6 +24,7 @@ simple_test_sources = [
   'unit/test_scan_output.c',
   'unit/test_scan_unpack.c',
   'unit/test_scan_dlp.c',
+  'unit/test_scan_sandbox.c',
   'unit/test_ipv6_parse.c',
   'unit/test_ipv6_hash.c',
   'unit/test_metadata_output.c',

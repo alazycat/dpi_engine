@@ -6,7 +6,7 @@
 |------|------|
 | 版本 | 1.11 |
 | 日期 | 2026-12-02 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节）；阶段 15「L4 外置沙箱」✅（1.17 节） |
 
 ---
 
@@ -412,6 +412,34 @@ part_file=1`（请求+multipart 生效）；`scan_l0` 输出
 验证：WSL 普通构建 **42/42** 测试组、零警告；ASan 下 `test_scan_dlp`
 24/24、`test_scan_output` 21/21、`test_scan_unpack` 23/23 全绿；集成
 测试 32/32。
+
+---
+
+### 1.17 阶段 15「L4 外置沙箱」完成记录（2026-12-04）
+
+设计：`docs/FILE_SCAN_L4_SANDBOX_DESIGN.md`。检测链补齐最后一层，且
+**是异步的**：提交/轮询在独立线程，结果以 `event=verdict` 延迟回灌。
+
+| 内容 | 说明 |
+|------|------|
+| `src/scan/scan_sandbox.{c,h}` | libcurl（新增硬依赖 `curl_dep`）提交 `POST /submit`（multipart：`file`+`sha256`+`size`，可配 `X-Api-Key`）→ 拿 `correlation_id` → 轮询 `GET /result/<id>`（202/404 视为排队中）→ 结果入队 |
+| 线程模型 | 1 worker + 两个有界队列（提交 256、结果 256）+ mutex/cond；主线程只入队、poll 结果并写事件，`scan_output` 保持单线程语义；队列满**丢弃不阻塞**，本地检测永不因沙箱停顿 |
+| 去重 | sha256 去重表（FNV-1a open addressing，容量取 2 的幂，TTL 1h）：at-least-once 重扫与多层投递只提交一次；无 sha256 的样本跳过并计数 |
+| 失败语义 | 每次 HTTP 操作重试 `sandbox_retries`(2)；仍失败 → `event=sandbox_unreachable`；整任务超 `sandbox_verdict_timeout_ms`(60s) → `event=sandbox_timeout`；进程退出 join worker，在途任务计 `inflight_dropped` |
+| 不改变父 verdict | 提交本身不写 reason、不改 verdict（设计 D8），避免「因为提交了所以可疑」的假信号；结论只由延迟 `event=verdict` 携带 |
+| 接线 | 未配置 `sandbox_url` 时 stage 不注册（行为与之前完全一致）；`scan_output` 增 `scan_output_verdict_event` / `scan_output_sandbox_error_event`；主循环每轮 drain 结果；统计增两行；退出时先 join worker 再关输出 |
+| 测试 | `test_scan_sandbox`（8 例，无网络）：未配置 idle、NULL 安全、sha256 去重（三次入队一次提交 + `cache_hits=2`）、无 hash 跳过、队列满丢弃、不可达产生 `unreachable` 结果且调用方 verdict 不变、cleanup 能在有在途任务时 join、幂等 |
+| 集成 | `test_file_scan_sandbox.sh`（8 项）：python3 假沙箱（先 202 后 `{"verdict":"malicious","label":"fake_emotet"}`）→ 断言 `event=verdict` 的 `sandbox`/`verdict`/`label`/`sha256`/`reason`、父 `event=scan` 仍为 `clean` 未被回填、无 `sandbox_unreachable` |
+
+验证：WSL 普通构建 **43/43** 测试组；ASan 下 `test_scan_sandbox` 8/8；
+沙箱集成 8/8。
+
+**顺带发现（需单独立项）**：一次 `ninja -t clean` 后全量重编暴露 **~19 条
+既有警告**（此前「零警告」是增量構建的结论，并不成立）。其中两条不是
+风格问题：`src/ipc/ipc_ring.c:158/228/294` 的 `-Wdangling-pointer`
+（取复合字面量地址）、`src/dpi/dpi_flow_shard.c:54-55` 的
+`-Waddress-of-packed-member`（潜在非对齐访问）。其余为未使用变量 /
+`strncpy` 截断 / `snprintf` 截断。建议作为「零警告门禁修复」单独一轮。
 
 ---
 

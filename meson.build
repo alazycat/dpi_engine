@@ -34,6 +34,9 @@ ndpi_dep = dependency('libndpi', required: true, method: 'pkg-config')
 # YARA rules engine (L1 detection stage, scan/scan_yara.c)
 yara_dep = dependency('yara', required: true, method: 'pkg-config')
 
+# libcurl (L4 external sandbox stage, scan/scan_sandbox.c)
+curl_dep = dependency('libcurl', required: true, method: 'pkg-config')
+
 # libarchive (L2 recursive unpacking stage, scan/scan_unpack.c)
 archive_dep = dependency('libarchive', version: '>=3.6', required: true,
                          method: 'pkg-config')
@@ -74,6 +77,7 @@ summary({
   'nDPI': ndpi_dep.found(),
   'YARA': yara_dep.found(),
   'libarchive': archive_dep.found(),
+  'libcurl': curl_dep.found(),
   'Tests': get_option('enable_tests'),
   'Debug': get_option('enable_debug'),
 }, section: 'Configuration')

@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "scan.h"
+#include "scan_sandbox.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -98,6 +99,15 @@ void scan_output_error_event(uint64_t file_id, const char *reason,
  */
 void scan_output_timeout_event(uint64_t file_id, const char *reason,
                                const struct scan_file_result *result);
+
+/** @brief Record a delayed sandbox verdict (event=verdict, design §4) */
+void scan_output_verdict_event(const struct scan_sandbox_result *result);
+
+/**
+ * @brief Record a sandbox submission failure
+ * @param kind SANDBOX_RESULT_UNREACHABLE or SANDBOX_RESULT_TIMEOUT
+ */
+void scan_output_sandbox_error_event(const struct scan_sandbox_result *result);
 
 #ifdef __cplusplus
 }
