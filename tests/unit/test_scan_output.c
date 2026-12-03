@@ -101,6 +101,24 @@ static long count_lines(const char *path)
     return count;
 }
 
+/* Whether any file matching scan_result_*<suffix> exists in the dir */
+static bool pattern_exists(const char *suffix)
+{
+    char pattern[512];
+    char result[512];
+    FILE *fp;
+    bool found;
+
+    snprintf(pattern, sizeof(pattern),
+             "ls %s/scan_result_*%s 2>/dev/null | head -1", g_test_dir,
+             suffix);
+    fp = popen(pattern, "r");
+    assert_non_null(fp);
+    found = fgets(result, sizeof(result), fp) != NULL;
+    pclose(fp);
+    return found;
+}
+
 /* Standard scan event inputs */
 static struct scan_file_ctx make_ctx(uint64_t file_id, const char *path)
 {
@@ -396,6 +414,186 @@ static void test_reinit_after_cleanup(void **state)
     assert_null(strstr(content, "\"file_id\":1"));
 }
 
+static void test_get_path_invalid_args(void **state)
+{
+    char path[512];
+
+    (void)state;
+
+    assert_int_equal(scan_output_init(g_test_dir, 0), DPI_SUCCESS);
+    assert_true(scan_output_enabled());
+
+    /* Invalid buffers are rejected even when enabled */
+    assert_false(scan_output_get_path(NULL, sizeof(path)));
+    assert_false(scan_output_get_path(path, 0));
+
+    assert_true(scan_output_get_path(path, sizeof(path)));
+}
+
+static void test_scan_event_null_args_noop(void **state)
+{
+    struct scan_file_ctx ctx = make_ctx(1, "/tmp/x.bin");
+    struct scan_file_result result = make_result(SCAN_VERDICT_CLEAN);
+
+    (void)state;
+
+    /* Either argument NULL: no crash, no partial output */
+    assert_int_equal(scan_output_init(g_test_dir, 0), DPI_SUCCESS);
+    scan_output_scan_event(NULL, &result);
+    scan_output_scan_event(&ctx, NULL);
+    scan_output_flush();
+}
+
+static void test_multiple_reasons_order(void **state)
+{
+    char path[512];
+    char content[1024];
+    struct scan_file_ctx ctx;
+    struct scan_file_result result;
+
+    (void)state;
+
+    assert_int_equal(scan_output_init(g_test_dir, 0), DPI_SUCCESS);
+
+    ctx = make_ctx(5, "/tmp/multi.bin");
+    result = make_result(SCAN_VERDICT_SUSPICIOUS);
+    result.magic_name[0] = '\0';
+    scan_result_add_reason(&result, "type_mismatch");
+    scan_result_add_reason(&result, "ext_mismatch");
+    scan_result_add_reason(&result, "high_entropy");
+    scan_output_scan_event(&ctx, &result);
+    scan_output_flush();
+
+    assert_true(scan_output_get_path(path, sizeof(path)));
+    read_file(path, content, sizeof(content));
+    assert_non_null(strstr(content,
+        "\"reasons\":[\"type_mismatch\",\"ext_mismatch\",\"high_entropy\"]"));
+}
+
+static void test_malicious_empty_label_omits_field(void **state)
+{
+    char path[512];
+    char content[1024];
+    struct scan_file_ctx ctx;
+    struct scan_file_result result;
+
+    (void)state;
+
+    assert_int_equal(scan_output_init(g_test_dir, 0), DPI_SUCCESS);
+
+    /* Malicious verdict without a TI label (list hit found by digest
+     * but the list line carried no label): field omitted */
+    ctx = make_ctx(11, "/tmp/no_label.bin");
+    result = make_result(SCAN_VERDICT_MALICIOUS);
+    result.ti_label[0] = '\0';
+    scan_output_scan_event(&ctx, &result);
+    scan_output_flush();
+
+    assert_true(scan_output_get_path(path, sizeof(path)));
+    read_file(path, content, sizeof(content));
+    assert_non_null(strstr(content, "\"verdict\":\"malicious\""));
+    assert_null(strstr(content, "ti_label"));
+}
+
+static void test_null_reason_defaults(void **state)
+{
+    char path[512];
+    char content[1024];
+
+    (void)state;
+
+    assert_int_equal(scan_output_init(g_test_dir, 0), DPI_SUCCESS);
+
+    scan_output_error_event(20, NULL, 1);
+    scan_output_timeout_event(21, NULL);
+    scan_output_flush();
+
+    assert_true(scan_output_get_path(path, sizeof(path)));
+    read_file(path, content, sizeof(content));
+    assert_non_null(strstr(content, "\"event\":\"scan_error\","
+                              "\"file_id\":20,\"reason\":\"unknown\""));
+    assert_non_null(strstr(content, "\"event\":\"scan_timeout\","
+                              "\"file_id\":21,"
+                              "\"reason\":\"budget_exceeded\""));
+}
+
+static void test_no_rotation_when_disabled(void **state)
+{
+    long i;
+
+    (void)state;
+
+    /* rotate_mb = 0: no size rotation. Write ~1.5 MB (past the 1 MB
+     * threshold a rotation would trigger on) into the single file */
+    assert_int_equal(scan_output_init(g_test_dir, 0), DPI_SUCCESS);
+
+    for (i = 0; i < 15000; i++) {
+        scan_output_error_event((uint64_t)i, "enoent", 1);
+    }
+    scan_output_flush();
+
+    assert_false(pattern_exists(".r1.jsonl"));
+}
+
+static void test_multi_rotation_seq2(void **state)
+{
+    char rot1[512];
+    char rot2[512];
+    long i;
+
+    (void)state;
+
+    /* 2.8 MB of events against a 1 MB threshold: two rotations */
+    assert_int_equal(scan_output_init(g_test_dir, 1), DPI_SUCCESS);
+
+    for (i = 0; i < 28000; i++) {
+        scan_output_error_event((uint64_t)i, "enoent", 1);
+    }
+    scan_output_flush();
+
+    find_output(rot1, sizeof(rot1), ".r1.jsonl");
+    find_output(rot2, sizeof(rot2), ".r2.jsonl");
+    assert_non_null(strstr(rot1, ".r1.jsonl"));
+    assert_non_null(strstr(rot2, ".r2.jsonl"));
+    assert_true(count_lines(rot1) > 0);
+    assert_true(count_lines(rot2) > 0);
+}
+
+static void test_rotate_open_failure_disables(void **state)
+{
+    char path[512];
+    char base[512];
+    char blocked[600];
+    size_t base_len;
+    long i;
+
+    (void)state;
+
+    /* Occupy the .r1 rotate target with a directory: fopen("w") on a
+     * directory fails at rotation time and the channel degrades to
+     * disabled (warn-once, detection keeps running) */
+    assert_int_equal(scan_output_init(g_test_dir, 1), DPI_SUCCESS);
+    assert_true(scan_output_get_path(path, sizeof(path)));
+
+    /* Derive the rotate target from the live path: strip .jsonl */
+    base_len = strlen(path) - strlen(".jsonl");
+    assert_true(base_len < sizeof(base));
+    memcpy(base, path, base_len);
+    base[base_len] = '\0';
+    snprintf(blocked, sizeof(blocked), "%s.r1.jsonl", base);
+    assert_return_code(mkdir(blocked, 0755), 0);
+
+    for (i = 0; i < 12000; i++) {
+        scan_output_error_event((uint64_t)i, "enoent", 1);
+    }
+
+    /* Rotation failed: channel disabled, further events are no-ops */
+    assert_false(scan_output_enabled());
+    scan_output_error_event(999, "enoent", 1);
+    scan_output_flush();
+    assert_false(scan_output_get_path(path, sizeof(path)));
+}
+
 /* ============================================================================
  * Test Group
  * ============================================================================ */
@@ -413,6 +611,14 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_scan_error_and_timeout_events, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_size_rotation, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_reinit_after_cleanup, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_get_path_invalid_args, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_scan_event_null_args_noop, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_multiple_reasons_order, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_malicious_empty_label_omits_field, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_null_reason_defaults, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_no_rotation_when_disabled, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_multi_rotation_seq2, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_rotate_open_failure_disables, dir_setup, dir_teardown),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

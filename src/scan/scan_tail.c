@@ -173,6 +173,43 @@ static bool load_state(struct scan_tail *tail, char *name_buf,
     return true;
 }
 
+/**
+ * @brief Find the lexicographically smallest restore JSONL strictly
+ *        greater than cur (design §4.2: intermediate files are consumed
+ *        in order, never skipped)
+ * @return DPI_SUCCESS, -DPI_ENOENT when cur is already the newest
+ */
+static int find_next(const char *input_dir, const char *cur,
+                     char *out, size_t out_size)
+{
+    DIR *dir;
+    struct dirent *ent;
+    int ret = -DPI_ENOENT;
+
+    dir = opendir(input_dir);
+    if (dir == NULL) {
+        return (errno == ENOENT) ? -DPI_ENOENT : -DPI_EIO;
+    }
+
+    out[0] = '\0';
+    while ((ent = readdir(dir)) != NULL) {
+        if (!is_restore_jsonl(ent->d_name)) {
+            continue;
+        }
+        if (strcmp(ent->d_name, cur) <= 0) {
+            continue;
+        }
+        /* Timestamped names sort lexicographically in chronological order */
+        if (out[0] == '\0' || strcmp(ent->d_name, out) < 0) {
+            snprintf(out, out_size, "%s", ent->d_name);
+            ret = DPI_SUCCESS;
+        }
+    }
+
+    closedir(dir);
+    return ret;
+}
+
 static int open_current(struct scan_tail *tail)
 {
     char path[SCAN_TAIL_DIR_LEN + SCAN_TAIL_NAME_LEN];
@@ -289,11 +326,11 @@ static bool post_eof_checks(struct scan_tail *tail, bool hit_eof)
         return true;
     }
 
-    ret = find_newest(tail->input_dir, newest, sizeof(newest));
-    if (hit_eof && ret == DPI_SUCCESS &&
-        strcmp(newest, tail->cur_name) > 0) {
-        /* A newer timestamped JSONL appeared: the writer restarted, the
-         * current file is closed for good */
+    ret = find_next(tail->input_dir, tail->cur_name, newest, sizeof(newest));
+    if (hit_eof && ret == DPI_SUCCESS) {
+        /* A newer timestamped JSONL exists: walk to the next one.
+         * Intermediate files are consumed in order (design §4.2), so a
+         * tail that fell behind never silently drops a whole file */
         LOG_INFO("Scan tail: rotating %s -> %s", tail->cur_name, newest);
         close_current(tail);
         snprintf(tail->cur_name, sizeof(tail->cur_name), "%s", newest);
@@ -358,13 +395,15 @@ void scan_tail_destroy(scan_tail_t *tail)
 
 int scan_tail_poll(scan_tail_t *tail)
 {
-    uint64_t consumed_start = tail->lines_total;
+    uint64_t consumed_start;
     ssize_t n;
     int round;
 
     if (tail == NULL) {
         return -DPI_EINVAL;
     }
+
+    consumed_start = tail->lines_total;
 
     if (ensure_open(tail) != DPI_SUCCESS) {
         return -DPI_EIO;

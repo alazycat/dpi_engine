@@ -107,6 +107,7 @@ static void read_file(const char *path, char *buf, size_t size)
 /* Names sort lexicographically like real timestamped files */
 static const char *name_a = "file_restore_20261201_000001.jsonl";
 static const char *name_b = "file_restore_20261201_000002.jsonl";
+static const char *name_c = "file_restore_20261201_000003.jsonl";
 
 static int capture_cb(void *user, const char *line, size_t len)
 {
@@ -460,7 +461,7 @@ static void test_state_tmp_cleanup(void **state)
 {
     scan_tail_t *tail;
     char path[512];
-    char tmp[512];
+    char tmp[600];
     char content[512];
     struct stat st;
 
@@ -485,6 +486,262 @@ static void test_state_tmp_cleanup(void **state)
     scan_tail_destroy(tail);
 }
 
+static void test_poll_null_returns_einval(void **state)
+{
+    (void)state;
+
+    assert_int_equal(scan_tail_poll(NULL), -DPI_EINVAL);
+}
+
+static void test_get_stats_null_safe(void **state)
+{
+    struct scan_tail_stats stats;
+
+    (void)state;
+
+    /* Neither argument being NULL may crash */
+    scan_tail_get_stats(NULL, &stats);
+    scan_tail_get_stats(NULL, NULL);
+}
+
+static void test_save_state_noop_when_disabled(void **state)
+{
+    scan_tail_t *tail;
+    char path[512];
+    struct stat st;
+
+    (void)state;
+
+    /* No state file configured: explicit save is a no-op success and
+     * writes nothing to disk */
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name_a);
+    write_file(path, "{\"file_id\":1}\n");
+
+    tail = scan_tail_create(g_dir, NULL, capture_cb, NULL);
+    assert_non_null(tail);
+    assert_int_equal(scan_tail_poll(tail), 1);
+    assert_int_equal(scan_tail_save_state(tail), DPI_SUCCESS);
+    assert_int_equal(stat(g_state, &st), -1);
+    assert_int_equal(errno, ENOENT);
+
+    scan_tail_destroy(tail);
+}
+
+static void test_invalid_state_name_falls_to_latest(void **state)
+{
+    scan_tail_t *tail;
+    char path[512];
+
+    (void)state;
+
+    /* Well-formed checkpoint whose file name is not a restore JSONL:
+     * the name is rejected and the tail falls back to the newest file */
+    write_file(g_state,
+               "{\"last_file\":\"some_other.log\",\"last_offset\":50}\n");
+
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name_a);
+    write_file(path, "{\"file_id\":1}\n{\"file_id\":2}\n");
+
+    tail = scan_tail_create(g_dir, g_state, capture_cb, NULL);
+    assert_non_null(tail);
+    assert_int_equal(scan_tail_poll(tail), 2);
+    assert_string_equal(g_lines[0], "{\"file_id\":1}");
+
+    scan_tail_destroy(tail);
+}
+
+static void test_checkpoint_midfile_resume(void **state)
+{
+    scan_tail_t *tail;
+    char path[512];
+    char state_buf[512];
+    size_t first_len;
+
+    (void)state;
+
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name_a);
+    write_file(path, "{\"file_id\":1}\n{\"file_id\":2}\n{\"file_id\":3}\n");
+
+    /* Hand-crafted checkpoint parked at the end of the first line */
+    first_len = strlen("{\"file_id\":1}\n");
+    snprintf(state_buf, sizeof(state_buf),
+             "{\"last_file\":\"%s\",\"last_offset\":%zu}\n",
+             name_a, first_len);
+    write_file(g_state, state_buf);
+
+    tail = scan_tail_create(g_dir, g_state, capture_cb, NULL);
+    assert_non_null(tail);
+    assert_int_equal(scan_tail_poll(tail), 2);
+    assert_string_equal(g_lines[0], "{\"file_id\":2}");
+    assert_string_equal(g_lines[1], "{\"file_id\":3}");
+
+    scan_tail_destroy(tail);
+}
+
+static void test_checkpoint_offset_beyond_size_replays(void **state)
+{
+    scan_tail_t *tail;
+    char path[512];
+    char state_buf[512];
+
+    (void)state;
+
+    /* Offset past EOF is treated like an externally truncated file:
+     * realign to 0 and replay the whole file */
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name_a);
+    write_file(path, "{\"file_id\":1}\n{\"file_id\":2}\n");
+
+    snprintf(state_buf, sizeof(state_buf),
+             "{\"last_file\":\"%s\",\"last_offset\":999999}\n", name_a);
+    write_file(g_state, state_buf);
+
+    tail = scan_tail_create(g_dir, g_state, capture_cb, NULL);
+    assert_non_null(tail);
+    assert_int_equal(scan_tail_poll(tail), 2);
+    assert_string_equal(g_lines[0], "{\"file_id\":1}");
+
+    scan_tail_destroy(tail);
+}
+
+static void test_empty_lines_consumed(void **state)
+{
+    scan_tail_t *tail;
+    char path[512];
+
+    (void)state;
+
+    /* Empty lines are complete lines: consumed (and usually skipped as
+     * parse errors by the consumer callback, still advancing offset) */
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name_a);
+    write_file(path, "\n\n{\"file_id\":1}\n");
+
+    tail = scan_tail_create(g_dir, NULL, capture_cb, NULL);
+    assert_non_null(tail);
+    assert_int_equal(scan_tail_poll(tail), 3);
+    assert_string_equal(g_lines[0], "");
+    assert_string_equal(g_lines[2], "{\"file_id\":1}");
+
+    scan_tail_destroy(tail);
+}
+
+static void test_lag_bytes_reports_partial_tail(void **state)
+{
+    scan_tail_t *tail;
+    char path[512];
+    struct scan_tail_stats stats;
+
+    (void)state;
+
+    /* One complete line plus a trailing partial line: the offset parks
+     * at the complete line end and lag_bytes reports the remainder */
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name_a);
+    write_file(path, "{\"file_id\":1}\n{\"file_id\":2}");
+
+    tail = scan_tail_create(g_dir, NULL, capture_cb, NULL);
+    assert_non_null(tail);
+    assert_int_equal(scan_tail_poll(tail), 1);
+
+    scan_tail_get_stats(tail, &stats);
+    assert_int_equal(stats.lag_bytes, strlen("{\"file_id\":2}"));
+
+    /* Writer completes the line: next poll consumes it, lag drops to 0 */
+    append_file(path, "\n");
+    assert_int_equal(scan_tail_poll(tail), 1);
+    scan_tail_get_stats(tail, &stats);
+    assert_int_equal(stats.lag_bytes, 0);
+    assert_int_equal(stats.lines_total, 2);
+
+    scan_tail_destroy(tail);
+}
+
+static void test_rotation_walks_intermediates(void **state)
+{
+    scan_tail_t *tail;
+    char path[512];
+    struct scan_tail_stats stats;
+
+    (void)state;
+
+    /* Checkpoint on file A; then B and C appear while A is being
+     * consumed. Design §4.2: intermediate files are walked in order,
+     * never skipped (no dropped events) */
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name_a);
+    write_file(path, "{\"file_id\":1}\n");
+
+    tail = scan_tail_create(g_dir, g_state, capture_cb, NULL);
+    assert_non_null(tail);
+    assert_int_equal(scan_tail_poll(tail), 1);
+
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name_b);
+    write_file(path, "{\"file_id\":2}\n{\"file_id\":3}\n");
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name_c);
+    write_file(path, "{\"file_id\":4}\n{\"file_id\":5}\n");
+
+    g_line_count = 0;
+    assert_int_equal(scan_tail_poll(tail), 4);
+    assert_string_equal(g_lines[0], "{\"file_id\":2}");
+    assert_string_equal(g_lines[3], "{\"file_id\":5}");
+
+    scan_tail_get_stats(tail, &stats);
+    assert_int_equal(stats.files_switched, 2);
+    assert_int_equal(stats.lines_total, 5);
+
+    scan_tail_destroy(tail);
+}
+
+static void test_old_file_appends_not_reread(void **state)
+{
+    scan_tail_t *tail;
+    char path[512];
+    struct scan_tail_stats stats;
+
+    (void)state;
+
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name_a);
+    write_file(path, "{\"file_id\":1}\n");
+
+    tail = scan_tail_create(g_dir, NULL, capture_cb, NULL);
+    assert_non_null(tail);
+    assert_int_equal(scan_tail_poll(tail), 1);
+
+    /* Writer restart: rotate to B, then late data lands in A. A is
+     * closed for good: the append must never be re-read */
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name_b);
+    write_file(path, "{\"file_id\":2}\n");
+    assert_int_equal(scan_tail_poll(tail), 1);
+
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name_a);
+    append_file(path, "{\"late\":true}\n");
+
+    assert_int_equal(scan_tail_poll(tail), 0);
+    assert_int_equal(g_line_count, 2);
+    assert_string_equal(g_lines[1], "{\"file_id\":2}");
+
+    scan_tail_get_stats(tail, &stats);
+    assert_int_equal(stats.lines_total, 2);
+
+    scan_tail_destroy(tail);
+}
+
+static void test_missing_dir_idles(void **state)
+{
+    scan_tail_t *tail;
+    char missing[256];
+
+    (void)state;
+
+    /* Input directory does not exist at all: poll idles with 0 lines
+     * instead of failing (restore side may not be up yet) */
+    snprintf(missing, sizeof(missing), "/tmp/dpi_scan_tail_missing_%d",
+             (int)getpid());
+    tail = scan_tail_create(missing, NULL, capture_cb, NULL);
+    assert_non_null(tail);
+    assert_int_equal(scan_tail_poll(tail), 0);
+    assert_int_equal(g_line_count, 0);
+
+    scan_tail_destroy(tail);
+}
+
 /* ============================================================================
  * Test Group
  * ============================================================================ */
@@ -505,6 +762,18 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_truncate_realigns, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_idle_when_no_files, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_state_tmp_cleanup, dir_setup, dir_teardown),
+
+        cmocka_unit_test(test_poll_null_returns_einval),
+        cmocka_unit_test(test_get_stats_null_safe),
+        cmocka_unit_test_setup_teardown(test_save_state_noop_when_disabled, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_invalid_state_name_falls_to_latest, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_checkpoint_midfile_resume, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_checkpoint_offset_beyond_size_replays, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_empty_lines_consumed, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_lag_bytes_reports_partial_tail, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_rotation_walks_intermediates, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_old_file_appends_not_reread, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_missing_dir_idles, dir_setup, dir_teardown),
     };
 
     return cmocka_run_group_tests(tests, group_setup, NULL);
