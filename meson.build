@@ -31,6 +31,9 @@ cflags = [
 dpdk_dep = dependency('libdpdk', required: true, method: 'pkg-config')
 ndpi_dep = dependency('libndpi', required: true, method: 'pkg-config')
 
+# YARA rules engine (L1 detection stage, scan/scan_yara.c)
+yara_dep = dependency('yara', required: true, method: 'pkg-config')
+
 # pthread dependency
 pthread_dep = dependency('threads')
 
@@ -60,6 +63,7 @@ summary({
   'Version': meson.project_version(),
   'DPDK': dpdk_dep.found(),
   'nDPI': ndpi_dep.found(),
+  'YARA': yara_dep.found(),
   'Tests': get_option('enable_tests'),
   'Debug': get_option('enable_debug'),
 }, section: 'Configuration')

@@ -29,6 +29,7 @@
 #include "scan/scan_queue.h"
 #include "scan/scan_repute.h"
 #include "scan/scan_l0.h"
+#include "scan/scan_yara.h"
 #include "scan/scan_output.h"
 
 /* ============================================================================
@@ -39,6 +40,7 @@
 #define FS_DEFAULT_POLL_MS   500
 #define FS_DEFAULT_ROTATE_MB 100
 #define FS_DEFAULT_TI_ENTRIES 100000
+#define FS_DEFAULT_YARA_RULES 1000
 #define FS_DEFAULT_ENTROPY_HIGH 7.5
 #define FS_DEFAULT_MAGIC_KB  64
 #define FS_DEFAULT_TIMEOUT_MS 10000
@@ -82,12 +84,14 @@ static struct {
     char restore_dir[256];      /* trust prefix for event path validation */
     char ti_blacklist[256];
     char ti_whitelist[256];
+    char yara_rules_dir[256];
     char log_path[256];
     log_level_t log_level;
     bool enabled;
     uint32_t output_rotate_mb;
     uint32_t input_poll_ms;
     uint32_t max_ti_entries;
+    uint32_t yara_max_rules;
     uint32_t magic_sample_kb;
     uint32_t scan_timeout_ms;
     uint32_t max_queue_depth;
@@ -103,12 +107,14 @@ static struct {
     .restore_dir = "",
     .ti_blacklist = "",
     .ti_whitelist = "",
+    .yara_rules_dir = "",
     .log_path = "",
     .log_level = LOG_LEVEL_INFO,
     .enabled = true,
     .output_rotate_mb = FS_DEFAULT_ROTATE_MB,
     .input_poll_ms = FS_DEFAULT_POLL_MS,
     .max_ti_entries = FS_DEFAULT_TI_ENTRIES,
+    .yara_max_rules = FS_DEFAULT_YARA_RULES,
     .magic_sample_kb = FS_DEFAULT_MAGIC_KB,
     .scan_timeout_ms = FS_DEFAULT_TIMEOUT_MS,
     .max_queue_depth = FS_DEFAULT_QUEUE_DEPTH,
@@ -307,11 +313,22 @@ static int load_config(void)
             dpi_strlcpy(g_app_config.ti_whitelist, str_val,
                         sizeof(g_app_config.ti_whitelist));
         }
+        str_val = config_get_string("file_scan", "yara_rules_dir", NULL);
+        if (str_val != NULL) {
+            dpi_strlcpy(g_app_config.yara_rules_dir, str_val,
+                        sizeof(g_app_config.yara_rules_dir));
+        }
 
         uint_val = config_get_uint("file_scan", "max_ti_entries",
                                    g_app_config.max_ti_entries);
         if (uint_val >= 1 && uint_val <= 10000000) {
             g_app_config.max_ti_entries = uint_val;
+        }
+
+        uint_val = config_get_uint("file_scan", "yara_max_rules",
+                                   g_app_config.yara_max_rules);
+        if (uint_val >= 1 && uint_val <= 1000000) {
+            g_app_config.yara_max_rules = uint_val;
         }
 
         float_val = config_get_float("file_scan", "entropy_high",
@@ -643,6 +660,8 @@ static void output_stats(void)
     LOG_INFO("  TI md5 black/white: %u/%u", rs.black_md5, rs.white_md5);
     LOG_INFO("  TI sha256 b/w:      %u/%u",
              rs.black_sha256, rs.white_sha256);
+    LOG_INFO("  YARA rules:         %u%s", scan_yara_rule_count(),
+             scan_yara_available() ? "" : " (stage idle)");
     /* Result channel health: degraded = write failures disabled it and
      * results are being dropped until restart (design §8) */
     LOG_INFO("  Output channel:     %s",
@@ -776,13 +795,32 @@ int main(int argc, char **argv)
     l0_cfg.scan_timeout_ms = g_app_config.scan_timeout_ms;
     scan_l0_set_config(&l0_cfg);
 
-    /* Stage chain: L0 today; L1-L4 register here as they land */
+    /* L0 always runs; L1 YARA joins only with a usable rule set */
     ret = scan_stage_register("l0", scan_l0_run);
     if (ret < 0) {
         LOG_ERROR("Failed to register L0 stage: %s", dpi_strerror(ret));
         scan_repute_cleanup();
         config_cleanup();
         return 1;
+    }
+
+    scan_yara_set_timeout(g_app_config.scan_timeout_ms);
+    ret = scan_yara_init(g_app_config.yara_rules_dir[0] != '\0'
+                             ? g_app_config.yara_rules_dir : NULL,
+                         g_app_config.yara_max_rules);
+    if (ret != DPI_SUCCESS) {
+        LOG_WARN("YARA stage disabled: %s", dpi_strerror(ret));
+    } else if (scan_yara_available()) {
+        ret = scan_stage_register("l1", scan_yara_run);
+        if (ret < 0) {
+            LOG_ERROR("Failed to register L1 stage: %s", dpi_strerror(ret));
+            scan_yara_cleanup();
+            scan_repute_cleanup();
+            config_cleanup();
+            return 1;
+        }
+        LOG_INFO("L1 YARA stage registered (%u rules)",
+                 scan_yara_rule_count());
     }
 
     ret = scan_output_init(g_app_config.output_dir,
@@ -852,6 +890,12 @@ int main(int argc, char **argv)
             } else {
                 LOG_WARN("TI reload failed, keeping previous lists");
             }
+            if (scan_yara_reload() == DPI_SUCCESS) {
+                LOG_INFO("YARA rules reloaded (%u rules)",
+                         scan_yara_rule_count());
+            } else {
+                LOG_WARN("YARA reload failed, keeping previous rules");
+            }
         }
 
         if (g_stats_request) {
@@ -882,6 +926,7 @@ int main(int argc, char **argv)
     scan_tail_destroy(g_tail);
     scan_queue_destroy(g_queue);
     scan_output_cleanup();
+    scan_yara_cleanup();
     scan_repute_cleanup();
     config_cleanup();
     log_cleanup();

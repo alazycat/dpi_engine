@@ -289,6 +289,34 @@ test_get_protocol_category_unknown 为 nDPI 存量问题）；集成测试
 | `4d7a585` | scan_l0 边界测试 12→24（symlink O_NOFOLLOW/EACCES/目录 read EISDIR/sha256 命中/黑优先/分段熵解析级精确断言 H({2/3,1/3})=0.918296/采样配置兜底等） |
 | 本次提交 | 设计 §4.3 模块补齐：scan_queue.{c,h} 从 file_scan_main 抽出为独立有界 FIFO（环形数组，push 满返回 false 即背压信号）；scan.h 落地 stage 注册 API（scan_stage_register/run_all/count/reset，scan_stage.c 实现，scan_l0_run 签名兼容 scan_stage_fn），main 改经注册表驱动 stage 链；output_stats 增加结果通道健康（enabled/DEGRADED）与当前文件路径；新增 test_scan_queue（8 用例：FIFO/背压/环形回绕/NULL 安全）与 test_scan_stage（8 用例：注册校验/满表/顺序聚合/短路错误/空表/l0 签名兼容） |
 
+### 1.13 阶段 11「L1 YARA 规则引擎」完成记录（2026-12-03）
+
+接入 libyara 4.5（`yara_dep` 硬依赖，pkg-config 名 `yara`；构建环境需
+`apt install libyara-dev`），检测链升级为 L0 → L1 两级 stage：
+
+- **scan_yara.{c,h}**（src/scan/）：启动时编译 `<yara_rules_dir>` 下全部
+  *.yar（每文件独立 namespace，scandir 字典序装载）为单一 YR_RULES；
+  fail-closed——任一编译错误使整次装载失败（reload 场景保留旧规则集，
+  与 TI 名单热重载同策略）。命中规则记 `yara:<rule>` reason、首个规则
+  名入 ti_label、verdict 升级 MALICIOUS；scan_timeout_ms 预算经
+  `scan_yara_set_timeout` 以整秒粒度传给 libyara 自带超时，超限返回
+  -DPI_ETIMEOUT（与 L0 同语义，部分结果保留）。SIGHUP 同时热重载 TI
+  与 YARA 规则。
+- **main 接线**：`yara_rules_dir` 未配置 → stage 不注册（纯 L0 运行）；
+  装载失败 → warn + 不注册；statistics 增加 `YARA rules` 行。
+- **关键 API 事实**（4.5 实测）：`YR_CALLBACK_FUNC` 为 4 参数，
+  匹配规则经 `message_data` 传入；编译器回调 `error_level` 取值
+  （1=error/2=warning）不在公开头文件，错误计数须用
+  `yr_compiler_add_file` 返回值（编译器回调仅作日志）；有编译错误时
+  调 `yr_compiler_get_rules` 会触发内部断言。
+- **测试**：test_scan_yara 10 用例（未配置空闲/目录不存在/编译错误
+  fail-closed/PNG 签名+无条件双命中/非命中文件/空规则目录不污染既有
+  结果/热重载失败保旧集/热重载增量加载/缺文件报错/参数校验）。
+
+验证：WSL 普通构建 40/40 测试组绿 + 零警告；ASan 39/40（唯一失败
+test_get_protocol_category_unknown 为 nDPI 存量问题）；集成测试
+13/13。
+
 ---
 
 ## 2. 开发项一：file_restore_main.c

@@ -1,6 +1,6 @@
 # 还原后检测流水线设计（file_scan）
 
-> 状态：✅ 已实现（2026-12-03，L0 首版；DEVELOPMENT_PLAN.md §1.12 有提交级明细）
+> 状态：✅ 已实现（2026-12-03，L0 + L1 YARA；DEVELOPMENT_PLAN.md §1.12/§1.13 有提交级明细）
 > 前置：文件还原 Secondary 进程与 JSONL 结构化输出已就绪（`fr_output.{c,h}`）
 > 范围：还原完成后对落盘文件执行独立检测的流水线架构；首版实现 L0 轻量层，L1–L4 预留挂载位
 
@@ -110,6 +110,7 @@ Primary dpi_main ──IPC ring──> file_restore_main (Secondary, DPDK)
 | `scan_repute.c/h` | TI 名单装载（启动 + SIGHUP 热重载）与 md5/sha256 查表 | common（dpi_hash） |
 | `scan_l0.c/h` | L0 三检查 + verdict 聚合 | common, file_magic |
 | `scan_output.c/h` | 结果 JSONL 写入 + 大小轮转 | common |
+| `scan_yara.c/h` | L1 YARA 规则匹配（libyara 4.x，yara_dep 硬依赖） | yara |
 | `scan.h` | 事件结构、stage 注册 API（L1–L4 预留） | — |
 
 **stage 预留接口**（首版仅注册 l0 一个 stage）：

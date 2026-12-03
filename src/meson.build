@@ -7,7 +7,7 @@
 # Per-layer dependencies (order: foundational first)
 common_deps = [pthread_dep]
 dpdk_deps = [dpdk_dep]
-dpi_deps = [ndpi_dep]
+dpi_deps = [ndpi_dep, yara_dep]
 
 # Module source lists
 subdir('common')
