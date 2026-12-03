@@ -316,6 +316,8 @@ static struct scan_unpack_budget *budget_create(uint64_t root_file_id)
                          : 0;
     b->bytes_left = s_state.max_bytes;
     b->entries_left = s_state.max_entries;
+    /* 1-based: sub_id 0 is reserved for the top-level file (scan.h) */
+    b->sub_id_next = 1;
     b->refs = 1; /* the root scan itself */
     memcpy(b->root_dir, dir, sizeof(b->root_dir));
 

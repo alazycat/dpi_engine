@@ -267,6 +267,62 @@ static void test_scan_event_escapes(void **state)
         "\"declared_type\":\"text/plain\\\"; charset=\\\"x\\\\y\""));
 }
 
+
+static void test_scan_event_archive_child_fields(void **state)
+{
+    char path[512];
+    char content[2048];
+    struct scan_file_ctx ctx;
+    struct scan_file_result result;
+
+    (void)state;
+
+    assert_int_equal(scan_output_init(g_test_dir, 0), DPI_SUCCESS);
+    assert_true(scan_output_get_path(path, sizeof(path)));
+
+    /* L2 child (design §4.5): tree coordinates are appended after size */
+    ctx = make_ctx(42, "/var/dpi/files/l2_unpack/42/e00003_payload.exe");
+    ctx.depth = 2;
+    ctx.sub_id = 3;
+    ctx.parent_file_id = 42;
+    snprintf(ctx.parent_entry, sizeof(ctx.parent_entry), "e00003_payload.exe");
+    result = make_result(SCAN_VERDICT_CLEAN);
+    scan_output_scan_event(&ctx, &result);
+    scan_output_flush();
+
+    read_file(path, content, sizeof(content));
+    assert_non_null(strstr(content, "\"sub_id\":3"));
+    assert_non_null(strstr(content, "\"depth\":2"));
+    assert_non_null(strstr(content, "\"parent_file_id\":42"));
+    assert_non_null(strstr(content,
+        "\"parent_entry\":\"e00003_payload.exe\""));
+}
+
+static void test_scan_event_top_level_has_no_child_fields(void **state)
+{
+    char path[512];
+    char content[2048];
+    struct scan_file_ctx ctx;
+    struct scan_file_result result;
+
+    (void)state;
+
+    assert_int_equal(scan_output_init(g_test_dir, 0), DPI_SUCCESS);
+    assert_true(scan_output_get_path(path, sizeof(path)));
+
+    /* Top-level events stay byte-for-byte compatible: sub_id == 0 (root)
+     * must not emit any of the archive fields */
+    ctx = make_ctx(7, "/var/dpi/files/top.bin");
+    result = make_result(SCAN_VERDICT_CLEAN);
+    scan_output_scan_event(&ctx, &result);
+    scan_output_flush();
+
+    read_file(path, content, sizeof(content));
+    assert_null(strstr(content, "\"sub_id\""));
+    assert_null(strstr(content, "\"depth\""));
+    assert_null(strstr(content, "\"parent_entry\""));
+}
+
 static void test_scan_event_minimal(void **state)
 {
     char path[512];
@@ -635,6 +691,10 @@ int main(void)
         cmocka_unit_test(test_init_bad_dir_fails),
         cmocka_unit_test(test_disabled_events_noop),
         cmocka_unit_test_setup_teardown(test_scan_event_full, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_scan_event_archive_child_fields,
+                                        dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_scan_event_top_level_has_no_child_fields,
+                                        dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_scan_event_escapes, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_scan_event_minimal, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_scan_event_malicious_ti_label, dir_setup, dir_teardown),

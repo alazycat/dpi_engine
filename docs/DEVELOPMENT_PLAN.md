@@ -6,7 +6,7 @@
 |------|------|
 | 版本 | 1.11 |
 | 日期 | 2026-12-02 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节） |
 
 ---
 
@@ -316,6 +316,28 @@ test_get_protocol_category_unknown 为 nDPI 存量问题）；集成测试
 验证：WSL 普通构建 40/40 测试组绿 + 零警告；ASan 39/40（唯一失败
 test_get_protocol_category_unknown 为 nDPI 存量问题）；集成测试
 13/13。
+
+---
+
+### 1.14 阶段 12「L2 递归解包」完成记录（2026-12-04）
+
+设计：`docs/FILE_SCAN_L2_UNPACK_DESIGN.md`（评审版 + 3 处实现期事实修正）。
+按 §11 四步推进，每步带测试：
+
+| 提交 | 内容 |
+|------|------|
+| `9aad2fb` | **① 上下文/结果字段 + stage 骨架**：`scan_file_ctx` 增 `depth/sub_id/parent_file_id/parent_entry/budget`，`scan_file_result` 增 `magic_type_id`（`magic_name` 是显示字符串、无反向查表，L2 无法据此分派格式——评审遗漏，设计 §4.2 已补），`scan_submit_fn` 作为回注抽象（L2 不依赖 `scan_queue`）；`scan_unpack.{c,h}` 骨架含配置钳制、临时区生命周期、静默 `run`、`release`/`cleanup`、统计；`file_scan_main` 排空循环单点 `release` + 退出 `cleanup`（在 `scan_queue_destroy` 之前）。本步无 libarchive 符号，不引入构建依赖 |
+| `41c8c45` | **既有 CRITICAL 缺陷修复（step ② 测试暴露）**：`dpi_md5_final()` 把四个 state 字交叉写入 digest（`md5("")` 出 `d48fe9ec…`），`dpi_sha256_final()` 把字节计数当位长用（非空输入全错）。二者是全项目唯一摘要实现——还原 JSONL 的 md5/sha256、TI 信誉查表、子文件摘要全部受影响。`test_utils.c` 此前**没有任何摘要测试**，故补 RFC 1321 A.5 / FIPS 180-2 向量 + 逐字节流式一致性用例；顺带标 SipHash 尾 switch 的故意 fallthrough |
+| `2abbc82` | **② 单层解包**：libarchive 硬依赖（`scan_deps`，不污染 DPDK 入口）；格式分派用 L0 的 `magic_type_id`（不重复读盘）；**raw 防呆**（归档格式永不注册 `format_raw`，损坏 zip 不会自拷贝；raw 仅 gz/bz2/xz 且需 `archive_filter_code != NONE`）；平面命名 `e%05u_<sanitized>` + `O_CREAT\|O_EXCL` 使 zip slip 结构性不可能，仅创建 `AE_IFREG`；流式 md5/sha256 让归档内样本可查 TI；五重上界（条目字节/膨胀比（按 `archive_filter_bytes` 增量实测，不信声明值）/条目数/字节/截止时间）；**预算注册表 + refcount**（评审版排在 ③，实现时提前：产出子文件即有消费者）；`[file_scan]` 8 个 `unpack_*` 键 + 统计行 |
+| `88c24d4` | **③ 递归 + 共享预算 + 启动 sweep**：解除 `depth > 0` 早退，子 ctx 走 `budget` 快路径共享条目/字节/截止预算（嵌套炸弹无法按深度放大配额）；启动清理上次崩溃遗留的 `<temp_dir>/*`（此前仅按 root_file_id 复用目录时才清） |
+| 本次提交 | **④ 输出与集成**：`scan_output` 在 `sub_id != 0` 时追加 `sub_id/depth/parent_file_id/parent_entry`（顶层 schema 逐字节不变）；子文件 `sub_id` 从 1 起（0 保留给顶层，与设计 §4.5 对齐）；`test_file_scan.sh` 扩到 22 项——真 zip 内含黑名单 PE → 断言子事件坐标、子事件 `malicious`+`ti_label`、父事件仍 `clean`（D3 回归）、临时区随 shutdown 清空 |
+
+验证：WSL 普通构建 41/41 测试组、零警告；ASan 下
+`test_scan_unpack` 23、`test_scan_output` 21、`test_scan_l0` 24、
+`test_utils` 20、`fr_file`/`fr_output` 全绿；集成测试 22/22。
+
+后续候选（承接设计 §12）：L3 DLP（吃 L2 产物）、L4 沙箱（用子文件
+sha256 去重）、解包器 fuzz harness。
 
 ---
 

@@ -1,6 +1,7 @@
 # L2 递归解包设计（file_scan stage）
 
-> 状态：📝 **设计已评审修订，待实现**（2026-12-04；评审修正见 §2.2/§3/§4.2-4.6/§8——预算注册表、raw 防呆、平面名唯一性、事件示例拆分；同日实现核校修正 3 处事实：D6 摘要 API 位置、§4.4 magic 分派字段、§10 构建环境/libarchive 归位）
+> 状态：✅ **已实现**（2026-12-04，四步落地；DEVELOPMENT_PLAN §1.14 有提交级明细）
+> 评审修正见 §2.2/§3/§4.2-4.6/§8——预算注册表、raw 防呆、平面名唯一性、事件示例拆分；实现期修正 3 处事实：D6 摘要 API 位置、§4.4 magic 分派字段、§10 构建环境/libarchive 归位
 > 前置：`docs/FILE_SCAN_PIPELINE_DESIGN.md` §12 —— L0/L1 已实现，`scan_stage_register/run_all` 注册表就位，`SCAN_STAGE_MAX_DEPTH` 与「stage 可向队列回注子文件」的注释已留在 `src/scan/scan.h`
 > 范围：检测链的 **L2 stage**——归档识别、解包、子文件回注扫描；不含 L3 DLP 与 L4 沙箱
 > 注：文中代码行号以 2026-12-04 master（`cadba3c`）为准，实现时以符号/函数名为准
@@ -369,7 +370,7 @@ unpack_flag_encrypted = true
 | ① ✅ | `scan.h`/`scan_file_result` 字段 + sink 接口 + `scan_unpack.{c,h}` 骨架（config/init/cleanup/set_submit/release 空实现、`scan_unpack_run` 返回 SUCCESS）+ L0 填 `magic_type_id` + 主循环 `release`/退出 cleanup 接线 | 零（只多 5 个 0 值字段） | 既有 40 组测试全绿 + `test_scan_unpack` 骨架用例；**无 libarchive 符号 → 本步不引入 meson 依赖** |
 | ② ✅ | 单层解包（zip/tar/gz/bz2/xz/7z/rar）+ 平面命名 + 条目过滤 + 子文件入队 + 流式哈希 + **预算注册表/refcount**（评审修正提前：有子文件就必须有生命周期） | 归档开始产生子事件（不递归） | `test_scan_unpack` 19 例（含 ①⑦⑧⑨⑩⑪⑫⑬⑭） |
 | ③ | 递归 + 全量预算（深度/条目/字节/膨胀比/时长）+ refcount 注册表生命周期 + 启动 sweep + cleanup 兜底 | 完整能力 | `test_scan_unpack` ②③④⑤⑥⑪⑫⑮⑯ + ASan |
-| ④ | 集成测试扩展（`test_file_scan.sh`：zip 内含黑名单样本 → 子事件字段 + 父结果不变 + 临时区清空）+ DEVELOPMENT_PLAN 回写（统计行与配置键已在 ② 落地） | 可观测 | `test_file_scan.sh` 全过 |
+| ④ ✅ | `scan_output` 增子事件字段（`sub_id`/`depth`/`parent_file_id`/`parent_entry`，顶层逐字节不变）+ 集成测试扩展到 22 项（zip 内含黑名单样本 → 子事件字段/恶意判定/父结果不变/临时区清空）+ DEVELOPMENT_PLAN 回写 | 可观测 | `test_file_scan.sh` 22/22；`test_scan_output` 21 例 |
 
 > 步骤边界调整（实现后回写）：预算对象与 `root_file_id → budget*` 注册表随 **②** 落地——一旦开始产出子文件就有 refcount 消费者，再推迟就是死代码（G9）；③ 因此只剩「递归 + 跨层预算 + 启动 sweep」。
 

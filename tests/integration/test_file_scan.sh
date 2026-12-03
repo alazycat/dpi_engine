@@ -125,6 +125,13 @@ for i in $(seq 1 4096); do printf 'AB'; done > "$RESTORE_DIR/normal.bin"
 # 3. Malicious: high-entropy payload whose md5 is on the blacklist
 head -c 262144 /dev/urandom > "$RESTORE_DIR/evil.bin"
 
+# 4. Archive delivery: a plain zip whose only entry is a blacklisted
+#    executable (L2 must extract it and hand it to the same stage chain)
+{ printf 'MZ'; for i in $(seq 1 2000); do printf 'AB'; done; }     > "$TEST_DIR/sample.exe"
+P_MD5=$(md5sum "$TEST_DIR/sample.exe" | awk '{print $1}')
+(cd "$TEST_DIR" && zip -q payload.zip sample.exe)
+cp "$TEST_DIR/payload.zip" "$RESTORE_DIR/payload.zip"
+
 # Digests for the JSONL (must match the actual files)
 N_MD5=$(md5sum "$RESTORE_DIR/normal.bin" | awk '{print $1}')
 N_SHA=$(sha256sum "$RESTORE_DIR/normal.bin" | awk '{print $1}')
@@ -132,9 +139,15 @@ R_MD5=$(md5sum "$RESTORE_DIR/report.zip" | awk '{print $1}')
 R_SHA=$(sha256sum "$RESTORE_DIR/report.zip" | awk '{print $1}')
 E_MD5=$(md5sum "$RESTORE_DIR/evil.bin" | awk '{print $1}')
 E_SHA=$(sha256sum "$RESTORE_DIR/evil.bin" | awk '{print $1}')
+A_MD5=$(md5sum "$RESTORE_DIR/payload.zip" | awk '{print $1}')
+A_SHA=$(sha256sum "$RESTORE_DIR/payload.zip" | awk '{print $1}')
+A_SIZE=$(stat -c %s "$RESTORE_DIR/payload.zip")
 
-# TI blacklist: evil.bin only
-printf '%s ransom_test_2026\n' "$E_MD5" > "$TEST_DIR/blacklist.txt"
+# TI blacklist: evil.bin + the executable packed inside payload.zip
+{
+        printf '%s ransom_test_2026\n' "$E_MD5"
+        printf '%s packed_dropper\n' "$P_MD5"
+} > "$TEST_DIR/blacklist.txt"
 
 # ----------------------------------------------------------------------------
 # Restore completion JSONL (field order follows fr_output)
@@ -144,6 +157,7 @@ cat > "$JSONL_DIR/file_restore_20261203_120000.jsonl" << EOF
 {"ts":"2026-12-03T12:00:00","event":"complete","reason":"end","file_id":1,"flow_id":11,"path":"$RESTORE_DIR/normal.bin","content_type":"","size":8192,"integrity_ok":true,"md5":"$N_MD5","sha256":"$N_SHA"}
 {"ts":"2026-12-03T12:00:01","event":"complete","reason":"end","file_id":2,"flow_id":22,"path":"$RESTORE_DIR/report.zip","content_type":"application/zip","size":8188,"integrity_ok":true,"md5":"$R_MD5","sha256":"$R_SHA"}
 {"ts":"2026-12-03T12:00:02","event":"complete","reason":"end","file_id":3,"flow_id":33,"path":"$RESTORE_DIR/evil.bin","content_type":"application/octet-stream","size":262144,"integrity_ok":true,"md5":"$E_MD5","sha256":"$E_SHA"}
+{"ts":"2026-12-03T12:00:04","event":"complete","reason":"end","file_id":4,"flow_id":44,"path":"$RESTORE_DIR/payload.zip","content_type":"application/zip","size":$A_SIZE,"integrity_ok":true,"md5":"$A_MD5","sha256":"$A_SHA"}
 {"ts":"2026-12-03T12:00:03","event":"failed","reason":"timeout","file_id":99,"flow_id":990,"path":"$RESTORE_DIR/partial.bin","content_type":"application/zip","size":100,"integrity_ok":false}
 EOF
 
@@ -166,6 +180,12 @@ max_ti_entries = 1000
 entropy_high = 7.5
 magic_sample_kb = 64
 max_queue_depth = 1024
+unpack_enabled = true
+unpack_max_depth = 3
+unpack_max_entries = 64
+unpack_max_bytes = 16
+unpack_max_entry_bytes = 4
+unpack_max_ratio = 200
 stats_interval = 0
 log_level = INFO
 EOF
@@ -186,7 +206,7 @@ for i in $(seq 1 50); do
         exit 1
     fi
     RESULT_FILE=$(ls "$SCAN_DIR"/scan_result_*.jsonl 2>/dev/null | head -1)
-    if [ -n "$RESULT_FILE" ] && [ "$(wc -l < "$RESULT_FILE")" -ge 3 ]; then
+    if [ -n "$RESULT_FILE" ] && [ "$(wc -l < "$RESULT_FILE")" -ge 5 ]; then
         break
     fi
     sleep 0.2
@@ -196,8 +216,8 @@ kill -TERM "$SCAN_PID" 2>/dev/null
 wait "$SCAN_PID" 2>/dev/null
 SCAN_PID=""
 
-if [ -z "$RESULT_FILE" ] || [ "$(wc -l < "$RESULT_FILE" 2>/dev/null || echo 0)" -lt 3 ]; then
-    log_error "Result JSONL never reached 3 scan events"
+if [ -z "$RESULT_FILE" ] || [ "$(wc -l < "$RESULT_FILE" 2>/dev/null || echo 0)" -lt 5 ]; then
+    log_error "Result JSONL never reached 5 scan events"
     cat "$LOG"
     exit 1
 fi
@@ -229,6 +249,39 @@ assert_line 2 "scanner" '"scanner":"l0"'
 
 # Failed restore events are skipped, not scanned
 assert_absent 99 "failed skipped"
+
+# file_id 4: the archive itself stays clean -- children get their own events
+# and never rewrite the parent's verdict (design §2 D3)
+assert_line 4 "archive parent" '"verdict":"clean"'
+assert_line 4 "archive parent" '"reasons":[]'
+
+# Extracted child: same file_id, own sub_id/depth/parent_entry, and it is
+# the blacklisted executable, so L0 reputation fires on the packed sample
+TESTS_RUN=$((TESTS_RUN + 1))
+CHILD_LINE=$(grep '"file_id":4,' "$RESULT_FILE" | grep '"sub_id":1,' | head -1)
+if [ -z "$CHILD_LINE" ]; then
+    fail "packed child: no sub_id 1 event for file_id 4"
+    echo "      results:"; cat "$RESULT_FILE"
+else
+    pass "packed child: child event present"
+    for pattern in '"depth":1' '"parent_file_id":4'                    '"parent_entry":"e00001_sample.exe"'                    '"verdict":"malicious"' '"ti_label":"packed_dropper"'; do
+        TESTS_RUN=$((TESTS_RUN + 1))
+        if [[ "$CHILD_LINE" == *"$pattern"* ]]; then
+            pass "packed child: $pattern"
+        else
+            fail "packed child: $pattern missing"
+            echo "      line: $CHILD_LINE"
+        fi
+    done
+fi
+
+# The extraction tree is removed on shutdown (cleanup backstop)
+TESTS_RUN=$((TESTS_RUN + 1))
+if [ -d "$SCAN_DIR/l2_unpack" ]; then
+    fail "unpack temp tree left behind: $(ls -R "$SCAN_DIR/l2_unpack" 2>/dev/null)"
+else
+    pass "unpack temp tree removed on shutdown"
+fi
 
 # Checkpoint file was persisted after consuming the JSONL
 TESTS_RUN=$((TESTS_RUN + 1))

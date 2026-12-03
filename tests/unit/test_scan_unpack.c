@@ -480,14 +480,14 @@ static void test_zip_extracts_children(void **state)
     assert_int_equal(s_children[0].file_id, 42);
     assert_int_equal(s_children[0].flow_id, 7);
     assert_int_equal(s_children[0].depth, 1);
-    assert_int_equal(s_children[0].sub_id, 0);
+    assert_int_equal(s_children[0].sub_id, 1);
     assert_int_equal(s_children[0].parent_file_id, 42);
-    assert_string_equal(s_children[0].parent_entry, "e00000_a.txt");
+    assert_string_equal(s_children[0].parent_entry, "e00001_a.txt");
     assert_non_null(s_children[0].budget);
 
     /* Second child keeps the extension but drops the directory */
-    assert_int_equal(s_children[1].sub_id, 1);
-    assert_string_equal(s_children[1].parent_entry, "e00001_b.exe");
+    assert_int_equal(s_children[1].sub_id, 2);
+    assert_string_equal(s_children[1].parent_entry, "e00002_b.exe");
 
     /* Digests of "hello" computed while streaming */
     assert_string_equal(s_children[0].md5_hex,
@@ -538,7 +538,7 @@ static void test_zip_traversal_is_flattened(void **state)
         assert_true(file_exists(s_children[i].path));
     }
     /* "../../etc/passwd" becomes a flat basename */
-    assert_string_equal(s_children[2].parent_entry, "e00002_passwd");
+    assert_string_equal(s_children[2].parent_entry, "e00003_passwd");
 }
 
 static void test_tar_skips_non_regular_entries(void **state)
@@ -561,7 +561,7 @@ static void test_tar_skips_non_regular_entries(void **state)
 
     /* symlink, directory and the zero-byte file produce no child */
     assert_int_equal(s_child_count, 1);
-    assert_string_equal(s_children[0].parent_entry, "e00000_top.txt");
+    assert_string_equal(s_children[0].parent_entry, "e00001_top.txt");
 
     scan_unpack_get_stats(&stats);
     /* symlink + directory + the zero-byte regular file */
@@ -863,7 +863,7 @@ static void test_nested_zip_recurses_with_shared_budget(void **state)
 
     run_stage(&ctx, &result, FILE_TYPE_ZIP, archive);
     assert_int_equal(s_child_count, 2);
-    assert_string_equal(s_children[0].parent_entry, "e00000_inner.zip");
+    assert_string_equal(s_children[0].parent_entry, "e00001_inner.zip");
 
     /* Second level: the extracted inner zip goes through the same stage */
     s_capture_slot = 1;
@@ -878,8 +878,8 @@ static void test_nested_zip_recurses_with_shared_budget(void **state)
 
     assert_int_equal(s_child2_count, 2);
     /* Sequence numbers are per tree, not per level */
-    assert_int_equal(s_children2[0].sub_id, 2);
-    assert_int_equal(s_children2[1].sub_id, 3);
+    assert_int_equal(s_children2[0].sub_id, 3);
+    assert_int_equal(s_children2[1].sub_id, 4);
     assert_int_equal(s_children2[0].depth, 2);
     assert_int_equal(s_children2[0].parent_file_id, 42);
     /* Every level carries the same budget object and extraction root */

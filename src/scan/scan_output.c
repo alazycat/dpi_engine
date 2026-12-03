@@ -261,6 +261,22 @@ void scan_output_scan_event(const struct scan_file_ctx *ctx,
         return;
     }
 
+    /* Archive child (L2, design §4.5): top-level events stay byte-for-byte
+     * unchanged, children carry their tree coordinates for rollup */
+    if (ctx->sub_id != SCAN_SUB_ID_ROOT) {
+        char entry_esc[SCAN_ENTRY_NAME_LEN * 2];
+
+        dpi_json_escape(ctx->parent_entry, entry_esc, sizeof(entry_esc));
+        n += snprintf(line + n, sizeof(line) - (size_t)n,
+                      ",\"sub_id\":%u,\"depth\":%u,\"parent_file_id\":%lu,"
+                      "\"parent_entry\":\"%s\"",
+                      ctx->sub_id, ctx->depth,
+                      (unsigned long)ctx->parent_file_id, entry_esc);
+        if (n < 0 || (size_t)n >= sizeof(line)) {
+            return;
+        }
+    }
+
     if (ctx->md5_hex[0] != '\0') {
         n += snprintf(line + n, sizeof(line) - (size_t)n,
                       ",\"md5\":\"%s\"", ctx->md5_hex);
