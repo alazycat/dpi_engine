@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: LGPL-3.0
+# Copyright (C) 2026 DPI Engine Authors
+#
+# Standalone fuzz targets. The reference build environment has gcc only,
+# so the driver is a fork-per-input mutation fuzzer (tests/fuzz/fuzz_driver.c);
+# each target file also exposes LLVMFuzzerTestOneInput for clang builds
+# (docs/FUZZING.md).
+
+fuzz_driver_src = files('fuzz_driver.c')
+
+fuzz_targets = {
+  'fuzz_scan_unpack': 'fuzz_scan_unpack.c',
+}
+
+foreach name, src : fuzz_targets
+  executable(name,
+    files(src),
+    fuzz_driver_src,
+    include_directories: inc_dir,
+    dependencies: [dpi_engine_dep],
+    c_args: cflags + ['-DFUZZ_STANDALONE'],
+  )
+endforeach

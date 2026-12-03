@@ -62,6 +62,11 @@ if get_option('enable_tests')
   subdir('tests')
 endif
 
+# Fuzz targets (standalone mutation driver; see docs/FUZZING.md)
+if get_option('enable_fuzz')
+  subdir('tests/fuzz')
+endif
+
 # Summary
 summary({
   'Version': meson.project_version(),

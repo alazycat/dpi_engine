@@ -3,3 +3,4 @@ option('enable_tests', type: 'boolean', value: false, description: 'Build unit t
 option('enable_debug', type: 'boolean', value: false, description: 'Enable debug build')
 option('enable_coverage', type: 'boolean', value: false, description: 'Enable code coverage')
 option('enable_integration_tests', type: 'boolean', value: false, description: 'Build integration tests (requires DPDK)')
+option('enable_fuzz', type: 'boolean', value: false, description: 'Build standalone fuzz targets (tests/fuzz)')

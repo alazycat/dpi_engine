@@ -6,7 +6,7 @@
 |------|------|
 | 版本 | 1.11 |
 | 日期 | 2026-12-02 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「解包器 fuzz harness」✅（1.15 节） |
 
 ---
 
@@ -338,6 +338,33 @@ test_get_protocol_category_unknown 为 nDPI 存量问题）；集成测试
 
 后续候选（承接设计 §12）：L3 DLP（吃 L2 产物）、L4 沙箱（用子文件
 sha256 去重）、解包器 fuzz harness。
+
+---
+
+### 1.15 阶段 13「解包器 fuzz harness」完成记录（2026-12-04）
+
+目标：给「直接吃不可信字节」的解包路径（`src/scan/scan_unpack.c`）
+建立可持续的崩溃挖掘能力。环境限制：WSL 无 `clang`、无 `afl-fuzz`，
+故走**自研 fork+mutation driver + ASan/UBSan/LSan** 路线，同时为每个
+目标保留 `LLVMFuzzerTestOneInput` 入口，装了 clang 的机器可直接切
+覆盖率引导（docs/FUZZING.md §8）。
+
+| 内容 | 说明 |
+|------|------|
+| `tests/fuzz/fuzz_driver.{c,h}` | 语料装载（目录或内置）、变异（位翻/改字节/插入/删除/拼接/截断/清零）、**批处理 fork**（默认 16 输入/子进程，`MAP_SHARED` 槽位发布当前下标用于崩溃归因）、per-input `setitimer` 看门狗、finding 落地为可复现输入。子进程用 `exit()` 而非 `_exit()` 以便 LSan 每批检查泄漏 |
+| `tests/fuzz/fuzz_scan_unpack.c` | L2 解包目标：`magic_type_id` 留 0 以覆盖头部探测兜底；sink 内再次调用 `scan_unpack_run` 覆盖递归；配置收紧（深度 2 / 条目 8 / 字节 1MB / 单条目 128KB / 膨胀比 32 / 200ms）；内置语料用 libarchive 写 API 在内存生成真实 zip、嵌套 zip、tar（含 symlink+dir）、gzip + 截断/残缺两个畸形样本，仓库零二进制 fixture |
+| `tests/fuzz/meson.build` + `enable_fuzz` | `-Denable_fuzz=true` 构建；`scripts/run_fuzz.sh` 一键 configure（`-Db_sanitize=address,undefined`）+ 构建 + 运行 |
+| `docs/FUZZING.md` | 为何自研、快速开始、自检命令、driver 设计要点、覆盖清单、已跑结果、新目标接入模板、libFuzzer 切换方法 |
+| `-V` 自检 + `FUZZ_REPORT_STATS` | `-V` 逐语料未变异跑一遍；`FUZZ_REPORT_STATS=1` 打印 `scan_unpack` 统计，用来证明输入真的走到了解包路径（嵌套 zip 语料显示 `identified=2 / children=4`）；`-t 1` 负向对照可复现「看门狗 + finding 落地」链路 |
+
+结果：20 000 输入（ASan+UBSan+LSan）0 crash / 0 timeout / 0 failure，
+~487 exec/s；批处理把吞吐从逐输入 fork 的 ~95 exec/s 提到 ~485 exec/s。
+开发期 harness 自身被 ASan 抓到 2 个缺陷（内置语料数组越界写、变异器
+base/len 取不同下标导致堆越界读），均已修复。
+
+诚实边界：无覆盖率反馈的变异效率远低于 libFuzzer，**只能证明「没崩」**，
+不能替代覆盖率统计；后续目标候选：`parser/http_parser.c`（chunked 解码
+历史上出过两次缺陷）、`scan_l0`、`meta_*` 各协议解析器。
 
 ---
 

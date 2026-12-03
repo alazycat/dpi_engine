@@ -68,3 +68,7 @@ vgcore.*
 credentials*.json
 *.pem
 *.key
+
+# Fuzz findings (crash inputs) and fuzz build dir
+fuzz-findings/
+build-fuzz/
