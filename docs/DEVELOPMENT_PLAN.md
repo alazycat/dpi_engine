@@ -233,7 +233,7 @@ test_metadata_output 无告警。
 ### 1.11 阶段 9「共享解析层扩展与 FTP 文件传输检测」完成记录（2026-12-02）
 
 用户临时插入任务系列（每步带测试），横跨 parser/filexfer 两层，
-11 个提交。背景：`src/parser/` 为 2026-12-01 重构建立的共享裸字节
+12 个提交。背景：`src/parser/` 为 2026-12-01 重构建立的共享裸字节
 解析层（此前仅 http_parser 一个模块、无独立测试）。
 
 | 提交 | 内容 |
@@ -248,6 +248,7 @@ test_metadata_output 无告警。
 | `3510b06` | **ftp_parser 边界加固**：修 3 处边界缺陷——command 第 5 字符不再写死空格（`"RETR\r\n"` 无参命令漏判）；227/150 NULL 参数误返 ENOENT 改 EINVAL；新增第 4 字符非数字检查防 `"2277"`/`"1500"` 前缀误判；test_ftp_parser 11→23 用例 |
 | `7c0bb09` | **chunked 解码统一**：http_file_handler 内嵌约 150 行状态机整体迁移至 parser 层（`http_chunked_decoder_t` + init/feed 增量 API，emit 回调透传失败码，complete 出参），CHUNKED 分支改调 feed 行为零变化，`http_parse_chunk_size` 随迁导出（测试引用零改动链接切换）；`decode_http_chunked` 纯函数保留；**修复迁移暴露的存量缺陷**（内嵌实现同样存在、既有测试未覆盖）：partial 缓冲完成 size 行解析后 `ptr = data + available`（复制字节数）——size 行仅消耗新数据的部分字节，行后紧随 payload 被吞，改为 `data + (line_len - 旧缓冲长度)`；test_parser 新增 decoder 组 6 用例（44→50） |
 | `71e25d2` | **上传多文件 part**：串行多 transfer 模型，每文件独立还原流+独立 MD5。接口加 `FILE_PROCESS_FILE_SWITCH` + 可选 `next_file_info()` 回调；handler 上传管线重构为 DATA/HEADERS/FIELD 三相流状态机——delimiter 后增量解析 part 头（filename=→换文件、纯表单字段丢 body、仅 `--boundary` 终界 COMPLETE），换文件时未消耗流存 per-state backlog（detector 以 data==NULL 触发 flush）；修复两个存量缺陷：空行检测比较整个 hdr_buf 累积长度而非当前行（多行头区永不触发空行，旧单文件路径未覆盖未暴露）、delimiter 行尾 CRLF（RFC 2046 padding）未跳过致头区首空行误判（含跨包拆分）；detector 经 `detector_run_upload_pipeline` 驱动：SWITCH→FILE_END 收旧→handler state 所有权转移至新 transfer（跳过 set_mode，其 memset 会毁 backlog/phase）→FILE_START 开新→flush；顺带解除"文件 part 头必须在起始包"限制（仅首 part 保留）；parser 导出 `http_header_param` 供 filename 提取；test_http_file_handler 24→27、test_file_detector 新增双文件端到端（2 start/2 complete/failed=0） |
+| `9ab0635` | **FTP 端口映射表按连接分片**：条目挂控制连接客户端 IP（struct dpi_ip_addr，v4/v6）+ has_cmd 标志——PORT/227 立即入占位条目、RETR/STOR 绑本连接最新未绑占位（刷新时间戳供 150 选最新）、150 补本连接最新已绑条目、数据流查表要求端口任侧匹配 **且** src_ip==归属 IP。消除三处串扰：static pending_port 进程级单槽被并发连接错绑（A 的 RETR 绑走 B 刚宣告的端口）、查表仅按端口（第三方流量误命中）、150 补全表最新条目；顺带删除旧 find 的死代码分支（同端口双侧匹配 continue）；残留歧义（注记）：同客户端地址并发复用同一数据端口；PORT/227 包未观测到则命令无法关联（同旧版）；test_ftp_file_handler 4→7（双控制连接交错不串扰/150 仅归属本连接/同端口不同客户端按地址消歧）；测试要点：端口映射表进程级全局，用例间用不同 owner IP 隔离残留条目 |
 
 验证：WSL 全量 **33/33** 测试组绿（30 + test_parser/test_ftp_parser/
 test_ftp_file_handler 三组新增）；ASan 复核 parser/ftp/detector/
@@ -256,8 +257,11 @@ http/file_handler 全部受影响组无告警（其中一次 ASan 抓到测试
 33/33 绿 + ASan 受影响组绿（ASan 既有失败 test_dpi_engine/
 test_get_protocol_category_unknown 段错误为 nDPI 越界 category
 查询的存量问题，经 stash 对照确认与 filexfer 改动无关）。
+分片提交（`9ab0635`）后复验：33/33 绿 + ASan 32/33（唯一失败
+同上存量项）。
 
-遗留候选：控制连接并发传输的映射表按连接分片。
+1.9 节系列遗留候选至此全部关闭（chunked 下载、上传多文件、
+映射表分片），无新增遗留。
 
 ---
 
