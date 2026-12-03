@@ -190,7 +190,7 @@ static void test_disabled_events_noop(void **state)
     /* Disabled channels must ignore events without crashing */
     scan_output_scan_event(&ctx, &result);
     scan_output_error_event(2, "enoent", 10);
-    scan_output_timeout_event(3, "budget_exceeded");
+    scan_output_timeout_event(3, "budget_exceeded", NULL);
     scan_output_flush();
     assert_false(scan_output_enabled());
 }
@@ -331,7 +331,7 @@ static void test_scan_error_and_timeout_events(void **state)
     assert_int_equal(scan_output_init(g_test_dir, 0), DPI_SUCCESS);
 
     scan_output_error_event(43, "enoent", 95);
-    scan_output_timeout_event(44, "budget_exceeded");
+    scan_output_timeout_event(44, "budget_exceeded", NULL);
     scan_output_flush();
 
     assert_true(scan_output_get_path(path, sizeof(path)));
@@ -505,7 +505,7 @@ static void test_null_reason_defaults(void **state)
     assert_int_equal(scan_output_init(g_test_dir, 0), DPI_SUCCESS);
 
     scan_output_error_event(20, NULL, 1);
-    scan_output_timeout_event(21, NULL);
+    scan_output_timeout_event(21, NULL, NULL);
     scan_output_flush();
 
     assert_true(scan_output_get_path(path, sizeof(path)));
@@ -514,6 +514,36 @@ static void test_null_reason_defaults(void **state)
                               "\"file_id\":20,\"reason\":\"unknown\""));
     assert_non_null(strstr(content, "\"event\":\"scan_timeout\","
                               "\"file_id\":21,"
+                              "\"reason\":\"budget_exceeded\""));
+}
+
+static void test_timeout_event_magic_preserved(void **state)
+{
+    char path[512];
+    char content[1024];
+    struct scan_file_result partial;
+
+    (void)state;
+
+    assert_int_equal(scan_output_init(g_test_dir, 0), DPI_SUCCESS);
+
+    /* Budget ran out after the magic check: the identified type is
+     * kept in the timeout event (design §8) */
+    memset(&partial, 0, sizeof(partial));
+    snprintf(partial.magic_name, sizeof(partial.magic_name), "PNG");
+    scan_output_timeout_event(44, "budget_exceeded", &partial);
+
+    /* No partial result: no magic_type field */
+    scan_output_timeout_event(45, "budget_exceeded", NULL);
+    scan_output_flush();
+
+    assert_true(scan_output_get_path(path, sizeof(path)));
+    read_file(path, content, sizeof(content));
+    assert_non_null(strstr(content, "\"event\":\"scan_timeout\","
+                              "\"file_id\":44,\"reason\":\"budget_exceeded\","
+                              "\"magic_type\":\"PNG\""));
+    assert_non_null(strstr(content, "\"event\":\"scan_timeout\","
+                              "\"file_id\":45,"
                               "\"reason\":\"budget_exceeded\""));
 }
 
@@ -616,6 +646,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_multiple_reasons_order, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_malicious_empty_label_omits_field, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_null_reason_defaults, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_timeout_event_magic_preserved, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_no_rotation_when_disabled, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_multi_rotation_seq2, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_rotate_open_failure_disables, dir_setup, dir_teardown),

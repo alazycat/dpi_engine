@@ -63,6 +63,7 @@ static struct scan_stats {
     uint64_t verdict_malicious;
     uint64_t events_failed_skipped;
     uint64_t scan_errors;
+    uint64_t scan_timeouts;
 } g_stats;
 
 /* Bounded FIFO of pending file contexts (scan storm backpressure) */
@@ -604,12 +605,17 @@ static void process_one(const struct scan_file_ctx *item)
     memset(&result, 0, sizeof(result));
     g_stats.files_scanned++;
 
-    /* scan_timeout_ms budget note: L0 reads are bounded by sampling caps,
-     * so per-file time is milliseconds in practice. A hard watchdog for
-     * pathological filesystems would need a worker thread - future work
-     * (design §8 first-version simplification). */
+    /* Per-file wall-time budget: scan_l0 checks the clock between read
+     * chunks and aborts with -DPI_ETIMEOUT (design §8). Results filled
+     * so far (magic type) stay in the result for the timeout event. */
     ret = scan_l0_run(item, &result);
     result.scan_us = now_us() - t0;
+
+    if (ret == -DPI_ETIMEOUT) {
+        g_stats.scan_timeouts++;
+        scan_output_timeout_event(item->file_id, "budget_exceeded", &result);
+        return;
+    }
 
     if (ret != DPI_SUCCESS) {
         g_stats.scan_errors++;
@@ -670,6 +676,7 @@ static void output_stats(void)
              (unsigned long)g_stats.events_failed_skipped);
     LOG_INFO("  Tail parse errors:  %lu", (unsigned long)ts.parse_errors);
     LOG_INFO("  Scan errors:        %lu", (unsigned long)g_stats.scan_errors);
+    LOG_INFO("  Scan timeouts:      %lu", (unsigned long)g_stats.scan_timeouts);
     LOG_INFO("  TI md5 black/white: %u/%u", rs.black_md5, rs.white_md5);
     LOG_INFO("  TI sha256 b/w:      %u/%u",
              rs.black_sha256, rs.white_sha256);
@@ -796,6 +803,7 @@ int main(int argc, char **argv)
     l0_cfg.entropy_high = g_app_config.entropy_high;
     l0_cfg.magic_sample_kb = g_app_config.magic_sample_kb;
     l0_cfg.entropy_sample_mb = 1;
+    l0_cfg.scan_timeout_ms = g_app_config.scan_timeout_ms;
     scan_l0_set_config(&l0_cfg);
 
     ret = scan_output_init(g_app_config.output_dir,

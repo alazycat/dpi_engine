@@ -42,11 +42,30 @@ static struct scan_l0_config g_cfg = {
     .entropy_high = 7.5,
     .magic_sample_kb = 64,
     .entropy_sample_mb = 1,
+    .scan_timeout_ms = 0,
 };
 
 /* ============================================================================
  * Internal Functions
  * ============================================================================ */
+
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)(ts.tv_nsec / 1000);
+}
+
+/** Wall-time budget check (0 = unlimited); checked between read chunks
+ *  so a pathological filesystem cannot stall the single scan thread */
+static bool budget_exceeded(uint64_t t0)
+{
+    if (g_cfg.scan_timeout_ms == 0) {
+        return false;
+    }
+    return (now_us() - t0) > (uint64_t)g_cfg.scan_timeout_ms * 1000ull;
+}
 
 static bool category_exempt(file_category_t cat)
 {
@@ -94,7 +113,7 @@ static double entropy_from_counts(const uint64_t counts[256], uint64_t total)
 
 /** Read [offset, offset+min(cap, avail)) into the counters */
 static int count_range(int fd, uint64_t offset, uint64_t cap,
-                       uint64_t counts[256], uint64_t *total)
+                       uint64_t counts[256], uint64_t *total, uint64_t t0)
 {
     static uint8_t buf[L0_READ_BUF];
     uint64_t remaining = cap;
@@ -123,6 +142,10 @@ static int count_range(int fd, uint64_t offset, uint64_t cap,
         }
         *total += (uint64_t)n;
         remaining -= (uint64_t)n;
+
+        if (budget_exceeded(t0)) {
+            return -DPI_ETIMEOUT;
+        }
     }
 
     return DPI_SUCCESS;
@@ -131,7 +154,7 @@ static int count_range(int fd, uint64_t offset, uint64_t cap,
 /**
  * @brief Sampled entropy: whole file when small, else head/mid/tail segments
  */
-static int file_entropy(int fd, uint64_t file_size, double *out)
+static int file_entropy(int fd, uint64_t file_size, double *out, uint64_t t0)
 {
     uint64_t counts[256];
     uint64_t total = 0;
@@ -146,22 +169,22 @@ static int file_entropy(int fd, uint64_t file_size, double *out)
     }
 
     if (file_size <= seg * 3) {
-        ret = count_range(fd, 0, file_size, counts, &total);
+        ret = count_range(fd, 0, file_size, counts, &total, t0);
         if (ret != DPI_SUCCESS) {
             return ret;
         }
     } else {
         /* Head / middle / tail segments defeat evasion that hides the
          * high-entropy payload away from the file head */
-        ret = count_range(fd, 0, seg, counts, &total);
+        ret = count_range(fd, 0, seg, counts, &total, t0);
         if (ret != DPI_SUCCESS) {
             return ret;
         }
-        ret = count_range(fd, file_size / 2 - seg / 2, seg, counts, &total);
+        ret = count_range(fd, file_size / 2 - seg / 2, seg, counts, &total, t0);
         if (ret != DPI_SUCCESS) {
             return ret;
         }
-        ret = count_range(fd, file_size - seg, seg, counts, &total);
+        ret = count_range(fd, file_size - seg, seg, counts, &total, t0);
         if (ret != DPI_SUCCESS) {
             return ret;
         }
@@ -273,6 +296,7 @@ int scan_l0_run(const struct scan_file_ctx *ctx, struct scan_file_result *result
     const file_type_info_t *actual = NULL;
     const char *ti_label = NULL;
     uint64_t file_size;
+    uint64_t t0 = now_us();
     struct stat st;
     scan_ti_hit_t ti;
     int fd;
@@ -303,11 +327,18 @@ int scan_l0_run(const struct scan_file_ctx *ctx, struct scan_file_result *result
         return ret;
     }
 
+    /* Budget checkpoint: magic_name (if identified) stays in the result
+     * for the scan_timeout event (design §8) */
+    if (budget_exceeded(t0)) {
+        close(fd);
+        return -DPI_ETIMEOUT;
+    }
+
     /* 2. Entropy analysis */
     {
         double h = 0.0;
 
-        ret = file_entropy(fd, file_size, &h);
+        ret = file_entropy(fd, file_size, &h, t0);
         if (ret != DPI_SUCCESS) {
             close(fd);
             return ret;

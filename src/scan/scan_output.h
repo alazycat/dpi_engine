@@ -88,10 +88,16 @@ void scan_output_error_event(uint64_t file_id, const char *reason,
 /**
  * @brief Record a budget overrun (event=scan_timeout)
  *
+ * When the L0 stage already identified the magic type before the budget
+ * ran out, pass the partial result to keep it in the event (design §8);
+ * pass NULL otherwise.
+ *
  * @param file_id File identifier from the restore event
  * @param reason Short machine-readable cause ("budget_exceeded", ...)
+ * @param result Partial result with magic_name filled (may be NULL)
  */
-void scan_output_timeout_event(uint64_t file_id, const char *reason);
+void scan_output_timeout_event(uint64_t file_id, const char *reason,
+                               const struct scan_file_result *result);
 
 #ifdef __cplusplus
 }

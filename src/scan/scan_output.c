@@ -30,7 +30,7 @@
 /* Single consumer thread (file scan process main loop): no locking. */
 static FILE *g_fp;
 static char g_base[SCAN_OUT_PATH_LEN];    /* path without extension suffix */
-static char g_path[SCAN_OUT_PATH_LEN];    /* current file path */
+static char g_path[SCAN_OUT_PATH_LEN + 32]; /* + rotate suffix headroom */
 static uint64_t g_bytes_written;
 static uint32_t g_rotate_seq;
 static uint64_t g_rotate_bytes;           /* 0 = no rotation */
@@ -354,10 +354,11 @@ void scan_output_error_event(uint64_t file_id, const char *reason,
     write_line(line);
 }
 
-void scan_output_timeout_event(uint64_t file_id, const char *reason)
+void scan_output_timeout_event(uint64_t file_id, const char *reason,
+                               const struct scan_file_result *result)
 {
     char ts[32];
-    char line[256];
+    char line[512];
     int n;
 
     if (!g_enabled || g_fp == NULL) {
@@ -368,9 +369,23 @@ void scan_output_timeout_event(uint64_t file_id, const char *reason)
 
     n = snprintf(line, sizeof(line),
                  "{\"ts\":\"%s\",\"event\":\"scan_timeout\","
-                 "\"file_id\":%lu,\"reason\":\"%s\"}\n",
+                 "\"file_id\":%lu,\"reason\":\"%s\"",
                  ts, (unsigned long)file_id,
                  reason != NULL ? reason : "budget_exceeded");
+    if (n < 0 || (size_t)n >= sizeof(line)) {
+        return;
+    }
+
+    /* Magic identified before the budget ran out: keep it in the event */
+    if (result != NULL && result->magic_name[0] != '\0') {
+        n += snprintf(line + n, sizeof(line) - (size_t)n,
+                      ",\"magic_type\":\"%s\"", result->magic_name);
+        if (n < 0 || (size_t)n >= sizeof(line)) {
+            return;
+        }
+    }
+
+    n += snprintf(line + n, sizeof(line) - (size_t)n, "}\n");
     if (n < 0 || (size_t)n >= sizeof(line)) {
         return;
     }
