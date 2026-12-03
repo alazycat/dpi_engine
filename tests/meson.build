@@ -16,6 +16,8 @@ simple_test_sources = [
   'unit/test_fr_main.c',
   'unit/test_fr_output.c',
   'unit/test_scan_tail.c',
+  'unit/test_scan_repute.c',
+  'unit/test_scan_l0.c',
   'unit/test_ipv6_parse.c',
   'unit/test_ipv6_hash.c',
   'unit/test_metadata_output.c',
