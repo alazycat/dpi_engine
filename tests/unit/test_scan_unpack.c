@@ -38,7 +38,10 @@
 static char s_temp_dir[256];
 static char s_work_dir[256];
 static struct scan_file_ctx s_children[MAX_CAPTURED];
+static struct scan_file_ctx s_children2[MAX_CAPTURED];
 static int s_child_count;
+static int s_child2_count;
+static int s_capture_slot;   /* 0 = level 1 buffer, 1 = level 2 buffer */
 static int s_sink_result;
 
 static void make_config(struct scan_unpack_config *cfg)
@@ -99,17 +102,27 @@ static int capture_submit(const struct scan_file_ctx *child, void *user)
     if (s_sink_result != DPI_SUCCESS) {
         return s_sink_result; /* backpressure */
     }
-    if (s_child_count < MAX_CAPTURED) {
-        s_children[s_child_count] = *child;
+    if (s_capture_slot == 0) {
+        if (s_child_count < MAX_CAPTURED) {
+            s_children[s_child_count] = *child;
+        }
+        s_child_count++;
+    } else {
+        if (s_child2_count < MAX_CAPTURED) {
+            s_children2[s_child2_count] = *child;
+        }
+        s_child2_count++;
     }
-    s_child_count++;
     return DPI_SUCCESS;
 }
 
 static void reset_capture(void)
 {
     memset(s_children, 0, sizeof(s_children));
+    memset(s_children2, 0, sizeof(s_children2));
     s_child_count = 0;
+    s_child2_count = 0;
+    s_capture_slot = 0;
     s_sink_result = DPI_SUCCESS;
 }
 
@@ -237,6 +250,31 @@ static void make_many(const char *path, int count)
         snprintf(data, sizeof(data), "d%d", i);
         write_entry(a, name, AE_IFREG, data, strlen(data), NULL);
     }
+    writer_close(a);
+}
+
+/* Outer zip containing a real inner zip plus a plain file */
+static void make_nested_zip(const char *path)
+{
+    char inner[512];
+    uint8_t buf[8192];
+    size_t n;
+    FILE *fp;
+    struct archive *a;
+
+    snprintf(inner, sizeof(inner), "%s/inner.zip", s_work_dir);
+    make_zip(inner, false);
+
+    fp = fopen(inner, "rb");
+    assert_non_null(fp);
+    n = fread(buf, 1, sizeof(buf), fp);
+    fclose(fp);
+    assert_true(n > 0);
+
+    a = writer_new(path, true, false);
+    assert_non_null(a);
+    write_entry(a, "inner.zip", AE_IFREG, buf, n, NULL);
+    write_entry(a, "top.txt", AE_IFREG, "top", 3, NULL);
     writer_close(a);
 }
 
@@ -802,6 +840,160 @@ static void test_cleanup_force_releases_queued_children(void **state)
     assert_false(dir_exists(s_temp_dir));
 }
 
+
+/* ============================================================================
+ * Recursion Tests (step 3)
+ * ============================================================================ */
+
+static void test_nested_zip_recurses_with_shared_budget(void **state)
+{
+    struct scan_unpack_config cfg;
+    struct scan_file_ctx ctx;
+    struct scan_file_result result;
+    char archive[512];
+    char root_dir[512];
+
+    (void)state;
+
+    make_config(&cfg);
+    assert_int_equal(scan_unpack_init(&cfg), DPI_SUCCESS);
+
+    snprintf(archive, sizeof(archive), "%s/outer.zip", s_work_dir);
+    make_nested_zip(archive);
+
+    run_stage(&ctx, &result, FILE_TYPE_ZIP, archive);
+    assert_int_equal(s_child_count, 2);
+    assert_string_equal(s_children[0].parent_entry, "e00000_inner.zip");
+
+    /* Second level: the extracted inner zip goes through the same stage */
+    s_capture_slot = 1;
+    {
+        struct scan_file_result inner_result;
+
+        memset(&inner_result, 0, sizeof(inner_result));
+        inner_result.magic_type_id = FILE_TYPE_ZIP;
+        assert_int_equal(scan_unpack_run(&s_children[0], &inner_result),
+                         DPI_SUCCESS);
+    }
+
+    assert_int_equal(s_child2_count, 2);
+    /* Sequence numbers are per tree, not per level */
+    assert_int_equal(s_children2[0].sub_id, 2);
+    assert_int_equal(s_children2[1].sub_id, 3);
+    assert_int_equal(s_children2[0].depth, 2);
+    assert_int_equal(s_children2[0].parent_file_id, 42);
+    /* Every level carries the same budget object and extraction root */
+    assert_non_null(s_children2[0].budget);
+    assert_true(s_children2[0].budget == s_children[0].budget);
+    snprintf(root_dir, sizeof(root_dir), "%s/42", s_temp_dir);
+    assert_true(strncmp(s_children2[0].path, root_dir, strlen(root_dir)) == 0);
+
+    /* Release the whole tree level by level: the dir dies with the last ref */
+    scan_unpack_release(&ctx);
+    scan_unpack_release(&s_children[0]);
+    scan_unpack_release(&s_children[1]);
+    assert_true(dir_exists(root_dir));
+    scan_unpack_release(&s_children2[0]);
+    assert_true(dir_exists(root_dir));
+    scan_unpack_release(&s_children2[1]);
+    assert_false(dir_exists(root_dir));
+}
+
+static void test_depth_limit_stops_recursion(void **state)
+{
+    struct scan_unpack_config cfg;
+    struct scan_file_ctx ctx;
+    struct scan_file_result result;
+    char archive[512];
+
+    (void)state;
+
+    make_config(&cfg);
+    cfg.max_depth = 1;
+    assert_int_equal(scan_unpack_init(&cfg), DPI_SUCCESS);
+
+    snprintf(archive, sizeof(archive), "%s/outer.zip", s_work_dir);
+    make_nested_zip(archive);
+
+    run_stage(&ctx, &result, FILE_TYPE_ZIP, archive);
+    assert_int_equal(s_child_count, 2);
+
+    s_capture_slot = 1;
+    {
+        struct scan_file_result inner_result;
+
+        memset(&inner_result, 0, sizeof(inner_result));
+        inner_result.magic_type_id = FILE_TYPE_ZIP;
+        assert_int_equal(scan_unpack_run(&s_children[0], &inner_result),
+                         DPI_SUCCESS);
+        assert_int_equal(s_child2_count, 0);
+        assert_int_equal(inner_result.reason_count, 1);
+        assert_string_equal(inner_result.reasons[0], "archive_depth_limit");
+    }
+}
+
+static void test_cross_depth_entry_quota(void **state)
+{
+    struct scan_unpack_config cfg;
+    struct scan_file_ctx ctx;
+    struct scan_file_result result;
+    char archive[512];
+
+    (void)state;
+
+    make_config(&cfg);
+    cfg.max_entries = 2;
+    assert_int_equal(scan_unpack_init(&cfg), DPI_SUCCESS);
+
+    snprintf(archive, sizeof(archive), "%s/outer.zip", s_work_dir);
+    make_nested_zip(archive);
+
+    /* Level 1 consumes the whole quota: two children, no reason */
+    run_stage(&ctx, &result, FILE_TYPE_ZIP, archive);
+    assert_int_equal(s_child_count, 2);
+    assert_int_equal(result.reason_count, 0);
+
+    /* Level 2 inherits the exhausted budget instead of a fresh one */
+    s_capture_slot = 1;
+    {
+        struct scan_file_result inner_result;
+
+        memset(&inner_result, 0, sizeof(inner_result));
+        inner_result.magic_type_id = FILE_TYPE_ZIP;
+        assert_int_equal(scan_unpack_run(&s_children[0], &inner_result),
+                         DPI_SUCCESS);
+        assert_int_equal(s_child2_count, 0);
+        assert_int_equal(inner_result.reason_count, 1);
+        assert_string_equal(inner_result.reasons[0], "archive_entries_limit");
+    }
+}
+
+static void test_startup_sweep_removes_stale_trees(void **state)
+{
+    struct scan_unpack_config cfg;
+    char stale_dir[512];
+    char stale_file[600];
+    FILE *fp;
+
+    (void)state;
+
+    /* A previous run crashed: an extraction tree is still on disk */
+    assert_int_equal(mkdir(s_temp_dir, 0700), 0);
+    snprintf(stale_dir, sizeof(stale_dir), "%s/999", s_temp_dir);
+    assert_int_equal(mkdir(stale_dir, 0700), 0);
+    snprintf(stale_file, sizeof(stale_file), "%s/e00000_leftover.bin",
+             stale_dir);
+    fp = fopen(stale_file, "wb");
+    assert_non_null(fp);
+    fclose(fp);
+
+    make_config(&cfg);
+    assert_int_equal(scan_unpack_init(&cfg), DPI_SUCCESS);
+
+    assert_false(dir_exists(stale_dir));
+    assert_true(dir_exists(s_temp_dir));
+}
+
 /* ============================================================================
  * Main
  * ============================================================================ */
@@ -846,6 +1038,14 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_release_lifecycle_removes_tree,
                                         setup, teardown),
         cmocka_unit_test_setup_teardown(test_cleanup_force_releases_queued_children,
+                                        setup, teardown),
+        cmocka_unit_test_setup_teardown(test_nested_zip_recurses_with_shared_budget,
+                                        setup, teardown),
+        cmocka_unit_test_setup_teardown(test_depth_limit_stops_recursion,
+                                        setup, teardown),
+        cmocka_unit_test_setup_teardown(test_cross_depth_entry_quota,
+                                        setup, teardown),
+        cmocka_unit_test_setup_teardown(test_startup_sweep_removes_stale_trees,
                                         setup, teardown),
     };
 

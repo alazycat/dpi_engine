@@ -5,12 +5,12 @@
  *
  * Design: docs/FILE_SCAN_L2_UNPACK_DESIGN.md
  *
- * Step 2 scope: single-layer extraction. Archives are identified from
- * the type L0 already resolved, regular-file entries are written into a
- * private temp tree under a flat sanitized name, hashed on the way out
- * (so the child's reputation lookup works) and submitted back to the
- * queue. Recursion, the cross-depth budget and the startup sweep arrive
- * with step 3.
+ * Archives are identified from the type L0 already resolved, regular-file
+ * entries are written into a private temp tree under a flat sanitized
+ * name, hashed on the way out (so the child's reputation lookup works)
+ * and submitted back to the queue. Nested archives recurse up to
+ * unpack_max_depth, and every level shares one budget object (entries,
+ * bytes, wall time), so a recursion bomb cannot multiply the limits.
  *
  * Open policy (design §3, "raw 防呆"): the raw format is registered
  * only for gz/bz2/xz, and only counts when a decompression filter
@@ -209,6 +209,42 @@ static void purge_dir(const char *dir)
         }
         if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
             unlink(path);
+        }
+    }
+
+    closedir(dp);
+}
+
+/* Remove leftover extraction trees from a previous run (design §8):
+ * without this a crash leaves up to unpack_max_bytes per root on disk */
+static void sweep_temp_root(void)
+{
+    DIR *dp;
+    struct dirent *de;
+
+    dp = opendir(s_state.temp_dir);
+    if (dp == NULL) {
+        return;
+    }
+
+    while ((de = readdir(dp)) != NULL) {
+        char dir[UNPACK_TEMP_DIR_LEN + 256];
+        struct stat st;
+
+        if (de->d_name[0] == '.') {
+            continue;
+        }
+        if (snprintf(dir, sizeof(dir), "%s/%s", s_state.temp_dir,
+                     de->d_name) >= (int)sizeof(dir)) {
+            continue;
+        }
+        if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            continue;
+        }
+
+        purge_dir(dir);
+        if (rmdir(dir) == 0) {
+            s_stats.tmp_dirs_removed++;
         }
     }
 
@@ -724,6 +760,7 @@ int scan_unpack_init(const struct scan_unpack_config *cfg)
 
     memset(&s_stats, 0, sizeof(s_stats));
     s_state.configured = true;
+    sweep_temp_root();
 
     LOG_INFO("Unpack: L2 stage configured (temp=%s, depth=%u, entries=%u, "
              "bytes=%llu)", s_state.temp_dir, s_state.max_depth,
@@ -784,10 +821,6 @@ int scan_unpack_run(const struct scan_file_ctx *ctx,
     if (!s_state.configured || s_state.submit == NULL) {
         return DPI_SUCCESS;
     }
-    /* Step 2 extracts a single layer only; step 3 lifts this */
-    if (ctx->depth > 0) {
-        return DPI_SUCCESS;
-    }
     if (ctx->depth >= s_state.max_depth) {
         scan_result_add_reason(result, REASON_DEPTH_LIMIT);
         return DPI_SUCCESS;
@@ -813,7 +846,12 @@ int scan_unpack_run(const struct scan_file_ctx *ctx,
         return DPI_SUCCESS;
     }
 
-    budget = budget_find(ctx->file_id);
+    /* Children carry the tree budget straight away; a top-level context
+     * resolves through the registry (design §4.3) */
+    budget = ctx->budget;
+    if (budget == NULL) {
+        budget = budget_find(ctx->file_id);
+    }
     if (budget == NULL) {
         budget = budget_create(ctx->file_id);
     }
