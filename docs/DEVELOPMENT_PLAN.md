@@ -280,6 +280,15 @@ D2 JSONL tail 分发、D3 首版 L0 轻量层），§11 顺序 5 步推进（每
 test_get_protocol_category_unknown 为 nDPI 存量问题）；集成测试
 13/13。全程零编译警告。
 
+后续增强（同日）：
+
+| 提交 | 内容 |
+|------|------|
+| `45f317a` | scan_tail/scan_output 测试扩充 13→24、10→18；修复 scan_tail_poll(NULL) 先解引用后判空的段错误；轮转切换由"直接跳最新文件"改为 find_next 顺序走中间文件（对齐设计 §4.2 不丢事件语义） |
+| `04c2635` | scan_timeout_ms 预算真实执行：scan_l0 在 magic 读取后与熵每 64KB 块后检查时钟，超限返回 -DPI_ETIMEOUT；scan_output_timeout_event 携带已识别 magic_type；main 计入 scan_timeouts 统计 |
+| `4d7a585` | scan_l0 边界测试 12→24（symlink O_NOFOLLOW/EACCES/目录 read EISDIR/sha256 命中/黑优先/分段熵解析级精确断言 H({2/3,1/3})=0.918296/采样配置兜底等） |
+| 本次提交 | 设计 §4.3 模块补齐：scan_queue.{c,h} 从 file_scan_main 抽出为独立有界 FIFO（环形数组，push 满返回 false 即背压信号）；scan.h 落地 stage 注册 API（scan_stage_register/run_all/count/reset，scan_stage.c 实现，scan_l0_run 签名兼容 scan_stage_fn），main 改经注册表驱动 stage 链；output_stats 增加结果通道健康（enabled/DEGRADED）与当前文件路径；新增 test_scan_queue（8 用例：FIFO/背压/环形回绕/NULL 安全）与 test_scan_stage（8 用例：注册校验/满表/顺序聚合/短路错误/空表/l0 签名兼容） |
+
 ---
 
 ## 2. 开发项一：file_restore_main.c

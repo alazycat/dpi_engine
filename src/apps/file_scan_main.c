@@ -26,6 +26,7 @@
 #include "common/utils.h"
 #include "scan/scan.h"
 #include "scan/scan_tail.h"
+#include "scan/scan_queue.h"
 #include "scan/scan_repute.h"
 #include "scan/scan_l0.h"
 #include "scan/scan_output.h"
@@ -55,6 +56,9 @@ static time_t g_start_time;
 
 static scan_tail_t *g_tail;
 
+/* Bounded FIFO of pending file contexts (scan storm backpressure) */
+static scan_queue_t *g_queue;
+
 /* Process counters (design §9) */
 static struct scan_stats {
     uint64_t files_scanned;
@@ -65,12 +69,6 @@ static struct scan_stats {
     uint64_t scan_errors;
     uint64_t scan_timeouts;
 } g_stats;
-
-/* Bounded FIFO of pending file contexts (scan storm backpressure) */
-static struct scan_file_ctx *g_queue;
-static uint32_t g_queue_cap;
-static uint32_t g_queue_head;
-static uint32_t g_queue_count;
 
 /* ============================================================================
  * Application Configuration
@@ -383,44 +381,6 @@ static int setup_output_dir(void)
 }
 
 /* ============================================================================
- * Bounded FIFO Queue
- * ============================================================================ */
-
-static int queue_init(uint32_t depth)
-{
-    g_queue = calloc(depth, sizeof(struct scan_file_ctx));
-    if (g_queue == NULL) {
-        return -DPI_ENOMEM;
-    }
-    g_queue_cap = depth;
-    g_queue_head = 0;
-    g_queue_count = 0;
-    return DPI_SUCCESS;
-}
-
-static void queue_cleanup(void)
-{
-    free(g_queue);
-    g_queue = NULL;
-    g_queue_cap = 0;
-    g_queue_head = 0;
-    g_queue_count = 0;
-}
-
-static void queue_pop(struct scan_file_ctx *out)
-{
-    *out = g_queue[g_queue_head];
-    g_queue_head = (g_queue_head + 1) % g_queue_cap;
-    g_queue_count--;
-}
-
-static void queue_push(const struct scan_file_ctx *item)
-{
-    g_queue[(g_queue_head + g_queue_count) % g_queue_cap] = *item;
-    g_queue_count++;
-}
-
-/* ============================================================================
  * Restore JSONL Event Parsing
  * ============================================================================ */
 
@@ -555,7 +515,7 @@ static int on_restore_line(void *user, const char *line, size_t len)
         return SCAN_TAIL_CB_CONSUME;
     }
 
-    if (g_queue_count >= g_queue_cap) {
+    if (scan_queue_full(g_queue)) {
         /* Backpressure: the line stays on disk in the restore JSONL */
         return SCAN_TAIL_CB_BACKPRESSURE;
     }
@@ -568,7 +528,7 @@ static int on_restore_line(void *user, const char *line, size_t len)
     dpi_strlcpy(item.md5_hex, md5_hex, sizeof(item.md5_hex));
     dpi_strlcpy(item.sha256_hex, sha256_hex, sizeof(item.sha256_hex));
 
-    queue_push(&item);
+    scan_queue_push(g_queue, &item);
 
     return SCAN_TAIL_CB_CONSUME;
 }
@@ -607,8 +567,9 @@ static void process_one(const struct scan_file_ctx *item)
 
     /* Per-file wall-time budget: scan_l0 checks the clock between read
      * chunks and aborts with -DPI_ETIMEOUT (design §8). Results filled
-     * so far (magic type) stay in the result for the timeout event. */
-    ret = scan_l0_run(item, &result);
+     * so far (magic type) stay in the result for the timeout event.
+     * The stage chain (registered: l0) short-circuits on errors. */
+    ret = scan_stage_run_all(item, &result);
     result.scan_us = now_us() - t0;
 
     if (ret == -DPI_ETIMEOUT) {
@@ -649,6 +610,7 @@ static void output_stats(void)
 {
     struct scan_tail_stats ts;
     struct scan_repute_stats rs;
+    char out_path[SCAN_PATH_LEN * 2];
     time_t elapsed;
 
     if (g_tail != NULL) {
@@ -663,7 +625,8 @@ static void output_stats(void)
     LOG_INFO("=== File Scan Statistics ===");
     LOG_INFO("  Runtime:            %lu seconds", (unsigned long)elapsed);
     LOG_INFO("  Tail lag bytes:     %lu", (unsigned long)ts.lag_bytes);
-    LOG_INFO("  Queue depth:        %u/%u", g_queue_count, g_queue_cap);
+    LOG_INFO("  Queue depth:        %u/%u",
+             scan_queue_count(g_queue), scan_queue_capacity(g_queue));
     LOG_INFO("  Files scanned:      %lu",
              (unsigned long)g_stats.files_scanned);
     LOG_INFO("  Verdict clean:      %lu",
@@ -680,6 +643,13 @@ static void output_stats(void)
     LOG_INFO("  TI md5 black/white: %u/%u", rs.black_md5, rs.white_md5);
     LOG_INFO("  TI sha256 b/w:      %u/%u",
              rs.black_sha256, rs.white_sha256);
+    /* Result channel health: degraded = write failures disabled it and
+     * results are being dropped until restart (design §8) */
+    LOG_INFO("  Output channel:     %s",
+             scan_output_enabled() ? "enabled" : "DEGRADED (disabled)");
+    if (scan_output_get_path(out_path, sizeof(out_path))) {
+        LOG_INFO("  Output file:        %s", out_path);
+    }
     LOG_INFO("============================");
 }
 
@@ -806,6 +776,15 @@ int main(int argc, char **argv)
     l0_cfg.scan_timeout_ms = g_app_config.scan_timeout_ms;
     scan_l0_set_config(&l0_cfg);
 
+    /* Stage chain: L0 today; L1-L4 register here as they land */
+    ret = scan_stage_register("l0", scan_l0_run);
+    if (ret < 0) {
+        LOG_ERROR("Failed to register L0 stage: %s", dpi_strerror(ret));
+        scan_repute_cleanup();
+        config_cleanup();
+        return 1;
+    }
+
     ret = scan_output_init(g_app_config.output_dir,
                            g_app_config.output_rotate_mb);
     if (ret != DPI_SUCCESS) {
@@ -815,8 +794,8 @@ int main(int argc, char **argv)
         return 4;
     }
 
-    ret = queue_init(g_app_config.max_queue_depth);
-    if (ret != DPI_SUCCESS) {
+    g_queue = scan_queue_create(g_app_config.max_queue_depth);
+    if (g_queue == NULL) {
         LOG_ERROR("Failed to allocate scan queue (%u entries)",
                   g_app_config.max_queue_depth);
         scan_output_cleanup();
@@ -830,7 +809,7 @@ int main(int argc, char **argv)
     if (g_tail == NULL) {
         LOG_ERROR("Failed to create JSONL tail on %s",
                   g_app_config.input_dir);
-        queue_cleanup();
+        scan_queue_destroy(g_queue);
         scan_output_cleanup();
         scan_repute_cleanup();
         config_cleanup();
@@ -844,6 +823,7 @@ int main(int argc, char **argv)
     /* Main loop: poll tail -> scan queue -> idle sleep */
     while (!g_quit) {
         int consumed = 0;
+        struct scan_file_ctx item_buf;
         struct timespec ts = {
             .tv_sec = g_app_config.input_poll_ms / 1000,
             .tv_nsec = (long)(g_app_config.input_poll_ms % 1000) * 1000000L,
@@ -851,18 +831,15 @@ int main(int argc, char **argv)
 
         /* Backpressure: with a full queue, do not read the tail. Events
          * remain on disk in the restore JSONL (nothing is lost) */
-        if (g_queue_count < g_queue_cap) {
+        if (!scan_queue_full(g_queue)) {
             consumed = scan_tail_poll(g_tail);
             if (consumed < 0) {
                 LOG_WARN("Tail poll error: %s", dpi_strerror(consumed));
             }
         }
 
-        while (!g_quit && g_queue_count > 0) {
-            struct scan_file_ctx item;
-
-            queue_pop(&item);
-            process_one(&item);
+        while (!g_quit && scan_queue_pop(g_queue, &item_buf)) {
+            process_one(&item_buf);
         }
 
         /* Keep results observable during idle rounds */
@@ -903,7 +880,7 @@ int main(int argc, char **argv)
 
     scan_tail_save_state(g_tail);
     scan_tail_destroy(g_tail);
-    queue_cleanup();
+    scan_queue_destroy(g_queue);
     scan_output_cleanup();
     scan_repute_cleanup();
     config_cleanup();

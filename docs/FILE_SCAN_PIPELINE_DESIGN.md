@@ -106,6 +106,7 @@ Primary dpi_main ──IPC ring──> file_restore_main (Secondary, DPDK)
 |---|---|---|
 | `scan_tail.c/h` | JSONL tail 状态机 + offset 状态文件 | common |
 | `scan_queue.c/h` | 有界 FIFO + 背压 | common |
+| `scan_stage.c` | stage 注册表实现（API 声明于 `scan.h`） | common |
 | `scan_repute.c/h` | TI 名单装载（启动 + SIGHUP 热重载）与 md5/sha256 查表 | common（dpi_hash） |
 | `scan_l0.c/h` | L0 三检查 + verdict 聚合 | common, file_magic |
 | `scan_output.c/h` | 结果 JSONL 写入 + 大小轮转 | common |

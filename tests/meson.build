@@ -16,6 +16,8 @@ simple_test_sources = [
   'unit/test_fr_main.c',
   'unit/test_fr_output.c',
   'unit/test_scan_tail.c',
+  'unit/test_scan_queue.c',
+  'unit/test_scan_stage.c',
   'unit/test_scan_repute.c',
   'unit/test_scan_l0.c',
   'unit/test_scan_output.c',

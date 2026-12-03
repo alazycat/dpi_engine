@@ -76,6 +76,55 @@ struct scan_file_result {
 /** Append a reason (silently dropped when full; never fatal) */
 void scan_result_add_reason(struct scan_file_result *result, const char *reason);
 
+/* ============================================================================
+ * Stage Registry (design §4.3: unified stage interface, L1-L4 reserved;
+ * first version registers only the L0 stage)
+ * ============================================================================ */
+
+#define SCAN_STAGE_NAME_LEN     32
+#define SCAN_STAGE_MAX          8
+
+/**
+ * Stage contract: fill the result for one file. Stages run in
+ * registration order and append reasons; each stage owns its own
+ * verdict aggregation rules (scan_l0 owns the L0 rules today).
+ * A negative dpi_errno aborts the chain (e.g. the file cannot be
+ * read at all); partial results stay valid for the caller.
+ */
+typedef int (*scan_stage_fn)(const struct scan_file_ctx *ctx,
+                             struct scan_file_result *result);
+
+/**
+ * @brief Register a detection stage (kept across the process lifetime)
+ * @param name Short stage tag ("l0"; copied internally)
+ * @param fn Stage entry point
+ * @return Current stage count, or negative dpi_errno
+ *         (-DPI_EINVAL for bad args, -DPI_ENOMEM when the registry is full)
+ */
+int scan_stage_register(const char *name, scan_stage_fn fn);
+
+/**
+ * @brief Run all registered stages in order on one file
+ *
+ * First failing stage aborts the chain and its error is returned.
+ * With no stages registered this succeeds vacuously.
+ *
+ * @return DPI_SUCCESS (all stages ran), negative dpi_errno from the
+ *         aborting stage, or -DPI_EINVAL for bad arguments
+ */
+int scan_stage_run_all(const struct scan_file_ctx *ctx,
+                       struct scan_file_result *result);
+
+/**
+ * @brief Number of registered stages
+ */
+int scan_stage_count(void);
+
+/**
+ * @brief Drop all registrations (test isolation only)
+ */
+void scan_stage_reset(void);
+
 #ifdef __cplusplus
 }
 #endif

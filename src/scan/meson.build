@@ -6,7 +6,9 @@
 # in later stages); never on dpdk/ipc/dpi.
 scan_sources = files(
   'scan_tail.c',
+  'scan_queue.c',
   'scan_repute.c',
   'scan_l0.c',
   'scan_output.c',
+  'scan_stage.c',
 )
