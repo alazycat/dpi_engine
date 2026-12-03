@@ -8,4 +8,5 @@ scan_sources = files(
   'scan_tail.c',
   'scan_repute.c',
   'scan_l0.c',
+  'scan_output.c',
 )
