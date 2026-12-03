@@ -6,7 +6,7 @@
 |------|------|
 | 版本 | 1.11 |
 | 日期 | 2026-12-02 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「解包器 fuzz harness」✅（1.15 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节） |
 
 ---
 
@@ -362,9 +362,28 @@ sha256 去重）、解包器 fuzz harness。
 开发期 harness 自身被 ASan 抓到 2 个缺陷（内置语料数组越界写、变异器
 base/len 取不同下标导致堆越界读），均已修复。
 
+同日扩展（目标从 1 个增到 3 个）：
+
+| 目标 | 调用面 | 结果 |
+|------|--------|------|
+| `fuzz_scan_unpack` | L2 解包（含递归、命名/配额/sweep、refcount） | 20 000 输入 0 发现，~487 exec/s |
+| `fuzz_http_parser` | `parse_http_response/request`、`http_header_param`、`decode_http_chunked`、`http_parse_chunk_size`、`http_chunked_decoder_feed`（流式切片）、`find_multipart_file_part` | 20 000 输入 0 发现，~2 400 exec/s |
+| `fuzz_scan_l0` | 魔数/扩展名/声明类型三方比对、分段熵、md5 信誉查表 | 20 000 输入 0 发现，~1 660 exec/s |
+
+每个目标带 `FUZZ_REPORT_STATS=1 -V` 自检：`http_parser` 输出
+`status=200 body_off=135`（响应头生效）、`batch_decoded=11 streamed=11`
+（chunked 两条解码路径生效）、`req_off=127 chunked=1 multipart=1
+part_file=1`（请求+multipart 生效）；`scan_l0` 输出
+`verdict/reasons/magic/entropy` 四元组。`scripts/run_fuzz.sh` 支持
+`TARGET=all` 三目标连跑。
+
+**未接入 `meta_*`**：元数据处理器依赖 DPDK 内存池
+（`metadata_handler.c` 的 `rte_mempool_create`），fuzz 进程需先
+`rte_eal_init`（hugepage/root）或给 handler 加可注入的状态分配器，
+成本高于当前收益——已记入 docs/FUZZING.md §5.1 作为候选。
+
 诚实边界：无覆盖率反馈的变异效率远低于 libFuzzer，**只能证明「没崩」**，
-不能替代覆盖率统计；后续目标候选：`parser/http_parser.c`（chunked 解码
-历史上出过两次缺陷）、`scan_l0`、`meta_*` 各协议解析器。
+不能替代覆盖率统计。
 
 ---
 

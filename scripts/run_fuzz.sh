@@ -16,7 +16,7 @@
 #
 # Environment:
 #   BUILD_DIR   build directory        (default: build-fuzz)
-#   TARGET      fuzz target name       (default: fuzz_scan_unpack)
+#   TARGET      target name, or "all"  (default: fuzz_scan_unpack)
 #   CORPUS      seed corpus directory  (default: built-in seeds)
 #   CRASH_DIR   findings directory     (default: ./fuzz-findings)
 
@@ -41,6 +41,14 @@ if [ ! -f "$BUILD_DIR/build.ninja" ]; then
         -Denable_tests=false \
         -Db_sanitize=address,undefined \
         -Dbuildtype=debugoptimized
+fi
+
+if [ "$TARGET" = "all" ]; then
+    for t in fuzz_scan_unpack fuzz_http_parser fuzz_scan_l0; do
+        echo "=== $t ==="
+        TARGET="$t" BUILD_DIR="$BUILD_DIR" CRASH_DIR="$CRASH_DIR"             "$0" "$ITERATIONS" "$@"
+    done
+    exit $?
 fi
 
 ninja -C "$BUILD_DIR" "tests/fuzz/$TARGET"

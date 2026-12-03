@@ -10,6 +10,8 @@ fuzz_driver_src = files('fuzz_driver.c')
 
 fuzz_targets = {
   'fuzz_scan_unpack': 'fuzz_scan_unpack.c',
+  'fuzz_http_parser': 'fuzz_http_parser.c',
+  'fuzz_scan_l0': 'fuzz_scan_l0.c',
 }
 
 foreach name, src : fuzz_targets

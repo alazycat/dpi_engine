@@ -1,7 +1,8 @@
 # 模糊测试（fuzzing）
 
 > 目标：为解析/解包这类**直接吃不可信字节**的代码提供持续崩溃挖掘。
-> 当前覆盖 L2 归档解包（`src/scan/scan_unpack.c`）；同一套骨架可 5 行接入新目标。
+> 当前覆盖三个目标：L2 归档解包、共享 HTTP 解析层（含 chunked 两套解码）、L0 文件检测。
+> 同一套骨架可 5 行接入新目标。
 
 ## 1. 为什么是自研 driver
 
@@ -20,6 +21,9 @@
 ```bash
 # 构建 + 跑 20000 个输入（ASan + UBSan 全开）
 scripts/run_fuzz.sh
+
+# 三个目标各跑 20000 个输入
+TARGET=all scripts/run_fuzz.sh 20000
 
 # 指定输入数与随机种子（可复现）
 scripts/run_fuzz.sh 200000 -s 1234
@@ -47,6 +51,8 @@ FUZZ_REPORT_STATS=1 scripts/run_fuzz.sh 0 -V
 | `tests/fuzz/fuzz_driver.c` | 语料装载（目录或内置）、变异、fork 批处理、看门狗、崩溃归因与落地 |
 | `tests/fuzz/fuzz_driver.h` | 目标契约：`fuzz_one(data,size)` + `fuzz_get_builtin_seeds()` |
 | `tests/fuzz/fuzz_scan_unpack.c` | L2 解包目标 |
+| `tests/fuzz/fuzz_http_parser.c` | HTTP 响应/请求头、chunked 批量与流式解码、multipart 定位、header 参数 |
+| `tests/fuzz/fuzz_scan_l0.c` | L0 检测：魔数/扩展名/声明类型三方比对、分段熵、摘要信誉 |
 | `tests/fuzz/meson.build` | `-Denable_fuzz=true` 时构建 |
 | `scripts/run_fuzz.sh` | 一键配置 + 构建 + 运行 |
 
@@ -77,11 +83,63 @@ FUZZ_REPORT_STATS=1 scripts/run_fuzz.sh 0 -V
 7. 子文件回注 → **递归**（sink 内再次调用 `scan_unpack_run`，深度上限 2）
 8. refcount 释放与 `scan_unpack_cleanup()`
 
+
+## 5.1 各目标的调用面
+
+### `fuzz_scan_unpack`
+
+1. `scan_unpack_init()`（配置钳制、临时区建立、启动 sweep）
+2. 格式识别（`magic_type_id` 留 0 → 走**头部探测兜底**路径）
+3. 打开策略（archive 格式无 `format_raw` / gz-bz2-xz 需 filter 生效）
+4. 条目循环（`AE_IFREG` 过滤、加密位、膨胀比、条目/字节配额、截止时间）
+5. 平面命名与路径拼接（条目名含 `../`、绝对路径、超长名、控制字符）
+6. 流式写盘 + 摘要
+7. 子文件回注 → **递归**（sink 内再次调用 `scan_unpack_run`，深度上限 2）
+8. refcount 释放与 `scan_unpack_cleanup()`
+
+### `fuzz_http_parser`
+
+单次输入同时喂给：`parse_http_response`、`parse_http_request`、
+`http_header_param`、`decode_http_chunked`（定长输出缓冲）、
+`http_parse_chunk_size`、`http_chunked_decoder_feed`（流式，切片大小由
+输入决定，覆盖跨包分帧）、`find_multipart_file_part`。输入末字节选
+mode、前若干字节当载荷，因此变异对六个入口都有意义。
+
+自检输出（`FUZZ_REPORT_STATS=1 ... -V`）应看到解析真的生效：
+
+```
+[fuzz] http: status=200 body_off=135 req_off=0 chunked=0 multipart=0 part_file=0 batch_decoded=0 streamed=0
+[fuzz] http: status=0 body_off=0 req_off=0 chunked=0 multipart=0 part_file=0 batch_decoded=11 streamed=11
+[fuzz] http: status=0 body_off=127 req_off=127 chunked=1 multipart=1 part_file=1 batch_decoded=0 streamed=0
+```
+
+### `fuzz_scan_l0`
+
+输入写成文件后走 `scan_l0_run()`：扩展名与声明 MIME 由输入字节选择
+（覆盖「扩展名比对」「声明 vs 实际」矩阵），一半输入携带 md5
+（覆盖信誉查表），文件名/大小/熵采样上限按输入规模切换。自检输出：
+
+```
+[fuzz] l0: verdict=1 reasons=1 magic=1 entropy=0.03
+[fuzz] l0: verdict=0 reasons=0 magic=16 entropy=1.01
+[fuzz] l0: verdict=1 reasons=1 magic=0 entropy=8.00
+```
+
+### 为什么没有 `meta_*` 目标
+
+元数据处理器依赖 DPDK 内存池（`metadata_handler.c` 用
+`rte_mempool_create` 分配每流状态），fuzz 进程要么先 `rte_eal_init`
+（需要 hugepage/root），要么改造成本高于收益。可选项：给
+`metadata_handler` 加一层可注入的状态分配器（sink/allocator 抽象），
+再按本文骨架接入——列为后续候选。
+
 ## 6. 已跑结果
 
 | 日期 | 目标 | 输入数 | 结果 |
 |---|---|---|---|
 | 2026-12-04 | `fuzz_scan_unpack` | 20 000（ASan+UBSan+LSan） | 0 crash / 0 timeout / 0 failure，~487 exec/s |
+| 2026-12-04 | `fuzz_http_parser` | 20 000 | 0 crash / 0 timeout / 0 failure，~2 400 exec/s |
+| 2026-12-04 | `fuzz_scan_l0` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 660 exec/s |
 
 开发期 harness 自身被 ASan 抓到 2 个缺陷（内置语料数组少一个槽位越界写；变异器 base/len 取自不同语料下标导致堆越界读），均已修复——这也是检测链路有效的证据。
 
@@ -116,7 +174,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 #endif
 ```
 
-在 `tests/fuzz/meson.build` 的 `fuzz_targets` 字典里加一行即可。建议后续目标：`parser/http_parser.c`（chunked 解码历史上出过两次缺陷）、`scan_l0`、`meta_*` 各协议解析器。
+在 `tests/fuzz/meson.build` 的 `fuzz_targets` 字典里加一行即可。已接入
+`scan_unpack` / `http_parser` / `scan_l0`；剩余候选：`file_magic`
+（魔数表）、`metadata_handler` 状态机（需先解掉 DPDK mempool 依赖，见 §5.1）。
 
 ## 8. 上 clang 后如何切到 libFuzzer
 
