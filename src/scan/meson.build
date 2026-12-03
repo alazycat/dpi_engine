@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: LGPL-3.0
+# Copyright (C) 2026 DPI Engine Authors
+
+# Post-restore file scan pipeline: consumes restore JSONL completion events,
+# runs detection stages, emits result JSONL. Depends on common (+file_magic
+# in later stages); never on dpdk/ipc/dpi.
+scan_sources = files(
+  'scan_tail.c',
+)

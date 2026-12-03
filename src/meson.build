@@ -18,11 +18,13 @@ subdir('dpi')
 subdir('metadata')
 subdir('filexfer')
 subdir('file_restore')
+subdir('scan')
 
 # Engine static library (data plane + control plane, no process entrypoints)
 dpi_engine_lib = static_library('dpi_engine',
   common_sources + dpdk_sources + ipc_sources + parser_sources +
-  dpi_sources + metadata_sources + filexfer_sources + file_restore_sources,
+  dpi_sources + metadata_sources + filexfer_sources + file_restore_sources +
+  scan_sources,
   include_directories: inc_dir,
   dependencies: common_deps + dpdk_deps + dpi_deps,
   c_args: cflags,
