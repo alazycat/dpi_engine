@@ -263,6 +263,23 @@ test_get_protocol_category_unknown 段错误为 nDPI 越界 category
 1.9 节系列遗留候选至此全部关闭（chunked 下载、上传多文件、
 映射表分片），无新增遗留。
 
+### 1.12 阶段 10「还原后检测流水线（file_scan）」完成记录（2026-12-03）
+
+按 docs/FILE_SCAN_PIPELINE_DESIGN.md 实现（设计决策 D1 独立检测进程、
+D2 JSONL tail 分发、D3 首版 L0 轻量层），§11 顺序 5 步推进（每步带测试）：
+
+| 提交 | 内容 |
+|------|------|
+| `b77ff4a` | **① fr_output content_type 字段**：fr_file_get_content_type() + fr_output_file_event 增参，JSONL 追加 `,"content_type":"..."`（转义同 path）；fr_main 三处调用点传入（失败事件也携带，供扫描侧溯源半截文件）；test_fr_output 8/8 |
+| `3764445` | **② scan_tail**：JSONL tail 状态机（src/scan/scan_tail.{c,h}）——完整行消费/半行容忍、offset 断点（tmp+rename 原子写）、文件名字典序轮转（仅 EOF 后切换同轮继续）、背压不轮转、外部截断重对齐、空目录空转；test_scan_tail 13/13 |
+| `043d587` | **③ scan_repute + scan_l0**：TI 名单装载（混排 md5/sha256 行按长度分流两表、黑优先、SIGHUP 热重载、上限截断）；L0 三检查——magic 三方比对（实际类型 vs content_type vs 扩展名）、Shannon 熵头中尾分段采样（ARCHIVE/VIDEO/AUDIO 豁免）、哈希信誉聚合（blacklist→malicious、whitelist 不短路仅消音）；scan.h 统一 scan_file_ctx/scan_file_result（L1–L4 stage 预留）；test_scan_repute/test_scan_l0 19 用例 |
+| `8d2627a` | **④ scan_output + file_scan_main 组装**：结果 JSONL 写入（设计 §4.4 schema：event=scan 全上下文/scan_error/scan_timeout，大小轮转 .r\<seq\> 后缀同 metadata 先例，写失败 warn-once 降级不停摆）；独立进程入口 src/apps/file_scan_main.c（**非 DPDK**，不调 rte_eal_init）：[file_scan] 配置节加载（enabled 无 input_dir → fail-fast 退出码 1）、realpath 双向信任前缀校验（[file_restore] output_dir）、有界 FIFO 满队停读 tail 背压、信号 SIGQUIT/USR1(stats)/SIGHUP(TI reload)、tail 行解析仅消费 event=complete（failed 跳过计数、解析失败计 parse_errors）；test_scan_output 10/10；config/dpi_engine.conf 追加 [file_scan] 节 |
+| 本次提交 | **⑤ 集成测试 + 文档回写**：tests/integration/test_file_scan.sh 端到端——造还原 JSONL（complete×3 + failed×1）与三类样本（良性低熵/伪装 PNG→zip/黑名单高熵）→ 运行 file_scan_main → 断言 verdict/reasons/ti_label/magic_type/join 键/failed 跳过/state 文件，13 项检查全过；设计文档状态行更新；本条目回写 |
+
+验证：WSL 普通构建 37/37 测试组绿；ASan 36/37（唯一失败
+test_get_protocol_category_unknown 为 nDPI 存量问题）；集成测试
+13/13。全程零编译警告。
+
 ---
 
 ## 2. 开发项一：file_restore_main.c
