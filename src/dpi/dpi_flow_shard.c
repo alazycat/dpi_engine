@@ -49,10 +49,18 @@ static uint32_t flow_key_hash_func(const void *key, uint32_t key_len,
 
         return hash;
     } else {
-        /* IPv6: simplified hash (full SipHash is expensive) */
+        /* IPv6: simplified hash (full SipHash is expensive).
+         *
+         * struct dpi_ip_addr is packed, so v6[] is only byte-aligned and
+         * casting it to uint32_t* would be an unaligned load
+         * (-Waddress-of-packed-member, UB on strict-alignment targets).
+         * memcpy into aligned words keeps the same value. */
         uint32_t hash = init_val;
-        const uint32_t *src = (const uint32_t *)flow_key->src_ip.v6;
-        const uint32_t *dst = (const uint32_t *)flow_key->dst_ip.v6;
+        uint32_t src[4];
+        uint32_t dst[4];
+
+        memcpy(src, flow_key->src_ip.v6, sizeof(src));
+        memcpy(dst, flow_key->dst_ip.v6, sizeof(dst));
 
         hash ^= src[0] ^ src[1] ^ src[2] ^ src[3];
         hash ^= dst[0] ^ dst[1] ^ dst[2] ^ dst[3];

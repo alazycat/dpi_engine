@@ -1507,6 +1507,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_parse_ipv6_ext_truncated, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_parse_ipv6_ext_chain_too_long, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_parse_ipv6_icmpv6, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_parse_ipv4_icmp_payload, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_parse_ipv6_vlan_tcp, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_parse_ipv4_frag_nonfirst_tcp, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_parse_multiseg_rejected, test_setup, test_teardown),

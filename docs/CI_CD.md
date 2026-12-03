@@ -11,9 +11,9 @@ DPI引擎项目使用GitHub Actions实现持续集成和持续部署（CI/CD）�
 **触发条件：** Push到main/master/develop分支，或Pull Request
 
 **执行步骤：**
-1. 安装构建依赖（DPDK、Meson、Ninja等）
-2. 配置构建目录
-3. 编译项目
+1. 安装构建依赖（DPDK、nDPI、libyara、libarchive、libcurl、Meson、Ninja 等）
+2. 配置构建目录（`-Denable_tests=true`；警告即错误由 `enable_werror` 默认开启）
+3. 编译项目（`-Werror` 生效，任何警告都会让该 job 失败）
 4. 运行cppcheck静态分析
 5. 执行单元测试
 6. 生成代码覆盖率报告

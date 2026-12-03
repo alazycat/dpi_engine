@@ -96,8 +96,15 @@ static int find_newest(const char *input_dir, char *out, size_t out_size)
         }
         /* Timestamped names sort lexicographically in chronological order */
         if (out[0] == '\0' || strcmp(ent->d_name, out) > 0) {
-            snprintf(out, out_size, "%s", ent->d_name);
-            ret = DPI_SUCCESS;
+            int n = snprintf(out, out_size, "%s", ent->d_name);
+
+            /* A name that does not fit would select the wrong file */
+            if (n > 0 && (size_t)n < out_size) {
+                ret = DPI_SUCCESS;
+            } else {
+                LOG_WARN("Scan tail: name too long, skipping: %s",
+                         ent->d_name);
+            }
         }
     }
 
@@ -201,8 +208,15 @@ static int find_next(const char *input_dir, const char *cur,
         }
         /* Timestamped names sort lexicographically in chronological order */
         if (out[0] == '\0' || strcmp(ent->d_name, out) < 0) {
-            snprintf(out, out_size, "%s", ent->d_name);
-            ret = DPI_SUCCESS;
+            int n = snprintf(out, out_size, "%s", ent->d_name);
+
+            /* A name that does not fit would select the wrong file */
+            if (n > 0 && (size_t)n < out_size) {
+                ret = DPI_SUCCESS;
+            } else {
+                LOG_WARN("Scan tail: name too long, skipping: %s",
+                         ent->d_name);
+            }
         }
     }
 

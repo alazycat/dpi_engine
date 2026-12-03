@@ -27,6 +27,14 @@ cflags = [
   '-D_GNU_SOURCE',
 ]
 
+# Warnings are errors by default: the tree builds clean with the reference
+# toolchain (gcc 13), and a gate that is only checked by eye is not a gate.
+# Use -Dwerror=false on a toolchain that introduces new warnings it cannot
+# silence yet, but then fix them -- do not leave it off.
+if get_option('enable_werror')
+  cflags += ['-Werror']
+endif
+
 # Add DPDK and nDPI include paths
 dpdk_dep = dependency('libdpdk', required: true, method: 'pkg-config')
 ndpi_dep = dependency('libndpi', required: true, method: 'pkg-config')

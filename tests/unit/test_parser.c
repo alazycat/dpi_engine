@@ -629,7 +629,9 @@ static void test_chunked_decode_bad_framing(void **state)
  * multipart file-part extraction
  * ============================================================================ */
 
-static const char *MULTIPART_BODY =
+/* An array (not a pointer) so sizeof gives the real length: the part body
+ * below contains a NUL byte, which strlen would stop at */
+static const char MULTIPART_BODY[] =
     "preable text ignored\r\n"
     "--SEP\r\n"
     "Content-Disposition: form-data; name=\"comment\"\r\n"
@@ -640,7 +642,7 @@ static const char *MULTIPART_BODY =
     "filename=\"photo.jpg\"\r\n"
     "Content-Type: image/jpeg\r\n"
     "\r\n"
-    "\xFF\xD8binary\x00data\r\n"
+    "\xFF\xD8" "binary" "\x00" "data\r\n"
     "--SEP--\r\n";
 
 static void test_multipart_null_args(void **state)
@@ -676,9 +678,11 @@ static void test_multipart_no_delimiter(void **state)
 static void test_multipart_first_file_part(void **state)
 {
     proto_multipart_part_t part;
-    size_t body_len = strlen(MULTIPART_BODY);
-    const char *expect = "\xFF\xD8binary\x00data";
-    size_t expect_len = strlen(expect);
+    size_t body_len = sizeof(MULTIPART_BODY) - 1;
+    /* The part body contains a NUL byte, so its length comes from the
+     * literal, not from strlen() */
+    static const char expect[] = "\xFF\xD8" "binary" "\x00" "data";
+    size_t expect_len = sizeof(expect) - 1;
 
     (void)state;
 

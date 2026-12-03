@@ -458,10 +458,6 @@ int dpi_hash_iterator_init(dpi_hash_t *hash, hash_iterator_t *iter)
 
 int dpi_hash_iterator_next(hash_iterator_t *iter)
 {
-    struct dpi_hash *hash;
-    struct hash_bucket *bucket;
-    uint32_t i;
-
     if (iter == NULL) {
         return -DPI_EINVAL;
     }

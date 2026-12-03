@@ -139,11 +139,16 @@ static void sanitize_filename(char *filename)
 }
 
 /**
- * @brief Generate unique filename if file exists
+ * @brief Generate a unique path inside @p dir
+ *
+ * Every snprintf is checked: a name that does not fit must not be
+ * silently truncated into a collision with another restored file.
+ *
+ * @return DPI_SUCCESS, or -DPI_EOVERFLOW when the path does not fit
  */
-static void make_unique_filename(char *filepath, size_t size,
-                                  const char *dir, const char *filename,
-                                  uint64_t file_id)
+static int make_unique_filename(char *filepath, size_t size,
+                                const char *dir, const char *filename,
+                                uint64_t file_id)
 {
     int attempt = 0;
     char base[DPI_MAX_FILENAME_LEN];
@@ -161,10 +166,17 @@ static void make_unique_filename(char *filepath, size_t size,
 
     /* Try different filenames */
     while (attempt < 1000) {
+        int n;
+
         if (attempt == 0) {
-            snprintf(filepath, size, "%s/%s", dir, filename);
+            n = snprintf(filepath, size, "%s/%s", dir, filename);
         } else {
-            snprintf(filepath, size, "%s/%s_%u%s", dir, base, attempt, ext);
+            n = snprintf(filepath, size, "%s/%s_%u%s", dir, base, attempt,
+                         ext);
+        }
+        if (n < 0 || (size_t)n >= size) {
+            filepath[0] = '\0';
+            return -DPI_EOVERFLOW;
         }
 
         /* Check if file exists */
@@ -178,8 +190,15 @@ static void make_unique_filename(char *filepath, size_t size,
 
     if (attempt >= 1000) {
         /* Fallback: use file_id */
-        snprintf(filepath, size, "%s/file_%lu%s", dir, file_id, ext);
+        int n = snprintf(filepath, size, "%s/file_%lu%s", dir, file_id, ext);
+
+        if (n < 0 || (size_t)n >= size) {
+            filepath[0] = '\0';
+            return -DPI_EOVERFLOW;
+        }
     }
+
+    return DPI_SUCCESS;
 }
 
 /* ============================================================================
@@ -265,8 +284,14 @@ file_context_t *fr_file_create(uint64_t file_id, const char *output_dir,
     dpi_strlcpy(ctx->filename, safe_filename, sizeof(ctx->filename));
 
     /* Generate unique filepath */
-    make_unique_filename(ctx->filepath, sizeof(ctx->filepath),
-                          ctx->output_dir, safe_filename, file_id);
+    if (make_unique_filename(ctx->filepath, sizeof(ctx->filepath),
+                             ctx->output_dir, safe_filename, file_id) !=
+        DPI_SUCCESS) {
+        LOG_ERROR("Restored path too long (dir=%s, name=%s)",
+                  ctx->output_dir, safe_filename);
+        FR_FREE(ctx);
+        return NULL;
+    }
 
     /* Create output directory if needed */
     ensure_directory(ctx->output_dir);

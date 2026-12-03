@@ -31,7 +31,9 @@ static int test_setup(void **state)
     /* Create test directory */
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "mkdir -p %s", TEST_OUTPUT_DIR);
-    system(cmd);
+    if (system(cmd) != 0) {
+        /* the test assertions will surface a missing directory */
+    }
 
     return 0;
 }
@@ -41,7 +43,9 @@ static int test_teardown(void **state)
     /* Cleanup test directory */
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", TEST_OUTPUT_DIR);
-    (void)system(cmd);
+    if (system(cmd) != 0) {
+        /* best effort: teardown failures must not mask test results */
+    }
 
     return 0;
 }

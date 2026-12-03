@@ -211,14 +211,6 @@ static size_t cache_slot(uint64_t hash, uint32_t cap)
     return (size_t)(hash & (uint64_t)(cap - 1));
 }
 
-static void cache_reset(void)
-{
-    if (s_state.cache != NULL) {
-        memset(s_state.cache, 0,
-               sizeof(*s_state.cache) * (size_t)s_state.cache_entries);
-    }
-}
-
 /** Caller holds the lock */
 static struct cache_entry *cache_lookup_locked(const char *sha256, time_t now)
 {
@@ -383,7 +375,7 @@ static int sandbox_submit(const struct sandbox_job *job, char *corr,
 
     part = curl_mime_addpart(mime);
     curl_mime_name(part, "sha256");
-    curl_mime_data(part, job->sha256, CURLFORM_COPYCONTENTS);
+    curl_mime_data(part, job->sha256, CURL_ZERO_TERMINATED);
     part = curl_mime_addpart(mime);
     curl_mime_name(part, "size");
     {
@@ -391,7 +383,7 @@ static int sandbox_submit(const struct sandbox_job *job, char *corr,
 
         snprintf(size_str, sizeof(size_str), "%llu",
                  (unsigned long long)job->size);
-        curl_mime_data(part, size_str, CURLFORM_COPYCONTENTS);
+        curl_mime_data(part, size_str, CURL_ZERO_TERMINATED);
     }
 
     if (s_state.upload_files && job->path[0] != '\0') {

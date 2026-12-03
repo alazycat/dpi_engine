@@ -22,11 +22,6 @@ static void test_pass(const char *name)
     printf("[PASS] %s\n", name);
 }
 
-static void test_fail(const char *name, const char *reason)
-{
-    printf("[FAIL] %s: %s\n", name, reason);
-}
-
 /* ============================================================================
  * MySQL Greeting Packet Tests
  * ============================================================================ */

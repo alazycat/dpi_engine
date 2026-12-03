@@ -17,6 +17,9 @@
  * ============================================================================ */
 
 #define META_OUT_PATH_LEN   512
+/* base is META_OUT_PATH_LEN, and the rotation suffix ("<base>.r<seq>.jsonl")
+ * is appended on top of it, so the full path buffer needs extra room. */
+#define META_OUT_FULL_LEN   (META_OUT_PATH_LEN + 32)
 #define META_OUT_BUF_SIZE   (64 * 1024)
 
 /* ============================================================================
@@ -25,7 +28,7 @@
 
 struct metadata_out_channel {
     FILE *fp;
-    char path[META_OUT_PATH_LEN];
+    char path[META_OUT_FULL_LEN];
     char base[META_OUT_PATH_LEN];   /**< path without .jsonl/.r<seq>.jsonl suffix */
     uint64_t bytes_written;
     uint32_t rotate_seq;

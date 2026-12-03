@@ -67,9 +67,10 @@ static void mysql_parse_frame(meta_mysql_state_t *st, bool from_client)
     /* Client command: first payload byte is the COM_ command. */
     st->command = p[0];
     if (p[0] == MYSQL_CMD_QUERY && plen > 1 && st->query[0] == '\0') {
-        uint16_t copy_len = plen - 1 < sizeof(st->query) - 1
-                                ? (uint16_t)(plen - 1)
-                                : (uint16_t)(sizeof(st->query) - 1);
+        size_t avail = (size_t)(plen - 1);
+        uint16_t copy_len = (uint16_t)((avail < sizeof(st->query) - 1)
+                                           ? avail
+                                           : sizeof(st->query) - 1);
 
         memcpy(st->query, p + 1, copy_len);
         st->query[copy_len] = '\0';

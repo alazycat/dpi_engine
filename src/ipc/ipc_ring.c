@@ -134,6 +134,17 @@ static bool wait_for_ring_space(struct rte_ring *ring, uint32_t timeout_ms)
  * Primary Process Initialization
  * ============================================================================ */
 
+/* Default configuration used when the caller passes NULL.
+ *
+ * Deliberately file scope: a block-scope compound literal would end its
+ * lifetime at the closing brace of the `if`, leaving `config` dangling for
+ * the rest of the function (-Wdangling-pointer, and real UB). */
+static const ipc_ring_config_t k_default_ipc_config = {
+    .num_workers = 1,
+    .ring_size = DEFAULT_RING_SIZE,
+    .socket_id = -1,
+};
+
 int ipc_multi_ring_init_primary(const ipc_ring_config_t *config,
                                   ipc_multi_ctx_t **ctx)
 {
@@ -147,11 +158,7 @@ int ipc_multi_ring_init_primary(const ipc_ring_config_t *config,
     }
 
     if (config == NULL) {
-        config = &(ipc_ring_config_t){
-            .num_workers = 1,
-            .ring_size = DEFAULT_RING_SIZE,
-            .socket_id = -1,
-        };
+        config = &k_default_ipc_config;
     }
 
     if (config->num_workers == 0 || config->num_workers > IPC_MAX_WORKERS) {
@@ -159,7 +166,8 @@ int ipc_multi_ring_init_primary(const ipc_ring_config_t *config,
         return -DPI_EINVAL;
     }
 
-    socket_id = (config->socket_id < 0) ? rte_socket_id() : config->socket_id;
+    socket_id = (config->socket_id < 0) ? (int)rte_socket_id()
+                                             : config->socket_id;
 
     ipc = rte_zmalloc_socket("ipc_multi_ctx",
                               sizeof(ipc_multi_ctx_t),
@@ -242,11 +250,7 @@ int ipc_multi_ring_init_secondary(const ipc_ring_config_t *config,
     }
 
     if (config == NULL) {
-        config = &(ipc_ring_config_t){
-            .num_workers = 1,
-            .ring_size = DEFAULT_RING_SIZE,
-            .socket_id = -1,
-        };
+        config = &k_default_ipc_config;
     }
 
     ipc = rte_zmalloc_socket("ipc_multi_ctx",

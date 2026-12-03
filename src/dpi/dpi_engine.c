@@ -361,6 +361,15 @@ uint8_t dpi_get_protocol_category(dpi_engine_ctx_t *ctx, uint16_t protocol_id)
         return NDPI_PROTOCOL_CATEGORY_UNSPECIFIED;
     }
 
+    /* nDPI 5.0 indexes its proto_defaults[] table with the id passed in
+     * ndpi_get_proto_category() without a bounds check, so an id beyond
+     * the compiled protocol table reads out of bounds (reproducible as a
+     * segfault under ASan with id 9999). This wrapper takes an arbitrary
+     * uint16_t from callers, so guard it here. */
+    if (protocol_id >= (uint16_t)ndpi_get_num_protocols(ctx->ndpi)) {
+        return NDPI_PROTOCOL_CATEGORY_UNSPECIFIED;
+    }
+
     proto.proto.master_protocol = protocol_id;
     proto.proto.app_protocol = protocol_id;
 

@@ -6,6 +6,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <ctype.h>
 
 #include "ftp_parser.h"
@@ -87,7 +88,7 @@ static int ftp_parse_address_tuple(const char *line, uint32_t len,
     char buf[128];
     uint32_t n = (len < sizeof(buf) - 1) ? len : (uint32_t)(sizeof(buf) - 1);
     unsigned v[6];
-    int i, got;
+    int i;
 
     if (line == NULL || port == NULL || len == 0) {
         return -DPI_EINVAL;

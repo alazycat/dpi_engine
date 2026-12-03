@@ -6,7 +6,7 @@
 |------|------|
 | 版本 | 1.11 |
 | 日期 | 2026-12-02 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节）；阶段 15「L4 外置沙箱」✅（1.17 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节）；阶段 15「L4 外置沙箱」✅（1.17 节）；阶段 16「零警告门禁修复」✅（1.18 节） |
 
 ---
 
@@ -440,6 +440,40 @@ part_file=1`（请求+multipart 生效）；`scan_l0` 输出
 （取复合字面量地址）、`src/dpi/dpi_flow_shard.c:54-55` 的
 `-Waddress-of-packed-member`（潜在非对齐访问）。其余为未使用变量 /
 `strncpy` 截断 / `snprintf` 截断。建议作为「零警告门禁修复」单独一轮。
+
+---
+
+### 1.18 阶段 16「零警告门禁修复」完成记录（2026-12-04）
+
+起因：L4 引入 libcurl 依赖触发一次全量重编，暴露 **~19 条既有警告**——
+此前各阶段「零警告」的结论只在增量构建下成立。本轮目标是让门禁可机检：
+`-Werror` 默认开启，三种构建配置（release / ASan / fuzz）全部零警告。
+
+| 类别 | 位置 | 处理 |
+|------|------|------|
+| **真实缺陷：复合字面量悬垂指针** | `src/ipc/ipc_ring.c:150,245` | 块作用域复合字面量 `config = &(ipc_ring_config_t){...}` 的生命周期在 `if` 块结束处终止，后续 `config->...` 是 UB（GCC `-Wdanging-pointer`）。改为文件作用域 `static const k_default_ipc_config` |
+| **真实缺陷：packed 成员取址** | `src/dpi/dpi_flow_shard.c:54-55` | `struct dpi_ip_addr` 是 packed，`v6[]` 只有字节对齐，转 `uint32_t*` 是非对齐访问。改为 `memcpy` 到对齐的局部数组后异或（数值不变） |
+| **真实缺陷：`config_export` 越界写** | `src/common/config.c:577` | `offset += snprintf(...)` 在截断时会把 offset 推过 `size`，下一轮 `size - offset` 下溢成巨值 → 写越界。三处 snprintf 全部改为「截断即停」 |
+| **真实缺陷：nDPI 越界读** | `src/dpi/dpi_engine.c` `dpi_get_protocol_category` | nDPI 5.0 的 `ndpi_get_proto_category()` 不检查 id 上界，`proto_defaults[id]` 越界（ASan 下 id=9999 直接段错误）。wrapper 加 `ndpi_get_num_protocols()` 上界判断；测试改为断言返回 `UNSPECIFIED`（含 65535 边界），ASan 存量失败用例就此清零 |
+| **真实缺陷：还原路径静默截断** | `src/file_restore/fr_file.c` | `make_unique_filename()` 的 `snprintf` 未检查返回值，超长路径会被截断成同名/错名文件。改为返回 `-DPI_EOVERFLOW`，调用方 `fr_file_create` 记错误并返回 NULL |
+| **真实缺陷：tail 选文件截断** | `src/scan/scan_tail.c:99,204` | 目录项名（≤255B）写入 128B 缓冲时未检查；截断会选错文件。改为超长即跳过并 WARN |
+| **潜在截断** | `common/log.c:149`、`metadata/metadata_output.c:57,59` | `strncpy` 改为显式 clamp+NUL；元数据输出路径缓冲扩到 `base+32`（`.r<seq>.jsonl` 后缀） |
+| 测试缺陷 | `tests/unit/test_parser.c` | `"ÿØbinary"` 中 `Øb` 被解析成越界十六进制转义；拆成相邻字面量。同文件 `MULTIPART_BODY` 含 NUL 却用 `strlen` 取长（永远得到 8），改为数组 + `sizeof` |
+| 卫生 | `hash.c` 未用变量、`ftp_parser.c` 缺 `<stdio.h>`/未用变量、`meta_mysql.c` 符号比较、`test_fr_main.c` 忽略 `system()` 返回值、`test_dpi_flow.c`/`test_meta_mysql.c` 未用函数、`test_dpdk_mbuf.c` 未注册的 ICMP 用例（已注册） | 逐条修正 |
+
+门禁实施：`meson_options.txt` 新增 `enable_werror`（默认 **true**），根
+`meson.build` 在开启时追加 `-Werror`；新工具链若引入新警告，用
+`-Denable_werror=false` 临时绕过，但应当修掉再恢复——文档已写入
+`docs/CI_CD.md`。
+
+验证（全量 `ninja -t clean` 后重编）：
+
+| 配置 | 结果 |
+|------|------|
+| release `build`（-Werror） | **0 警告**，43/43 测试组 |
+| ASan `~/dpi_build_asan`（-Werror） | **0 警告**，**43/43**（原 42/43，存量的 `test_get_protocol_category_unknown` 段错误已由 nDPI 上界判断修掉） |
+| fuzz `build-fuzz`（-Werror + sanitizers） | **0 警告**，四个目标 `-V` 自检全过 |
+| 集成 | `test_file_scan.sh` 32/32、`test_file_scan_sandbox.sh` 8/8 |
 
 ---
 

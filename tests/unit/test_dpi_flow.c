@@ -997,11 +997,6 @@ static uint16_t meta_build_tcp_flags_port(uint8_t *p, uint16_t sport,
     return 20;
 }
 
-static uint16_t meta_build_tcp_flags(uint8_t *p, uint8_t flags)
-{
-    return meta_build_tcp_flags_port(p, 40000, flags);
-}
-
 static void test_timeout_callback_fires(void **state)
 {
     flow_table_config_t config = {

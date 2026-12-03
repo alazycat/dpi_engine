@@ -545,7 +545,8 @@ int config_save(const char *filepath)
                 fprintf(fp, "\n");
             }
             fprintf(fp, "[%s]\n", entry->section);
-            strncpy(prev_section, entry->section, MAX_KEY_LEN - 1);
+            snprintf(prev_section, sizeof(prev_section), "%s",
+                     entry->section);
         }
         fprintf(fp, "%s = %s\n", entry->key, entry->value);
     }
@@ -570,14 +571,27 @@ int config_export(char *buf, size_t size)
         if (strcasecmp(entry->section, prev_section) != 0) {
             if (prev_section[0] != '\0') {
                 n = snprintf(buf + offset, size - offset, "\n");
-                offset += n;
+                if (n < 0 || (size_t)n >= size - offset) {
+                    offset = size;
+                    break;
+                }
+                offset += (size_t)n;
             }
             n = snprintf(buf + offset, size - offset, "[%s]\n", entry->section);
-            offset += n;
-            strncpy(prev_section, entry->section, MAX_KEY_LEN - 1);
+            if (n < 0 || (size_t)n >= size - offset) {
+                offset = size;
+                break;
+            }
+            offset += (size_t)n;
+            snprintf(prev_section, sizeof(prev_section), "%s", entry->section);
         }
-        n = snprintf(buf + offset, size - offset, "%s = %s\n", entry->key, entry->value);
-        offset += n;
+        n = snprintf(buf + offset, size - offset, "%s = %s\n", entry->key,
+                     entry->value);
+        if (n < 0 || (size_t)n >= size - offset) {
+            offset = size;
+            break;
+        }
+        offset += (size_t)n;
     }
 
     pthread_mutex_unlock(&ctx->mutex);

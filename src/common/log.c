@@ -146,8 +146,17 @@ static int open_log_file(struct log_ctx *ctx)
     fseek(ctx->fp, 0, SEEK_END);
     ctx->current_size = ftell(ctx->fp);
 
-    strncpy(ctx->current_file, ctx->config.log_path,
-            sizeof(ctx->current_file) - 1);
+    /* Clamp the copy: the config string may be longer than the tracking
+     * buffer, and strncpy would leave it unterminated (and warn). */
+    {
+        size_t len = strlen(ctx->config.log_path);
+
+        if (len >= sizeof(ctx->current_file)) {
+            len = sizeof(ctx->current_file) - 1;
+        }
+        memcpy(ctx->current_file, ctx->config.log_path, len);
+        ctx->current_file[len] = '\0';
+    }
 
     return DPI_SUCCESS;
 }

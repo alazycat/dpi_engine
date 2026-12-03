@@ -388,16 +388,24 @@ static void test_get_protocol_category_known(void **state)
     uint8_t cat;
 
     cat = dpi_get_protocol_category(ctx, NDPI_PROTOCOL_HTTP);
-    /* HTTP should have a defined category */
-    (void)cat;  /* Suppress unused warning */
+    /* HTTP must resolve to some category inside the known set (255 is
+     * nDPI's "unrated" sentinel, UNSPECIFIED is 0) */
+    assert_true(cat != NDPI_PROTOCOL_CATEGORY_UNSPECIFIED);
 }
 
 static void test_get_protocol_category_unknown(void **state)
 {
     dpi_engine_ctx_t *ctx = (dpi_engine_ctx_t *)*state;
-    uint8_t cat = dpi_get_protocol_category(ctx, 9999);
-    /* Should return a default category */
-    (void)cat;  /* Suppress unused warning */
+    uint8_t cat;
+
+    /* An id outside the compiled protocol table: nDPI itself would index
+     * out of bounds here, so the wrapper must return UNSPECIFIED */
+    cat = dpi_get_protocol_category(ctx, 9999);
+    assert_int_equal(cat, NDPI_PROTOCOL_CATEGORY_UNSPECIFIED);
+
+    /* The same guard covers the far end of the uint16_t range */
+    cat = dpi_get_protocol_category(ctx, 65535);
+    assert_int_equal(cat, NDPI_PROTOCOL_CATEGORY_UNSPECIFIED);
 }
 
 /* ============================================================================
