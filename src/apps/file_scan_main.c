@@ -86,6 +86,7 @@ static struct {
     char ti_blacklist[256];
     char ti_whitelist[256];
     char yara_rules_dir[256];
+    char unpack_temp_dir[256];
     char log_path[256];
     log_level_t log_level;
     bool enabled;
@@ -93,11 +94,18 @@ static struct {
     uint32_t input_poll_ms;
     uint32_t max_ti_entries;
     uint32_t yara_max_rules;
+    uint32_t unpack_max_depth;
+    uint32_t unpack_max_entries;
+    uint32_t unpack_max_entry_bytes;
+    uint32_t unpack_max_ratio;
     uint32_t magic_sample_kb;
     uint32_t scan_timeout_ms;
     uint32_t max_queue_depth;
     uint32_t stats_interval;
+    uint64_t unpack_max_bytes;
     double entropy_high;
+    bool unpack_enabled;
+    bool unpack_flag_encrypted;
     bool verbose;
     bool quiet;
 } g_app_config = {
@@ -109,6 +117,7 @@ static struct {
     .ti_blacklist = "",
     .ti_whitelist = "",
     .yara_rules_dir = "",
+    .unpack_temp_dir = "",
     .log_path = "",
     .log_level = LOG_LEVEL_INFO,
     .enabled = true,
@@ -116,6 +125,13 @@ static struct {
     .input_poll_ms = FS_DEFAULT_POLL_MS,
     .max_ti_entries = FS_DEFAULT_TI_ENTRIES,
     .yara_max_rules = FS_DEFAULT_YARA_RULES,
+    .unpack_max_depth = 3,
+    .unpack_max_entries = 256,
+    .unpack_max_entry_bytes = 16 * 1024 * 1024,
+    .unpack_max_ratio = 200,
+    .unpack_max_bytes = 64ull * 1024 * 1024,
+    .unpack_enabled = true,
+    .unpack_flag_encrypted = true,
     .magic_sample_kb = FS_DEFAULT_MAGIC_KB,
     .scan_timeout_ms = FS_DEFAULT_TIMEOUT_MS,
     .max_queue_depth = FS_DEFAULT_QUEUE_DEPTH,
@@ -361,6 +377,50 @@ static int load_config(void)
         if (uint_val <= 3600) {
             g_app_config.stats_interval = uint_val;
         }
+
+        /* L2 unpacking (design §6) */
+        g_app_config.unpack_enabled =
+            config_get_bool("file_scan", "unpack_enabled",
+                            g_app_config.unpack_enabled);
+        g_app_config.unpack_flag_encrypted =
+            config_get_bool("file_scan", "unpack_flag_encrypted",
+                            g_app_config.unpack_flag_encrypted);
+        str_val = config_get_string("file_scan", "unpack_temp_dir", NULL);
+        if (str_val != NULL) {
+            dpi_strlcpy(g_app_config.unpack_temp_dir, str_val,
+                        sizeof(g_app_config.unpack_temp_dir));
+        }
+
+        uint_val = config_get_uint("file_scan", "unpack_max_depth",
+                                   g_app_config.unpack_max_depth);
+        if (uint_val >= 1 && uint_val <= SCAN_DEPTH_MAX) {
+            g_app_config.unpack_max_depth = uint_val;
+        }
+
+        uint_val = config_get_uint("file_scan", "unpack_max_entries",
+                                   g_app_config.unpack_max_entries);
+        if (uint_val >= 1 && uint_val <= 65535) {
+            g_app_config.unpack_max_entries = uint_val;
+        }
+
+        uint_val = config_get_uint("file_scan", "unpack_max_entry_bytes",
+                                   g_app_config.unpack_max_entry_bytes);
+        if (uint_val >= 1024 && uint_val <= 1073741824) {
+            g_app_config.unpack_max_entry_bytes = uint_val;
+        }
+
+        uint_val = config_get_uint("file_scan", "unpack_max_ratio",
+                                   g_app_config.unpack_max_ratio);
+        if (uint_val >= 2 && uint_val <= 100000) {
+            g_app_config.unpack_max_ratio = uint_val;
+        }
+
+        uint_val = config_get_uint("file_scan", "unpack_max_bytes",
+                                   (uint32_t)(g_app_config.unpack_max_bytes /
+                                              (1024 * 1024)));
+        if (uint_val >= 1 && uint_val <= 4096) {
+            g_app_config.unpack_max_bytes = (uint64_t)uint_val * 1024 * 1024;
+        }
     }
 
     return DPI_SUCCESS;
@@ -555,6 +615,18 @@ static int on_restore_line(void *user, const char *line, size_t len)
  * Scanning
  * ============================================================================ */
 
+/* L2 sink: hand one extracted child back to the scan queue */
+static int submit_child(const struct scan_file_ctx *child, void *user)
+{
+    (void)user;
+
+    if (scan_queue_full(g_queue)) {
+        /* Backpressure: the stage stops unpacking (design §8) */
+        return -DPI_EAGAIN;
+    }
+    return scan_queue_push(g_queue, child) ? DPI_SUCCESS : -DPI_EAGAIN;
+}
+
 static uint64_t now_us(void)
 {
     struct timespec ts;
@@ -663,6 +735,22 @@ static void output_stats(void)
              rs.black_sha256, rs.white_sha256);
     LOG_INFO("  YARA rules:         %u%s", scan_yara_rule_count(),
              scan_yara_available() ? "" : " (stage idle)");
+    {
+        struct scan_unpack_stats us;
+
+        scan_unpack_get_stats(&us);
+        LOG_INFO("  Archives unpacked:  %llu/%llu identified, %llu children",
+                 (unsigned long long)us.archives_unpacked,
+                 (unsigned long long)us.archives_identified,
+                 (unsigned long long)us.children_queued);
+        LOG_INFO("  Unpack drops/caps:  %llu dropped, %llu skipped, "
+                 "%llu bombs, %llu encrypted, %llu truncated",
+                 (unsigned long long)us.children_dropped,
+                 (unsigned long long)us.entries_skipped,
+                 (unsigned long long)us.bombs,
+                 (unsigned long long)us.encrypted,
+                 (unsigned long long)us.truncated);
+    }
     /* Result channel health: degraded = write failures disabled it and
      * results are being dropped until restart (design §8) */
     LOG_INFO("  Output channel:     %s",
@@ -822,6 +910,50 @@ int main(int argc, char **argv)
         }
         LOG_INFO("L1 YARA stage registered (%u rules)",
                  scan_yara_rule_count());
+    }
+
+    /* L2 archive unpacking joins last: the cheapest checks already ran
+     * (design §2 D5) */
+    if (g_app_config.unpack_enabled) {
+        struct scan_unpack_config unpack_cfg;
+        char temp_dir[512];
+
+        if (g_app_config.unpack_temp_dir[0] != '\0') {
+            dpi_strlcpy(temp_dir, g_app_config.unpack_temp_dir,
+                        sizeof(temp_dir));
+        } else {
+            snprintf(temp_dir, sizeof(temp_dir), "%s/l2_unpack",
+                     g_app_config.output_dir);
+        }
+
+        memset(&unpack_cfg, 0, sizeof(unpack_cfg));
+        unpack_cfg.temp_dir = temp_dir;
+        unpack_cfg.max_depth = g_app_config.unpack_max_depth;
+        unpack_cfg.max_entries = g_app_config.unpack_max_entries;
+        unpack_cfg.max_bytes = g_app_config.unpack_max_bytes;
+        unpack_cfg.max_entry_bytes = g_app_config.unpack_max_entry_bytes;
+        unpack_cfg.max_ratio = g_app_config.unpack_max_ratio;
+        unpack_cfg.flag_encrypted = g_app_config.unpack_flag_encrypted;
+        unpack_cfg.scan_timeout_ms = g_app_config.scan_timeout_ms;
+
+        ret = scan_unpack_init(&unpack_cfg);
+        if (ret != DPI_SUCCESS) {
+            LOG_WARN("L2 unpack stage disabled: %s", dpi_strerror(ret));
+        } else {
+            scan_unpack_set_submit(submit_child, NULL);
+            ret = scan_stage_register("l2", scan_unpack_run);
+            if (ret < 0) {
+                LOG_ERROR("Failed to register L2 stage: %s",
+                          dpi_strerror(ret));
+                scan_unpack_cleanup();
+                scan_yara_cleanup();
+                scan_repute_cleanup();
+                config_cleanup();
+                return 1;
+            }
+            LOG_INFO("L2 unpack stage registered (depth=%u)",
+                     g_app_config.unpack_max_depth);
+        }
     }
 
     ret = scan_output_init(g_app_config.output_dir,

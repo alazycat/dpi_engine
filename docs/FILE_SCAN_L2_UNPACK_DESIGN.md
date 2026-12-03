@@ -68,6 +68,7 @@
 |---|---|
 | zip bomb（高膨胀比） | 单条目声明大小/压缩后大小 > `unpack_max_ratio`（默认 200）→ 跳过该条目 + reason `archive_bomb_suspected` |
 | 累积炸弹（多条目累计） | 根文件全树字节预算 `unpack_max_bytes`（默认 64MB），用尽即停止解包 |
+| 膨胀比的实际度量 | libarchive 不暴露单条目压缩后大小，故按「已写字节 / `archive_filter_bytes(a,-1)` 相对条目起点的增量」实时判定（任何格式通用）；**声明大小不参与**（归档头可撒谎） |
 | 条目数爆炸（百万小文件） | `unpack_max_entries`（默认 256）截断 |
 | 递归嵌套炸弹（zip 套 zip） | `unpack_max_depth`（默认 3，硬上限 `SCAN_STAGE_MAX_DEPTH=8`）；预算跨层共享，不随深度重置 |
 | zip slip（`../../etc/passwd`） | **结构性免疫**：从不使用归档内路径，产物统一平面命名 `e<idx>_<sanitized basename>`（§4.4） |
@@ -184,15 +185,15 @@ scan_l2_run(ctx, result):                          # stage 入口
            : 注册表查找 ctx.file_id; 未命中 → 新建并登记（refs=1，根持有）
     if budget.entries_left == 0 或 bytes_left == 0: 记 archive_partial; return SUCCESS
 
-    # 二段式打开（raw 防呆，评审修正）：
+    # 打开策略（raw 防呆，实现版）：归档格式永不注册 format_raw，因此
+    # 损坏的 zip 只会「读不到头」而不会退化成原样流自拷贝。
     a = archive_read_new(); archive_read_support_filter_all();
-    archive_read_support_format_zip|tar|7zip|rar|rar5;   # 注意：无 raw！
-    archive_read_open_filename(a, ctx.path, 64KB)        # 文件级打不开 → -DPI_EIO（§8 行 1）
-    if archive_read_next_header(a, &entry) 失败:
-        if mtype ∈ {GZ,BZ2,XZ}:                          # 单文件压缩流
-            archive_read_free(a); 重开 support_filter_gzip|bzip2|xz + format_raw
-        else:
-            记 archive_unsupported; return SUCCESS       # 归档格式层损坏（§8 行 2）
+    if mtype ∈ {GZ,BZ2,XZ}:  archive_read_support_format_raw
+    else:                    format_zip|tar|7zip|rar|rar5     # 注意：无 raw
+    archive_read_open_filename(a, ctx.path, 64KB)        # 打不开 → archive_unsupported
+    if mtype ∈ {GZ,BZ2,XZ} 且 archive_filter_code(a,0) == ARCHIVE_FILTER_NONE:
+        记 archive_unsupported; return SUCCESS           # 无解压 filter = 改名文件
+    if 首个 next_header 失败: 记 archive_unsupported       # 格式层损坏（§8 行 2）
 
     while archive_read_next_header(a, &entry) == ARCHIVE_OK:
         if now_us() > budget.deadline_us: 记 archive_partial; break
@@ -365,12 +366,12 @@ unpack_flag_encrypted = true
 
 | 步 | 内容 | 行为变化 | 验证 |
 |---|---|---|---|
-| ① | `scan.h`/`scan_file_result` 字段 + sink 接口 + `scan_unpack.{c,h}` 骨架（config/init/cleanup/set_submit/release 空实现、`scan_unpack_run` 返回 SUCCESS）+ L0 填 `magic_type_id` + 主循环 `release`/退出 cleanup 接线 | 零（只多 5 个 0 值字段） | 既有 40 组测试全绿 + `test_scan_unpack` 骨架用例；**无 libarchive 符号 → 本步不引入 meson 依赖** |
-| ② | 单层解包（zip/tar/gz）+ 平面命名 + 条目过滤 + 子文件入队 + 流式哈希 | 归档开始产生子事件（不递归） | `test_scan_unpack` ①⑦⑧⑨⑩⑬ |
+| ① ✅ | `scan.h`/`scan_file_result` 字段 + sink 接口 + `scan_unpack.{c,h}` 骨架（config/init/cleanup/set_submit/release 空实现、`scan_unpack_run` 返回 SUCCESS）+ L0 填 `magic_type_id` + 主循环 `release`/退出 cleanup 接线 | 零（只多 5 个 0 值字段） | 既有 40 组测试全绿 + `test_scan_unpack` 骨架用例；**无 libarchive 符号 → 本步不引入 meson 依赖** |
+| ② ✅ | 单层解包（zip/tar/gz/bz2/xz/7z/rar）+ 平面命名 + 条目过滤 + 子文件入队 + 流式哈希 + **预算注册表/refcount**（评审修正提前：有子文件就必须有生命周期） | 归档开始产生子事件（不递归） | `test_scan_unpack` 19 例（含 ①⑦⑧⑨⑩⑪⑫⑬⑭） |
 | ③ | 递归 + 全量预算（深度/条目/字节/膨胀比/时长）+ refcount 注册表生命周期 + 启动 sweep + cleanup 兜底 | 完整能力 | `test_scan_unpack` ②③④⑤⑥⑪⑫⑮⑯ + ASan |
 | ④ | 集成测试扩展 + 统计 + 配置 + 文档回写 | 可观测 | `test_file_scan.sh` 全过 |
 
-> 步骤边界微调：预算对象与 `root_file_id → budget*` 注册表随 **③** 落地——② 之前尚无 refcount 消费者，提前实现即为死代码（G9）；② 只产出子文件、不递归。
+> 步骤边界调整（实现后回写）：预算对象与 `root_file_id → budget*` 注册表随 **②** 落地——一旦开始产出子文件就有 refcount 消费者，再推迟就是死代码（G9）；③ 因此只剩「递归 + 跨层预算 + 启动 sweep」。
 
 ## 12. 与 L3 / L4 的衔接
 
