@@ -11,6 +11,7 @@
 #include "fr_output.h"
 #include "common/log.h"
 #include "common/utils.h"
+#include "dpi_const.h"
 
 /* ============================================================================
  * Constants
@@ -101,7 +102,8 @@ int fr_output_init(const char *dir)
 }
 
 void fr_output_file_event(uint64_t file_id, uint64_t flow_id,
-                          const char *filepath, uint32_t size,
+                          const char *filepath, const char *content_type,
+                          uint32_t size,
                           bool success, bool integrity_ok,
                           fr_output_reason_t reason,
                           const uint8_t md5[DPI_MD5_DIGEST_SIZE],
@@ -109,9 +111,10 @@ void fr_output_file_event(uint64_t file_id, uint64_t flow_id,
 {
     char ts[32];
     char path_esc[FR_OUT_PATH_LEN];
+    char ct_esc[DPI_MAX_CONTENT_TYPE_LEN * 2 + 1];
     char md5_hex[DPI_MD5_DIGEST_SIZE * 2 + 1];
     char sha256_hex[DPI_SHA256_DIGEST_SIZE * 2 + 1];
-    char line[FR_OUT_PATH_LEN + 256];
+    char line[FR_OUT_PATH_LEN + DPI_MAX_CONTENT_TYPE_LEN * 2 + 256];
     int n;
     size_t len;
 
@@ -125,6 +128,13 @@ void fr_output_file_event(uint64_t file_id, uint64_t flow_id,
         dpi_json_escape(filepath, path_esc, sizeof(path_esc));
     } else {
         path_esc[0] = '\0';
+    }
+
+    /* Content type originates from the transport layer: escape like path */
+    if (content_type != NULL) {
+        dpi_json_escape(content_type, ct_esc, sizeof(ct_esc));
+    } else {
+        ct_esc[0] = '\0';
     }
 
     if (success && md5 != NULL) {
@@ -141,10 +151,11 @@ void fr_output_file_event(uint64_t file_id, uint64_t flow_id,
     n = snprintf(line, sizeof(line),
                  "{\"ts\":\"%s\",\"event\":\"%s\",\"reason\":\"%s\","
                  "\"file_id\":%lu,\"flow_id\":%lu,\"path\":\"%s\","
+                 "\"content_type\":\"%s\","
                  "\"size\":%u,\"integrity_ok\":%s",
                  ts, success ? "complete" : "failed", reason_name(reason),
                  (unsigned long)file_id, (unsigned long)flow_id,
-                 path_esc, size, integrity_ok ? "true" : "false");
+                 path_esc, ct_esc, size, integrity_ok ? "true" : "false");
     if (n < 0 || (size_t)n >= sizeof(line)) {
         return;
     }

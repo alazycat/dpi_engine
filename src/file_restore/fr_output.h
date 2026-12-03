@@ -54,6 +54,7 @@ int fr_output_init(const char *dir);
  * @param file_id File identifier
  * @param flow_id Flow identifier
  * @param filepath Restored file path (may be NULL)
+ * @param content_type Declared content type from transport layer (may be NULL)
  * @param size Bytes written
  * @param success Whether the transfer completed successfully
  * @param integrity_ok Whether integrity verification passed
@@ -62,7 +63,8 @@ int fr_output_init(const char *dir);
  * @param sha256 SHA256 digest (may be NULL if unavailable)
  */
 void fr_output_file_event(uint64_t file_id, uint64_t flow_id,
-                          const char *filepath, uint32_t size,
+                          const char *filepath, const char *content_type,
+                          uint32_t size,
                           bool success, bool integrity_ok,
                           fr_output_reason_t reason,
                           const uint8_t md5[DPI_MD5_DIGEST_SIZE],

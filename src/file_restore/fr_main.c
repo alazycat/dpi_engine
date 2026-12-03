@@ -327,8 +327,10 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
              filepath ? filepath : "", file_size, success, integrity_ok);
 
     /* Structured completion record (phase 8): JSONL with digests on
-     * success; failed events omit the digest fields. */
-    fr_output_file_event(msg->file_id, entry->flow_id, filepath, file_size,
+     * success; failed events omit the digest fields. Content type is
+     * declared at FILE_START so it is present on both paths. */
+    fr_output_file_event(msg->file_id, entry->flow_id, filepath,
+                         fr_file_get_content_type(entry->file_ctx), file_size,
                          success != 0, integrity_ok != 0,
                          FR_OUTPUT_REASON_END,
                          success != 0 ? md5 : NULL,
@@ -376,6 +378,7 @@ static int handle_flow_expire(struct fr_internal_ctx *ctx,
 
     fr_output_file_event(entry->file_id, entry->flow_id,
                          fr_file_path(entry->file_ctx),
+                         fr_file_get_content_type(entry->file_ctx),
                          fr_file_size(entry->file_ctx),
                          false, false, FR_OUTPUT_REASON_FLOW_EXPIRE,
                          NULL, NULL);
@@ -423,6 +426,7 @@ static void check_timeouts(struct fr_internal_ctx *ctx)
 
             fr_output_file_event(entry->file_id, entry->flow_id,
                                  fr_file_path(entry->file_ctx),
+                                 fr_file_get_content_type(entry->file_ctx),
                                  fr_file_size(entry->file_ctx),
                                  false, false, FR_OUTPUT_REASON_TIMEOUT,
                                  NULL, NULL);

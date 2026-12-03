@@ -425,6 +425,11 @@ bool fr_file_integrity_ok(const file_context_t *ctx)
     return ctx != NULL ? ctx->integrity_ok : false;
 }
 
+const char *fr_file_get_content_type(const file_context_t *ctx)
+{
+    return ctx != NULL ? ctx->content_type : NULL;
+}
+
 #if FR_FILE_INTEGRITY_CHECK
 void fr_file_get_md5(const file_context_t *ctx, uint8_t digest[DPI_MD5_DIGEST_SIZE])
 {

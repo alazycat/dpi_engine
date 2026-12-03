@@ -45,6 +45,10 @@ uint32_t fr_file_size(const file_context_t *ctx);
 /* Check if file integrity verification passed */
 bool fr_file_integrity_ok(const file_context_t *ctx);
 
+/* Get declared content type (from transport layer, never NULL for a
+ * live context; defaults to "application/octet-stream") */
+const char *fr_file_get_content_type(const file_context_t *ctx);
+
 /* Get MD5 digest (16 bytes) */
 void fr_file_get_md5(const file_context_t *ctx, uint8_t digest[DPI_MD5_DIGEST_SIZE]);
 
