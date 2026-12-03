@@ -12,4 +12,5 @@ scan_sources = files(
   'scan_output.c',
   'scan_stage.c',
   'scan_yara.c',
+  'scan_unpack.c',
 )

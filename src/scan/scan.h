@@ -28,12 +28,22 @@ extern "C" {
 #define SCAN_MD5_HEX_LEN        33
 #define SCAN_SHA256_HEX_LEN     65
 #define SCAN_MAGIC_NAME_LEN     64
+#define SCAN_ENTRY_NAME_LEN     128     /**< Archive entry name (sanitized) */
 
 #define SCAN_REASON_MAX         8
 #define SCAN_REASON_LEN         64
 
 /** Limits for future stages (e.g. L2 recursive unpacking) */
 #define SCAN_STAGE_MAX_DEPTH    8
+
+/** Hard cap for L2 recursion depth (same as the registry limit) */
+#define SCAN_DEPTH_MAX          SCAN_STAGE_MAX_DEPTH
+
+/** sub_id of a top-level (restored) file */
+#define SCAN_SUB_ID_ROOT        0u
+
+/** Opaque per-root-tree unpacking budget (owned by scan_unpack) */
+struct scan_unpack_budget;
 
 /* ============================================================================
  * Verdict
@@ -57,6 +67,13 @@ struct scan_file_ctx {
     char md5_hex[SCAN_MD5_HEX_LEN];         /**< Lowercase hex ("" if absent) */
     char sha256_hex[SCAN_SHA256_HEX_LEN];   /**< Lowercase hex ("" if absent) */
     uint32_t size;                          /**< Bytes written (restore side) */
+
+    /* --- L2 recursive unpacking (design §4.2) ------------------------- */
+    uint32_t depth;                         /**< 0 = top-level restored file */
+    uint32_t sub_id;                        /**< Unique per root tree; 0 = top */
+    uint64_t parent_file_id;                /**< 0 = top-level (= root id below) */
+    char parent_entry[SCAN_ENTRY_NAME_LEN]; /**< Direct container entry ("") */
+    struct scan_unpack_budget *budget;      /**< Shared root budget (children) */
 };
 
 /* ============================================================================
@@ -69,6 +86,7 @@ struct scan_file_result {
     int reason_count;
     char ti_label[SCAN_REASON_LEN];         /**< TI label on blacklist hit */
     char magic_name[SCAN_MAGIC_NAME_LEN];   /**< Identified type ("" if none) */
+    int magic_type_id;                      /**< file_type_id_t; 0 = unknown */
     double entropy;                         /**< Shannon entropy 0..8 */
     uint64_t scan_us;                       /**< Wall time spent scanning */
 };
@@ -90,9 +108,25 @@ void scan_result_add_reason(struct scan_file_result *result, const char *reason)
  * verdict aggregation rules (scan_l0 owns the L0 rules today).
  * A negative dpi_errno aborts the chain (e.g. the file cannot be
  * read at all); partial results stay valid for the caller.
+ *
+ * L2 exception (design §8): budget exhaustion inside the unpacking
+ * stage is recorded as a reason on the parent result, NOT returned as
+ * -DPI_ETIMEOUT -- returning it would make the caller discard the
+ * whole parent result (file_scan_main emits scan_timeout and drops
+ * the event). Only unreadable files bubble an error up.
  */
 typedef int (*scan_stage_fn)(const struct scan_file_ctx *ctx,
                              struct scan_file_result *result);
+
+/**
+ * Submit one child file (produced by L2) back to the scan queue.
+ *
+ * @param child Fully filled context of the extracted file
+ * @param user Owning process state (opaque to scan_unpack)
+ * @return DPI_SUCCESS, or a negative dpi_errno; -DPI_EAGAIN means
+ *         backpressure (queue full) and makes the stage stop unpacking
+ */
+typedef int (*scan_submit_fn)(const struct scan_file_ctx *child, void *user);
 
 /**
  * @brief Register a detection stage (kept across the process lifetime)

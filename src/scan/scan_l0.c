@@ -241,6 +241,9 @@ static int check_magic(int fd, const struct scan_file_ctx *ctx,
 
     *actual_out = actual;
     snprintf(result->magic_name, sizeof(result->magic_name), "%s", actual->name);
+    /* Type id is what L2 dispatches on (design §4.2): the name string is
+     * display-only and cannot be mapped back to a category */
+    result->magic_type_id = (int)actual->type_id;
 
     /* Declared MIME category vs identified category */
     if (!declared_type_is_generic(ctx->declared_type)) {

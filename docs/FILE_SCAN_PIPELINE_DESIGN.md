@@ -254,8 +254,8 @@ WSL 验证：`grep '^Ok:|^Fail:'` 全绿 + `~/dpi_build_asan` 无新增失败。
 
 | 层 | 挂载方式 | 关键约束 |
 |---|---|---|
-| L1 YARA | `#ifdef HAVE_YARA` 可选编译 stage；规则目录可配置，库缺失降级为纯 L0 | 编译开关 + meson dependency 探测 |
-| L2 递归解包 | stage 识别 ARCHIVE → 解包到临时区 → 子文件构造 `scan_file_ctx` 回注队列 | 深度上限（默认 3）、解包字节预算、单包超时；防 zip 炸弹沿用 §3 背压与超时 |
+| L1 YARA | ✅ 已实现（2026-12-03，见 DEVELOPMENT_PLAN §1.13）：`yara_dep` 硬依赖 stage；`yara_rules_dir` 未配置或装载失败 → stage 不注册（运行期降级为纯 L0） | 规则目录字典序装载，fail-closed |
+| L2 递归解包 | stage 识别 ARCHIVE → 解包到临时区 → 子文件构造 `scan_file_ctx` 回注队列 | 深度上限（默认 3）、解包字节预算、单包超时；防 zip 炸弹沿用 §3 背压与超时。**详细设计：`docs/FILE_SCAN_L2_UNPACK_DESIGN.md`** |
 | L3 DLP | stage 级文本抽取（按 magic_type 分派）+ 关键词/正则匹配 | 依赖 L2 解包产出；结果 reasons 扩展 |
 | L4 外置沙箱 | stage 将样本 POST 到外置服务（URL 可配置），记录 `correlation_id` 后异步：结果由独立回调写 scan_result（`event=verdict` 延迟到达） | 沙箱不可达 → 事件 `sandbox_unreachable`，不阻塞本地流水线 |
 

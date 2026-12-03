@@ -29,6 +29,7 @@
 #include "scan/scan_queue.h"
 #include "scan/scan_repute.h"
 #include "scan/scan_l0.h"
+#include "scan/scan_unpack.h"
 #include "scan/scan_yara.h"
 #include "scan/scan_output.h"
 
@@ -878,6 +879,9 @@ int main(int argc, char **argv)
 
         while (!g_quit && scan_queue_pop(g_queue, &item_buf)) {
             process_one(&item_buf);
+            /* Drop this context's unpack reference (design §4.3): the only
+             * release point, so process_one()'s early returns stay clean */
+            scan_unpack_release(&item_buf);
         }
 
         /* Keep results observable during idle rounds */
@@ -924,6 +928,9 @@ int main(int argc, char **argv)
 
     scan_tail_save_state(g_tail);
     scan_tail_destroy(g_tail);
+    /* Force-release unpack budgets before the queue memory goes away:
+     * children still queued at SIGQUIT never reach scan_unpack_release() */
+    scan_unpack_cleanup();
     scan_queue_destroy(g_queue);
     scan_output_cleanup();
     scan_yara_cleanup();
