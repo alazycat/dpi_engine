@@ -6,7 +6,7 @@
 |------|------|
 | 版本 | 1.11 |
 | 日期 | 2026-12-02 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节）；阶段 15「L4 外置沙箱」✅（1.17 节）；阶段 16「零警告门禁修复」✅（1.18 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节）；阶段 15「L4 外置沙箱」✅（1.17 节）；阶段 16「零警告门禁修复」✅（1.18 节）；阶段 17「元数据可测化 + fuzz 全覆盖」✅（1.19 节） |
 
 ---
 
@@ -474,6 +474,25 @@ part_file=1`（请求+multipart 生效）；`scan_l0` 输出
 | ASan `~/dpi_build_asan`（-Werror） | **0 警告**，**43/43**（原 42/43，存量的 `test_get_protocol_category_unknown` 段错误已由 nDPI 上界判断修掉） |
 | fuzz `build-fuzz`（-Werror + sanitizers） | **0 警告**，四个目标 `-V` 自检全过 |
 | 集成 | `test_file_scan.sh` 32/32、`test_file_scan_sandbox.sh` 8/8 |
+
+---
+
+### 1.19 阶段 17「元数据解析器可测化 + fuzz 全覆盖」完成记录（2026-12-04）
+
+问题：11 个协议元数据解析器是唯一还没被 fuzz 覆盖的「吃网络字节」的代码，
+原因是每流状态只能从 DPDK 内存池分配（`metadata_handler.c` 的
+`rte_mempool_create`），fuzz/单测进程必须先 `rte_eal_init`（hugepage/root）。
+
+| 内容 | 说明 |
+|------|------|
+| `metadata_handler_set_allocator(alloc, free, user)` | 注入式状态分配器：注入后 `metadata_state_alloc()` 不再创建内存池，`metadata_handlers_init()` 也不再需要 EAL。分配器**无需** zero，框架会按 `handler->state_size` 清零。已有池时拒绝切换（`-DPI_EBUSY`），避免把状态还错分配器 |
+| `metadata_handler_count()` / `metadata_handler_at(i)` | 枚举接口（fuzz 目标与测试都需要；原先只能按 protocol_id 反查） |
+| `tests/unit/test_metadata_alloc.c`（新组，6 例） | 无 EAL 下完成：注册表枚举 + 反查一致性、注入分配器被使用且返回**已清零**内存、无状态 handler 返回 NULL、NULL 安全、**Redis 解析器端到端**（喂 RESP 命令 → extract → to_json 产出 `{"type":"Redis"...}`）、分配器可清回默认 |
+| `tests/fuzz/fuzz_meta.c`（第 5 个 fuzz 目标） | 覆盖全部 11 个解析器：按输入字节切片喂 `process_packet`（方向交替，覆盖任意帧边界），对零初始化 `ndpi_flow_struct` 跑 `extract`（HTTP/TLS/DNS 属批量处理器，只有 extract），再跑 `to_json`。`FUZZ_REPORT_STATS=1 -V` 自检逐个打印 handler 的 chunks/state/type/json 长度 |
+
+验证：WSL 普通构建 **44/44** 测试组、零警告（`-Werror` 生效）；ASan
+**44/44**；`fuzz_meta` 20 000 输入（ASan+UBSan+LSan）0 crash / 0 timeout
+/ 0 failure，~1 490 exec/s；四目标 `TARGET=all` 与既有集成测试不受影响。
 
 ---
 

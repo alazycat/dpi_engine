@@ -28,6 +28,7 @@ simple_test_sources = [
   'unit/test_ipv6_parse.c',
   'unit/test_ipv6_hash.c',
   'unit/test_metadata_output.c',
+  'unit/test_metadata_alloc.c',
   'unit/test_parser.c',
   'unit/test_ftp_parser.c',
 ]

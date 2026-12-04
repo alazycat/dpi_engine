@@ -106,6 +106,43 @@ bool metadata_handler_exists(uint16_t protocol_id);
  * ============================================================================ */
 
 /**
+ * @brief Per-flow state allocator
+ *
+ * The default allocator is a DPDK mempool, which requires rte_eal_init().
+ * Tests and fuzz targets can inject a plain malloc/free pair instead, so
+ * the parsers can be exercised without hugepages or EAL.
+ *
+ * The returned memory does not need to be zeroed: metadata_state_alloc()
+ * zeroes handler->state_size bytes itself.
+ */
+typedef void *(*metadata_state_alloc_fn)(size_t size, void *user);
+typedef void (*metadata_state_free_fn)(void *state, void *user);
+
+/**
+ * @brief Inject a state allocator
+ *
+ * Must be called before the first metadata_state_alloc(); a NULL pair
+ * restores the default DPDK mempool allocator.
+ *
+ * @return DPI_SUCCESS, or -DPI_EBUSY when states are already in use
+ *         (the mempool was created)
+ */
+int metadata_handler_set_allocator(metadata_state_alloc_fn alloc,
+                                   metadata_state_free_fn release,
+                                   void *user);
+
+/**
+ * @brief Number of registered handlers
+ */
+uint32_t metadata_handler_count(void);
+
+/**
+ * @brief Handler at a registration index (for enumeration)
+ * @return Handler or NULL when @p index is out of range
+ */
+const metadata_handler_t *metadata_handler_at(uint32_t index);
+
+/**
  * @brief Initialize handler registry and state pool
  * @param state_pool_size Maximum concurrent states
  * @param socket_id NUMA socket ID (-1 for any)

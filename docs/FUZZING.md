@@ -1,7 +1,7 @@
 # 模糊测试（fuzzing）
 
 > 目标：为解析/解包这类**直接吃不可信字节**的代码提供持续崩溃挖掘。
-> 当前覆盖四个目标：L2 归档解包、共享 HTTP 解析层（含 chunked 两套解码）、L0 文件检测、L3 敏感数据扫描。
+> 当前覆盖五个目标：L2 归档解包、共享 HTTP 解析层（含 chunked 两套解码）、L0 文件检测、L3 敏感数据扫描、11 个协议元数据解析器。
 > 同一套骨架可 5 行接入新目标。
 
 ## 1. 为什么是自研 driver
@@ -54,6 +54,7 @@ FUZZ_REPORT_STATS=1 scripts/run_fuzz.sh 0 -V
 | `tests/fuzz/fuzz_http_parser.c` | HTTP 响应/请求头、chunked 批量与流式解码、multipart 定位、header 参数 |
 | `tests/fuzz/fuzz_scan_l0.c` | L0 检测：魔数/扩展名/声明类型三方比对、分段熵、摘要信誉 |
 | `tests/fuzz/fuzz_scan_dlp.c` | L3 敏感数据扫描：9 条手写扫描器 + 校验算法（身份证/Luhn/日期）+ 关键词表 |
+| `tests/fuzz/fuzz_meta.c` | 11 个协议元数据解析器（HTTP/TLS/DNS/SMTP/FTP/SSH/MySQL/PostgreSQL/Redis/Modbus/MQTT） |
 | `tests/fuzz/meson.build` | `-Denable_fuzz=true` 时构建 |
 | `scripts/run_fuzz.sh` | 一键配置 + 构建 + 运行 |
 
@@ -140,13 +141,25 @@ mode、前若干字节当载荷，因此变异对六个入口都有意义。
 
 第二条即「魔数为归档 → 不读文件」，第三条是「校验位/Luhn 失败的近邻被拒」。
 
-### 为什么没有 `meta_*` 目标
+### `fuzz_meta`
 
-元数据处理器依赖 DPDK 内存池（`metadata_handler.c` 用
-`rte_mempool_create` 分配每流状态），fuzz 进程要么先 `rte_eal_init`
-（需要 hugepage/root），要么改造成本高于收益。可选项：给
-`metadata_handler` 加一层可注入的状态分配器（sink/allocator 抽象），
-再按本文骨架接入——列为后续候选。
+元数据处理器原本只能用 DPDK 内存池分配每流状态（`rte_mempool_create`），
+fuzz 进程需要 `rte_eal_init`（hugepage/root）。现由
+`metadata_handler_set_allocator()` 注入普通 allocator，无需 EAL：
+
+- 每次迭代选 1 个 handler（每 8 个输入跑全部 11 个）；`process_packet`
+  按输入字节切片、方向交替，覆盖两侧状态机与任意帧边界；
+- `extract` 对一个零初始化的 `ndpi_flow_struct` 运行（HTTP/TLS/DNS 是
+  批量处理器，只有 `extract` 可跑，也一并覆盖）；
+- `to_json` 一并调用，覆盖格式化路径。
+
+自检（`FUZZ_REPORT_STATS=1 ... -V`）应看到每个 handler 都真正跑过：
+
+```
+[fuzz] meta: SMTP       chunks=1 state=1 type=0 json=166
+[fuzz] meta: HTTP       chunks=0 state=0 type=0 json=109
+[fuzz] meta: Redis      chunks=1 state=1 type=0 json=80
+```
 
 ## 6. 已跑结果
 
@@ -156,6 +169,7 @@ mode、前若干字节当载荷，因此变异对六个入口都有意义。
 | 2026-12-04 | `fuzz_http_parser` | 20 000 | 0 crash / 0 timeout / 0 failure，~2 400 exec/s |
 | 2026-12-04 | `fuzz_scan_l0` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 660 exec/s |
 | 2026-12-04 | `fuzz_scan_dlp` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 540 exec/s |
+| 2026-12-04 | `fuzz_meta` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 490 exec/s |
 
 开发期 harness 自身被 ASan 抓到 2 个缺陷（内置语料数组少一个槽位越界写；变异器 base/len 取自不同语料下标导致堆越界读），均已修复——这也是检测链路有效的证据。
 
@@ -191,8 +205,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 ```
 
 在 `tests/fuzz/meson.build` 的 `fuzz_targets` 字典里加一行即可。已接入
-`scan_unpack` / `http_parser` / `scan_l0`；剩余候选：`file_magic`
-（魔数表）、`metadata_handler` 状态机（需先解掉 DPDK mempool 依赖，见 §5.1）。
+`scan_unpack` / `http_parser` / `scan_l0` / `scan_dlp` / `meta`；剩余候选：
+`file_magic`（魔数表）。
 
 ## 8. 上 clang 后如何切到 libFuzzer
 

@@ -50,6 +50,10 @@ typedef struct handler_registry {
     uint32_t pool_size;
     int socket_id;
     bool initialized;
+    /* Injected allocator (tests / fuzz targets); NULL = DPDK mempool */
+    metadata_state_alloc_fn alloc_fn;
+    metadata_state_free_fn free_fn;
+    void *alloc_user;
 } handler_registry_t;
 
 /* Global registry */
@@ -263,6 +267,37 @@ int metadata_state_pool_create(void)
     return DPI_SUCCESS;
 }
 
+int metadata_handler_set_allocator(metadata_state_alloc_fn alloc,
+                                   metadata_state_free_fn release,
+                                   void *user)
+{
+    if (g_registry.state_pool != NULL) {
+        /* Switching allocator while states are checked out from the pool
+         * would let a state be freed to the wrong allocator */
+        LOG_WARN("Metadata allocator already in use, refusing to switch");
+        return -DPI_EBUSY;
+    }
+
+    g_registry.alloc_fn = alloc;
+    g_registry.free_fn = release;
+    g_registry.alloc_user = user;
+
+    return DPI_SUCCESS;
+}
+
+uint32_t metadata_handler_count(void)
+{
+    return g_registry.count;
+}
+
+const metadata_handler_t *metadata_handler_at(uint32_t index)
+{
+    if (index >= g_registry.count) {
+        return NULL;
+    }
+    return g_registry.handlers[index];
+}
+
 void metadata_handlers_cleanup(void)
 {
     if (!g_registry.initialized) {
@@ -295,6 +330,16 @@ void *metadata_state_alloc(const metadata_handler_t *handler)
         return NULL;
     }
 
+    /* Injected allocator (tests, fuzz targets): no EAL, no mempool */
+    if (g_registry.alloc_fn != NULL) {
+        state = g_registry.alloc_fn(handler->state_size, g_registry.alloc_user);
+        if (state == NULL) {
+            return NULL;
+        }
+        memset(state, 0, handler->state_size);
+        return state;
+    }
+
     /* Ensure pool exists */
     if (g_registry.state_pool == NULL) {
         ret = metadata_state_pool_create();
@@ -319,7 +364,16 @@ void *metadata_state_alloc(const metadata_handler_t *handler)
 
 void metadata_state_free(void *state)
 {
-    if (state == NULL || g_registry.state_pool == NULL) {
+    if (state == NULL) {
+        return;
+    }
+
+    if (g_registry.free_fn != NULL) {
+        g_registry.free_fn(state, g_registry.alloc_user);
+        return;
+    }
+
+    if (g_registry.state_pool == NULL) {
         return;
     }
 
