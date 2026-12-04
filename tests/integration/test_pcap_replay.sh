@@ -195,6 +195,58 @@ else
 fi
 
 # ----------------------------------------------------------------------------
+# 3b. Flow audit trail
+# ----------------------------------------------------------------------------
+
+AUDIT_DIR="$TEST_DIR/audit"
+AUDIT_CONF="$TEST_DIR/audit.conf"
+mkdir -p "$AUDIT_DIR"
+
+cat > "$AUDIT_CONF" <<EOF
+[audit]
+enabled = true
+output_dir = $AUDIT_DIR
+rotate_mb = 0
+
+[reasm]
+enabled = false
+EOF
+
+if "$REPLAY_BIN" --pcap "$TEST_DIR/http.pcap" -c "$AUDIT_CONF"         --no-metadata -q > "$TEST_DIR/out" 2>&1; then
+    AUDIT_FILE=$(ls "$AUDIT_DIR"/flow_audit_*.jsonl 2>/dev/null | head -1)
+    if [ -z "$AUDIT_FILE" ]; then
+        fail "audit: no audit file produced"
+        cat "$TEST_DIR/out"
+    else
+        pass "audit: channel created"
+        if grep -q '"event":"flow"' "$AUDIT_FILE"; then
+            pass "audit: flow records present"
+        else
+            fail "audit: no flow records"
+            cat "$AUDIT_FILE"
+        fi
+        for pattern in '"app":"HTTP"' '"proto":6' '"dst_port":80'                        '"pkts_c2s":' '"file":false'; do
+            if grep -q "$pattern" "$AUDIT_FILE"; then
+                pass "audit record: $pattern"
+            else
+                fail "audit record: $pattern missing"
+                head -2 "$AUDIT_FILE"
+            fi
+        done
+        # One record per flow: the capture has a single flow
+        if [ "$(wc -l < "$AUDIT_FILE")" -eq 1 ]; then
+            pass "audit: exactly one record for one flow"
+        else
+            fail "audit: unexpected record count"
+            cat "$AUDIT_FILE"
+        fi
+    fi
+else
+    fail "audit: replay with audit failed"
+    cat "$TEST_DIR/out"
+fi
+
+# ----------------------------------------------------------------------------
 # 4. Error paths
 # ----------------------------------------------------------------------------
 

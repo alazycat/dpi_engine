@@ -41,6 +41,7 @@
 #include "filexfer/file_detector.h"
 #include "metadata/metadata_handler.h"
 #include "metadata/metadata_output.h"
+#include "audit/audit_output.h"
 #include "pcap/pcap_reader.h"
 
 /* ============================================================================
@@ -51,6 +52,38 @@
 #define REPLAY_MBUF_CACHE    256
 #define REPLAY_MBUF_SIZE     2048
 #define REPLAY_FLOWS         65536
+
+static dpi_engine_ctx_t *g_dpi_ctx;
+
+/* Audit callback: one record per flow when the table is flushed */
+static void replay_audit_flow(struct dpi_flow_entry *flow, void *user)
+{
+    struct audit_flow_record rec;
+
+    (void)user;
+
+    if (!audit_output_enabled()) {
+        return;
+    }
+
+    memset(&rec, 0, sizeof(rec));
+    rec.flow_id = flow->flow_id;
+    memcpy(&rec.key, &flow->key, sizeof(rec.key));
+    rec.protocol_id = flow->protocol_id;
+    rec.protocol_name = (g_dpi_ctx != NULL && flow->protocol_detected)
+                            ? dpi_get_protocol_name(g_dpi_ctx, flow->protocol_id)
+                            : NULL;
+    rec.tcp_state = flow->tcp_state;
+    rec.file_detected = flow->file_detected;
+    rec.first_seen = flow->create_time;
+    rec.last_seen = flow->last_seen;
+    rec.bytes_client = flow->bytes_in;
+    rec.bytes_server = flow->bytes_out;
+    rec.packets_client = flow->packets_in;
+    rec.packets_server = flow->packets_out;
+
+    (void)audit_output_flow(0, &rec);
+}
 
 static struct {
     char pcap_file[512];
@@ -356,6 +389,26 @@ int main(int argc, char **argv)
         }
     }
 
+    g_dpi_ctx = dpi_ctx;
+    {
+        struct audit_config audit_cfg;
+
+        memset(&audit_cfg, 0, sizeof(audit_cfg));
+        audit_cfg.dir = config_get_string("audit", "output_dir", "");
+        audit_cfg.rotate_mb = config_get_uint("audit", "rotate_mb", 0);
+        audit_cfg.compress = config_get_bool("audit", "compress", false);
+        audit_cfg.compress_min_age_s =
+            config_get_uint("audit", "compress_min_age_s", 300);
+        audit_cfg.num_workers = 1;
+
+        if (config_get_bool("audit", "enabled", true) && audit_cfg.dir != NULL &&
+            audit_cfg.dir[0] != '\0') {
+            if (audit_output_init(&audit_cfg) != DPI_SUCCESS) {
+                LOG_WARN("Flow audit disabled");
+            }
+        }
+    }
+
     memset(&flow_cfg, 0, sizeof(flow_cfg));
     flow_cfg.max_flows_per_shard = REPLAY_FLOWS;
     flow_cfg.hash_size_per_shard = REPLAY_FLOWS * 2;
@@ -494,9 +547,18 @@ int main(int argc, char **argv)
 
     /* Expire every flow so per-flow metadata has a chance to flush and
      * file transfers get closed */
-    (void)flow_table_check_timeouts(flow_table, 0, time(NULL) + 3600, NULL,
-                                    NULL);
+    (void)flow_table_check_timeouts(flow_table, 0, time(NULL) + 3600,
+                                    replay_audit_flow, NULL);
     metadata_output_flush(0);
+    if (audit_output_enabled()) {
+        struct audit_stats as;
+
+        audit_output_flush();
+        audit_output_get_stats(&as);
+        printf("[replay] audit: %llu flow record(s) written\n",
+               (unsigned long long)as.flows_written);
+        audit_output_cleanup();
+    }
 
     elapsed_ms = now_ms() - started_ms;
 

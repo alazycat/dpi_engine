@@ -39,6 +39,7 @@
 #include "ipc/ipc_msg.h"
 #include "metadata/metadata_handler.h"
 #include "metadata/metadata_output.h"
+#include "audit/audit_output.h"
 
 /* Global state */
 static volatile int g_running = 1;
@@ -71,16 +72,60 @@ struct worker_context {
     struct dpdk_reasm_table *reasm;   /**< NULL = reassembly disabled */
     uint8_t *assemble_buf;            /**< Assembled-datagram scratch */
     struct dpi_packet_ctx pkt;        /**< Shared per-packet pipeline */
+    dpi_engine_ctx_t *dpi_ctx;        /**< For protocol name resolution */
 };
 
 /* Flow timeout callback: abort in-progress transfers and notify the
  * file restore process so partial files can be finalized. The entry
  * is still valid when this runs. */
+/* Emit one audit line for a flow that is about to be destroyed */
+static void worker_audit_flow(struct worker_context *wctx,
+                              struct dpi_flow_entry *flow)
+{
+    struct audit_flow_record rec;
+
+    if (!audit_output_enabled()) {
+        return;
+    }
+
+    memset(&rec, 0, sizeof(rec));
+    rec.flow_id = flow->flow_id;
+    memcpy(&rec.key, &flow->key, sizeof(rec.key));
+    rec.protocol_id = flow->protocol_id;
+    rec.protocol_name = (wctx->dpi_ctx != NULL && flow->protocol_detected)
+                            ? dpi_get_protocol_name(wctx->dpi_ctx,
+                                                    flow->protocol_id)
+                            : NULL;
+    rec.tcp_state = flow->tcp_state;
+    rec.file_detected = flow->file_detected;
+    rec.first_seen = flow->create_time;
+    rec.last_seen = flow->last_seen;
+    rec.bytes_client = flow->bytes_in;
+    rec.bytes_server = flow->bytes_out;
+    rec.packets_client = flow->packets_in;
+    rec.packets_server = flow->packets_out;
+
+    if (audit_output_flow(wctx->worker_id, &rec) != DPI_SUCCESS) {
+        LOG_DEBUG("Audit: record dropped for flow %lu",
+                  (unsigned long)flow->flow_id);
+    }
+}
+
+/* Shutdown flush: audit only, no IPC side effects */
+static void worker_flush_audit(struct dpi_flow_entry *flow, void *user_data)
+{
+    worker_audit_flow((struct worker_context *)user_data, flow);
+}
+
 static void worker_on_flow_timeout(struct dpi_flow_entry *flow, void *user_data)
 {
     struct worker_context *wctx = (struct worker_context *)user_data;
     struct ipc_ctx *ring;
     struct ipc_msg_flow_expire msg;
+
+    /* The audit trail is independent of the restore pipeline: it is written
+     * even when IPC is unavailable */
+    worker_audit_flow(wctx, flow);
 
     if (wctx->file_detector != NULL) {
         file_detector_flow_end(wctx->file_detector, wctx->worker_id, flow);
@@ -365,6 +410,27 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Flow audit trail (independent of the detection outputs) */
+    {
+        struct audit_config audit_cfg;
+
+        memset(&audit_cfg, 0, sizeof(audit_cfg));
+        audit_cfg.dir = config_get_string("audit", "output_dir", "");
+        audit_cfg.rotate_mb = config_get_uint("audit", "rotate_mb", 100);
+        audit_cfg.compress = config_get_bool("audit", "compress", false);
+        audit_cfg.compress_min_age_s =
+            config_get_uint("audit", "compress_min_age_s", 300);
+        audit_cfg.num_workers = g_app_config.num_workers;
+
+        if (config_get_bool("audit", "enabled", true) &&
+            audit_cfg.dir != NULL && audit_cfg.dir[0] != '\0') {
+            ret = audit_output_init(&audit_cfg);
+            if (ret != DPI_SUCCESS) {
+                LOG_WARN("Flow audit disabled: %s", dpi_strerror(ret));
+            }
+        }
+    }
+
     /* Initialize sharded flow table */
     flow_config.max_flows_per_shard = config_get_uint("dpi", "max_flows_per_core",
                                                        DEFAULT_FLOWS_PER_CORE);
@@ -487,6 +553,7 @@ int main(int argc, char **argv)
         worker_ctxs[i].flow_table = flow_table;
         worker_ctxs[i].ipc_ctx = ipc_ctx;
         worker_ctxs[i].file_detector = file_detector;
+        worker_ctxs[i].dpi_ctx = dpi_ctx;
 
         /* Per-worker fragment reassembly (phase 4); creation failures
          * degrade to the disabled path with the legacy behavior */
@@ -570,6 +637,19 @@ int main(int argc, char **argv)
 
     /* Cleanup */
     LOG_INFO("Shutting down...");
+
+    /* Flush the audit trail: flows still alive never hit the timeout path,
+     * so they are expired here (audit-only callback, no IPC side effects) */
+    if (audit_output_enabled()) {
+        for (i = 0; i < g_app_config.num_workers; i++) {
+            (void)flow_table_check_timeouts(flow_table, i,
+                                            (time_t)0x7fffffff,
+                                            worker_flush_audit,
+                                            &worker_ctxs[i]);
+        }
+        audit_output_flush();
+        audit_output_cleanup();
+    }
 
     for (i = 0; i < g_app_config.num_workers; i++) {
         if (worker_ctxs[i].reasm != NULL) {

@@ -921,6 +921,13 @@ typedef enum fr_result {
 
 ---
 
+## 10.6 流审计（src/audit/）
+
+`[audit]` 通道在每条流结束时写一行 JSONL：五元组、起止时间、双向
+字节/包数、识别出的应用、是否伴随文件传输。它与检测结论（metadata /
+scan 事件）**相互独立**：IPC、文件还原、检测链全都不可用时，审计照常
+落盘。字段、边界（无 payload 留存）与运维口径见 `docs/AUDIT.md`。
+
 ## 10.7 离线回放（pcap_replay）
 
 集成测试与性能基准不需要网卡：`src/apps/pcap_replay.c` 把 pcap 文件喂进
