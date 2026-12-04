@@ -57,6 +57,10 @@ echo "=== IPC Ring Performance ==="
 run_benchmark "IPC Benchmark" "$BUILD_DIR/tests/test_perf_ipc" "--no-pci"
 
 echo ""
+echo "=== L3 DLP Matcher Throughput ==="
+run_benchmark "DLP Benchmark" "$BUILD_DIR/tests/test_perf_dlp" ""
+
+echo ""
 echo "==================================="
 echo -e "${GREEN}Performance tests complete${NC}"
 echo "==================================="
