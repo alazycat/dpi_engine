@@ -285,12 +285,139 @@ static int parse_args(int argc, char **argv)
  * Configuration Loading
  * ============================================================================ */
 
+/* Regular entries are applied table-driven: one row per knob. Entries with
+ * special semantics stay in load_config(): the cross-section restore_dir
+ * trust prefix, the CLI-priority strings, the log_level verbose/quiet
+ * coupling and the MB->bytes conversion of unpack_max_bytes. */
+#define FS_CFG_SECTION "file_scan"
+
+enum cfg_entry_type {
+    CFG_ENTRY_U32,      /**< applied when within [min, max] (closed) */
+    CFG_ENTRY_BOOL,     /**< config_get_bool with current value as default */
+    CFG_ENTRY_STR,      /**< copied into the target buffer when configured */
+    CFG_ENTRY_FLOAT,    /**< applied when strictly inside (min, max) */
+};
+
+struct cfg_entry {
+    const char *key;
+    enum cfg_entry_type type;
+    void *target;
+    size_t str_size;    /**< CFG_ENTRY_STR only */
+    uint32_t u32_min;   /**< CFG_ENTRY_U32 only */
+    uint32_t u32_max;
+    double f_min;       /**< CFG_ENTRY_FLOAT only */
+    double f_max;
+};
+
+#define FS_CFG_U32(key, target, lo, hi) \
+    { key, CFG_ENTRY_U32, &(target), 0, (lo), (hi), 0.0, 0.0 }
+#define FS_CFG_BOOL(key, target) \
+    { key, CFG_ENTRY_BOOL, &(target), 0, 0, 0, 0.0, 0.0 }
+#define FS_CFG_STR(key, target) \
+    { key, CFG_ENTRY_STR, (target), sizeof(target), 0, 0, 0.0, 0.0 }
+#define FS_CFG_FLOAT(key, target, lo, hi) \
+    { key, CFG_ENTRY_FLOAT, &(target), 0, 0, 0, (lo), (hi) }
+
+static const struct cfg_entry g_cfg_table[] = {
+    /* core pipeline */
+    FS_CFG_U32("output_rotate_mb", g_app_config.output_rotate_mb, 0, 65536),
+    FS_CFG_U32("input_poll_ms", g_app_config.input_poll_ms, 10, 60000),
+    FS_CFG_U32("max_queue_depth", g_app_config.max_queue_depth, 16, 65536),
+    FS_CFG_U32("stats_interval", g_app_config.stats_interval, 0, 3600),
+    FS_CFG_U32("scan_timeout_ms", g_app_config.scan_timeout_ms, 100, 3600000),
+    FS_CFG_U32("magic_sample_kb", g_app_config.magic_sample_kb, 1, 4096),
+    FS_CFG_BOOL("enabled", g_app_config.enabled),
+    FS_CFG_BOOL("output_compress", g_app_config.output_compress),
+    /* reputation / YARA */
+    FS_CFG_U32("max_ti_entries", g_app_config.max_ti_entries, 1, 10000000),
+    FS_CFG_U32("yara_max_rules", g_app_config.yara_max_rules, 1, 1000000),
+    FS_CFG_STR("state_file", g_app_config.state_file),
+    FS_CFG_STR("ti_blacklist", g_app_config.ti_blacklist),
+    FS_CFG_STR("ti_whitelist", g_app_config.ti_whitelist),
+    FS_CFG_STR("yara_rules_dir", g_app_config.yara_rules_dir),
+    /* L2 unpacking (design docs/FILE_SCAN_L2_UNPACK_DESIGN.md) */
+    FS_CFG_BOOL("unpack_enabled", g_app_config.unpack_enabled),
+    FS_CFG_BOOL("unpack_flag_encrypted", g_app_config.unpack_flag_encrypted),
+    FS_CFG_STR("unpack_temp_dir", g_app_config.unpack_temp_dir),
+    FS_CFG_U32("unpack_max_depth", g_app_config.unpack_max_depth, 1,
+               SCAN_DEPTH_MAX),
+    FS_CFG_U32("unpack_max_entries", g_app_config.unpack_max_entries, 1, 65535),
+    FS_CFG_U32("unpack_max_entry_bytes", g_app_config.unpack_max_entry_bytes,
+               1024, 1073741824),
+    FS_CFG_U32("unpack_max_ratio", g_app_config.unpack_max_ratio, 2, 100000),
+    /* L3 sensitive data detection (design docs/FILE_SCAN_L3_DLP_DESIGN.md) */
+    FS_CFG_BOOL("dlp_enabled", g_app_config.dlp_enabled),
+    FS_CFG_BOOL("dlp_flag", g_app_config.dlp_flag),
+    FS_CFG_STR("dlp_rules", g_app_config.dlp_rules),
+    FS_CFG_STR("dlp_keywords", g_app_config.dlp_keywords),
+    FS_CFG_U32("dlp_max_bytes", g_app_config.dlp_max_bytes, 4096, 268435456),
+    FS_CFG_U32("dlp_max_hits", g_app_config.dlp_max_hits, 1, 100000),
+    /* L4 external sandbox (design docs/FILE_SCAN_L4_SANDBOX_DESIGN.md) */
+    FS_CFG_STR("sandbox_url", g_app_config.sandbox_url),
+    FS_CFG_STR("sandbox_api_key", g_app_config.sandbox_api_key),
+    FS_CFG_BOOL("sandbox_upload_files", g_app_config.sandbox_upload_files),
+    FS_CFG_U32("sandbox_queue_depth", g_app_config.sandbox_queue_depth, 1,
+               16384),
+    FS_CFG_U32("sandbox_timeout_ms", g_app_config.sandbox_timeout_ms, 100,
+               300000),
+    FS_CFG_U32("sandbox_verdict_timeout_ms",
+               g_app_config.sandbox_verdict_timeout_ms, 1000, 3600000),
+    FS_CFG_U32("sandbox_poll_ms", g_app_config.sandbox_poll_ms, 100, 600000),
+    FS_CFG_U32("sandbox_retries", g_app_config.sandbox_retries, 0, 10),
+    FS_CFG_U32("sandbox_cache_entries", g_app_config.sandbox_cache_entries, 16,
+               1048576),
+    FS_CFG_U32("sandbox_cache_ttl_s", g_app_config.sandbox_cache_ttl_s, 1,
+               604800),
+    FS_CFG_FLOAT("entropy_high", g_app_config.entropy_high, 0.0, 8.0),
+};
+
+static void cfg_table_apply(void)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(g_cfg_table) / sizeof(g_cfg_table[0]); i++) {
+        const struct cfg_entry *e = &g_cfg_table[i];
+
+        switch (e->type) {
+        case CFG_ENTRY_U32: {
+            uint32_t v = config_get_uint(FS_CFG_SECTION, e->key,
+                                         *(uint32_t *)e->target);
+
+            if (v >= e->u32_min && v <= e->u32_max) {
+                *(uint32_t *)e->target = v;
+            }
+            break;
+        }
+        case CFG_ENTRY_BOOL:
+            *(bool *)e->target = config_get_bool(FS_CFG_SECTION, e->key,
+                                                 *(bool *)e->target);
+            break;
+        case CFG_ENTRY_STR: {
+            const char *s = config_get_string(FS_CFG_SECTION, e->key, NULL);
+
+            if (s != NULL) {
+                dpi_strlcpy((char *)e->target, s, e->str_size);
+            }
+            break;
+        }
+        case CFG_ENTRY_FLOAT: {
+            float f = config_get_float(FS_CFG_SECTION, e->key,
+                                       (float)*(double *)e->target);
+
+            if (f > (float)e->f_min && f < (float)e->f_max) {
+                *(double *)e->target = (double)f;
+            }
+            break;
+        }
+        }
+    }
+}
+
 static int load_config(void)
 {
     int ret;
     const char *str_val;
     uint32_t uint_val;
-    float float_val;
 
     ret = config_load(g_app_config.config_file);
     if (ret != DPI_SUCCESS) {
@@ -310,235 +437,38 @@ static int load_config(void)
                     sizeof(g_app_config.restore_dir));
     }
 
-    if (config_has_section("file_scan")) {
-        g_app_config.enabled = config_get_bool("file_scan", "enabled",
-                                               g_app_config.enabled);
-
+    if (config_has_section(FS_CFG_SECTION)) {
         /* Command line overrides take precedence (non-empty defaults) */
-        str_val = config_get_string("file_scan", "input_dir", NULL);
+        str_val = config_get_string(FS_CFG_SECTION, "input_dir", NULL);
         if (str_val != NULL && g_app_config.input_dir[0] == '\0') {
             dpi_strlcpy(g_app_config.input_dir, str_val,
                         sizeof(g_app_config.input_dir));
         }
-        str_val = config_get_string("file_scan", "output_dir", NULL);
+        str_val = config_get_string(FS_CFG_SECTION, "output_dir", NULL);
         if (str_val != NULL && g_app_config.output_dir[0] == '\0') {
             dpi_strlcpy(g_app_config.output_dir, str_val,
                         sizeof(g_app_config.output_dir));
         }
-
-        /* Empty default: falls back to <output_dir>/scan_state.json */
-        str_val = config_get_string("file_scan", "state_file", NULL);
-        if (str_val != NULL) {
-            dpi_strlcpy(g_app_config.state_file, str_val,
-                        sizeof(g_app_config.state_file));
-        }
-
-        str_val = config_get_string("file_scan", "log_file", NULL);
+        str_val = config_get_string(FS_CFG_SECTION, "log_file", NULL);
         if (str_val != NULL && g_app_config.log_path[0] == '\0') {
             dpi_strlcpy(g_app_config.log_path, str_val,
                         sizeof(g_app_config.log_path));
         }
 
         if (!g_app_config.verbose && !g_app_config.quiet) {
-            str_val = config_get_string("file_scan", "log_level", "INFO");
+            str_val = config_get_string(FS_CFG_SECTION, "log_level", "INFO");
             g_app_config.log_level = log_string_to_level(str_val);
         }
 
-        uint_val = config_get_uint("file_scan", "output_rotate_mb",
-                                   g_app_config.output_rotate_mb);
-        if (uint_val <= 65536) {
-            g_app_config.output_rotate_mb = uint_val;
-        }
-        g_app_config.output_compress =
-            config_get_bool("file_scan", "output_compress", false);
+        /* All regular entries in one table pass */
+        cfg_table_apply();
 
-        uint_val = config_get_uint("file_scan", "input_poll_ms",
-                                   g_app_config.input_poll_ms);
-        if (uint_val >= 10 && uint_val <= 60000) {
-            g_app_config.input_poll_ms = uint_val;
-        }
-
-        str_val = config_get_string("file_scan", "ti_blacklist", NULL);
-        if (str_val != NULL) {
-            dpi_strlcpy(g_app_config.ti_blacklist, str_val,
-                        sizeof(g_app_config.ti_blacklist));
-        }
-        str_val = config_get_string("file_scan", "ti_whitelist", NULL);
-        if (str_val != NULL) {
-            dpi_strlcpy(g_app_config.ti_whitelist, str_val,
-                        sizeof(g_app_config.ti_whitelist));
-        }
-        str_val = config_get_string("file_scan", "yara_rules_dir", NULL);
-        if (str_val != NULL) {
-            dpi_strlcpy(g_app_config.yara_rules_dir, str_val,
-                        sizeof(g_app_config.yara_rules_dir));
-        }
-
-        uint_val = config_get_uint("file_scan", "max_ti_entries",
-                                   g_app_config.max_ti_entries);
-        if (uint_val >= 1 && uint_val <= 10000000) {
-            g_app_config.max_ti_entries = uint_val;
-        }
-
-        uint_val = config_get_uint("file_scan", "yara_max_rules",
-                                   g_app_config.yara_max_rules);
-        if (uint_val >= 1 && uint_val <= 1000000) {
-            g_app_config.yara_max_rules = uint_val;
-        }
-
-        float_val = config_get_float("file_scan", "entropy_high",
-                                     (float)g_app_config.entropy_high);
-        if (float_val > 0.0f && float_val < 8.0f) {
-            g_app_config.entropy_high = (double)float_val;
-        }
-
-        uint_val = config_get_uint("file_scan", "magic_sample_kb",
-                                   g_app_config.magic_sample_kb);
-        if (uint_val >= 1 && uint_val <= 4096) {
-            g_app_config.magic_sample_kb = uint_val;
-        }
-
-        uint_val = config_get_uint("file_scan", "scan_timeout_ms",
-                                   g_app_config.scan_timeout_ms);
-        if (uint_val >= 100 && uint_val <= 3600000) {
-            g_app_config.scan_timeout_ms = uint_val;
-        }
-
-        uint_val = config_get_uint("file_scan", "max_queue_depth",
-                                   g_app_config.max_queue_depth);
-        if (uint_val >= 16 && uint_val <= 65536) {
-            g_app_config.max_queue_depth = uint_val;
-        }
-
-        uint_val = config_get_uint("file_scan", "stats_interval",
-                                   g_app_config.stats_interval);
-        if (uint_val <= 3600) {
-            g_app_config.stats_interval = uint_val;
-        }
-
-        /* L2 unpacking (design §6) */
-        g_app_config.unpack_enabled =
-            config_get_bool("file_scan", "unpack_enabled",
-                            g_app_config.unpack_enabled);
-        g_app_config.unpack_flag_encrypted =
-            config_get_bool("file_scan", "unpack_flag_encrypted",
-                            g_app_config.unpack_flag_encrypted);
-        str_val = config_get_string("file_scan", "unpack_temp_dir", NULL);
-        if (str_val != NULL) {
-            dpi_strlcpy(g_app_config.unpack_temp_dir, str_val,
-                        sizeof(g_app_config.unpack_temp_dir));
-        }
-
-        uint_val = config_get_uint("file_scan", "unpack_max_depth",
-                                   g_app_config.unpack_max_depth);
-        if (uint_val >= 1 && uint_val <= SCAN_DEPTH_MAX) {
-            g_app_config.unpack_max_depth = uint_val;
-        }
-
-        uint_val = config_get_uint("file_scan", "unpack_max_entries",
-                                   g_app_config.unpack_max_entries);
-        if (uint_val >= 1 && uint_val <= 65535) {
-            g_app_config.unpack_max_entries = uint_val;
-        }
-
-        uint_val = config_get_uint("file_scan", "unpack_max_entry_bytes",
-                                   g_app_config.unpack_max_entry_bytes);
-        if (uint_val >= 1024 && uint_val <= 1073741824) {
-            g_app_config.unpack_max_entry_bytes = uint_val;
-        }
-
-        uint_val = config_get_uint("file_scan", "unpack_max_ratio",
-                                   g_app_config.unpack_max_ratio);
-        if (uint_val >= 2 && uint_val <= 100000) {
-            g_app_config.unpack_max_ratio = uint_val;
-        }
-
-        uint_val = config_get_uint("file_scan", "unpack_max_bytes",
+        /* MB -> bytes conversion (table stores the raw MB knob) */
+        uint_val = config_get_uint(FS_CFG_SECTION, "unpack_max_bytes",
                                    (uint32_t)(g_app_config.unpack_max_bytes /
                                               (1024 * 1024)));
         if (uint_val >= 1 && uint_val <= 4096) {
             g_app_config.unpack_max_bytes = (uint64_t)uint_val * 1024 * 1024;
-        }
-
-        /* L3 sensitive data detection (design docs/FILE_SCAN_L3_DLP_DESIGN.md) */
-        g_app_config.dlp_enabled = config_get_bool("file_scan", "dlp_enabled",
-                                                   g_app_config.dlp_enabled);
-        g_app_config.dlp_flag = config_get_bool("file_scan", "dlp_flag",
-                                                g_app_config.dlp_flag);
-
-        str_val = config_get_string("file_scan", "dlp_rules", NULL);
-        if (str_val != NULL) {
-            dpi_strlcpy(g_app_config.dlp_rules, str_val,
-                        sizeof(g_app_config.dlp_rules));
-        }
-        str_val = config_get_string("file_scan", "dlp_keywords", NULL);
-        if (str_val != NULL) {
-            dpi_strlcpy(g_app_config.dlp_keywords, str_val,
-                        sizeof(g_app_config.dlp_keywords));
-        }
-
-        uint_val = config_get_uint("file_scan", "dlp_max_bytes",
-                                   g_app_config.dlp_max_bytes);
-        if (uint_val >= 4096 && uint_val <= 268435456) {
-            g_app_config.dlp_max_bytes = uint_val;
-        }
-
-        uint_val = config_get_uint("file_scan", "dlp_max_hits",
-                                   g_app_config.dlp_max_hits);
-        if (uint_val >= 1 && uint_val <= 100000) {
-            g_app_config.dlp_max_hits = uint_val;
-        }
-
-        /* L4 external sandbox (design docs/FILE_SCAN_L4_SANDBOX_DESIGN.md) */
-        str_val = config_get_string("file_scan", "sandbox_url", NULL);
-        if (str_val != NULL) {
-            dpi_strlcpy(g_app_config.sandbox_url, str_val,
-                        sizeof(g_app_config.sandbox_url));
-        }
-        str_val = config_get_string("file_scan", "sandbox_api_key", NULL);
-        if (str_val != NULL) {
-            dpi_strlcpy(g_app_config.sandbox_api_key, str_val,
-                        sizeof(g_app_config.sandbox_api_key));
-        }
-
-        g_app_config.sandbox_upload_files =
-            config_get_bool("file_scan", "sandbox_upload_files",
-                            g_app_config.sandbox_upload_files);
-
-        uint_val = config_get_uint("file_scan", "sandbox_queue_depth",
-                                   g_app_config.sandbox_queue_depth);
-        if (uint_val >= 1 && uint_val <= 16384) {
-            g_app_config.sandbox_queue_depth = uint_val;
-        }
-        uint_val = config_get_uint("file_scan", "sandbox_timeout_ms",
-                                   g_app_config.sandbox_timeout_ms);
-        if (uint_val >= 100 && uint_val <= 300000) {
-            g_app_config.sandbox_timeout_ms = uint_val;
-        }
-        uint_val = config_get_uint("file_scan", "sandbox_verdict_timeout_ms",
-                                   g_app_config.sandbox_verdict_timeout_ms);
-        if (uint_val >= 1000 && uint_val <= 3600000) {
-            g_app_config.sandbox_verdict_timeout_ms = uint_val;
-        }
-        uint_val = config_get_uint("file_scan", "sandbox_poll_ms",
-                                   g_app_config.sandbox_poll_ms);
-        if (uint_val >= 100 && uint_val <= 600000) {
-            g_app_config.sandbox_poll_ms = uint_val;
-        }
-        uint_val = config_get_uint("file_scan", "sandbox_retries",
-                                   g_app_config.sandbox_retries);
-        if (uint_val <= 10) {
-            g_app_config.sandbox_retries = uint_val;
-        }
-        uint_val = config_get_uint("file_scan", "sandbox_cache_entries",
-                                   g_app_config.sandbox_cache_entries);
-        if (uint_val >= 16 && uint_val <= 1048576) {
-            g_app_config.sandbox_cache_entries = uint_val;
-        }
-        uint_val = config_get_uint("file_scan", "sandbox_cache_ttl_s",
-                                   g_app_config.sandbox_cache_ttl_s);
-        if (uint_val >= 1 && uint_val <= 604800) {
-            g_app_config.sandbox_cache_ttl_s = uint_val;
         }
     }
 

@@ -852,18 +852,164 @@ static int detector_run_upload_pipeline(struct file_detector_ctx *ctx,
     return DPI_SUCCESS;
 }
 
+/* Feed one data chunk to an active transfer. Chunked downloads and
+ * multipart uploads go through the handler's streaming pipeline; plain
+ * downloads go through process_file_data directly. On pipeline success
+ * the transfer may have been completed and freed inside the pipeline,
+ * in which case *transfer_pp is NULL afterwards. */
+static int detector_feed_data(file_detector_ctx_t *ctx,
+                              uint32_t worker_id,
+                              const file_protocol_handler_t *handler,
+                              struct active_transfer **transfer_pp,
+                              const uint8_t *data,
+                              uint32_t len)
+{
+    struct active_transfer *transfer = *transfer_pp;
+    int ret;
+
+    if ((transfer->is_chunked || transfer->is_upload) &&
+        handler->process_data != NULL) {
+        ret = detector_run_upload_pipeline(ctx, worker_id, handler,
+                                           transfer_pp, data, len);
+        return ret;
+    }
+
+    ret = process_file_data(ctx, worker_id, transfer, data, len);
+    if (ret != DPI_SUCCESS) {
+        LOG_ERROR("Failed to process file data: %s", dpi_strerror(ret));
+    }
+    transfer->info.bytes_received += len;
+
+    return DPI_SUCCESS;
+}
+
+/* Response-start path: parse the transfer descriptor, decide upload vs
+ * download, open a new transfer (or keep an existing one) and feed the
+ * initial body. Returns DPI_SUCCESS when the caller should proceed to
+ * the completion check (transfer may not exist), or a negative error. */
+static int detector_handle_response_start(file_detector_ctx_t *ctx,
+                                          uint32_t worker_id,
+                                          const file_protocol_handler_t *handler,
+                                          struct dpi_flow_entry *flow,
+                                          const uint8_t *payload,
+                                          uint32_t payload_len)
+{
+    file_transfer_response_info_t resp_info;
+    struct active_transfer *transfer;
+    const uint8_t *body_data;
+    uint32_t body_len;
+    bool is_upload;
+    int ret;
+
+    ret = handler->parse_file_response(flow, payload, payload_len,
+                                       &resp_info);
+    if (ret != DPI_SUCCESS) {
+        return DPI_SUCCESS;
+    }
+
+    body_data = payload + resp_info.body_offset;
+    body_len = payload_len - resp_info.body_offset;
+    is_upload = (resp_info.direction == FILE_DIR_UPLOAD);
+
+    /* Uploads are already file-shaped (multipart file part found by the
+     * handler); downloads need the heuristic */
+    if (!is_upload && !is_file_download(resp_info.content_type,
+                                        resp_info.expected_size,
+                                        body_data, body_len, ctx)) {
+        return DPI_SUCCESS;
+    }
+
+    /* Already tracking this flow: nothing to start */
+    if (find_transfer_by_flow(ctx, flow->flow_id) != NULL) {
+        return DPI_SUCCESS;
+    }
+
+    /* Start new file transfer */
+    transfer = alloc_transfer(ctx, flow->flow_id, &flow->key, handler);
+    if (transfer == NULL) {
+        return -DPI_ENOMEM;
+    }
+
+    /* Fill transfer info */
+    transfer->info.file_id = transfer->file_id;
+    transfer->info.flow_id = flow->flow_id;
+    transfer->info.expected_size = resp_info.expected_size;
+    transfer->info.direction = resp_info.direction;
+    transfer->info.state = FILE_STATE_STARTED;
+    transfer->info.start_time = time(NULL);
+    transfer->is_chunked = resp_info.is_chunked;
+    transfer->is_upload = is_upload;
+
+    /* Configure the handler pipeline mode */
+    if (handler->set_mode != NULL) {
+        ret = handler->set_mode(transfer->protocol_state, &resp_info);
+        if (ret != DPI_SUCCESS) {
+            LOG_ERROR("Failed to set handler mode: %s", dpi_strerror(ret));
+            free_transfer(ctx, transfer);
+            ctx->files_failed++;
+            return ret;
+        }
+    }
+
+    dpi_strlcpy(transfer->info.filename, resp_info.filename,
+                sizeof(transfer->info.filename));
+    dpi_strlcpy(transfer->info.content_type, resp_info.content_type,
+                sizeof(transfer->info.content_type));
+
+    /* Send file start message */
+    ret = send_file_start(ctx, worker_id, transfer);
+    if (ret != DPI_SUCCESS) {
+        LOG_ERROR("Failed to send file start: %s", dpi_strerror(ret));
+        free_transfer(ctx, transfer);
+        ctx->files_failed++;
+        return ret;
+    }
+
+    ctx->files_started++;
+    transfer->info.state = FILE_STATE_DATA;
+
+    LOG_INFO("Detected file %s: %s (%s)",
+             is_upload ? "upload" : "download",
+             transfer->info.filename,
+             resp_info.is_chunked ? "chunked" : "stream");
+
+    /* Process initial body data */
+    if (body_len > 0) {
+        return detector_feed_data(ctx, worker_id, handler, &transfer,
+                                  body_data, body_len);
+    }
+
+    return DPI_SUCCESS;
+}
+
+/* Completion check for a tracked transfer: non-chunked downloads finish
+ * once the declared size has been received. */
+static void detector_check_completion(file_detector_ctx_t *ctx,
+                                      uint32_t worker_id,
+                                      uint64_t flow_id)
+{
+    struct active_transfer *transfer = find_transfer_by_flow(ctx, flow_id);
+
+    if (transfer != NULL && transfer->info.state == FILE_STATE_DATA &&
+        !transfer->is_chunked &&
+        transfer->info.expected_size > 0 &&
+        transfer->info.bytes_received >= transfer->info.expected_size) {
+        /* Send file end */
+        send_file_end(ctx, worker_id, transfer, 1);
+        ctx->files_completed++;
+        ctx->bytes_transferred += transfer->info.bytes_received;
+        free_transfer(ctx, transfer);
+    }
+}
+
 int file_detector_check(file_detector_ctx_t *ctx,
                          uint32_t worker_id,
                          struct dpi_flow_entry *flow,
                          const uint8_t *payload,
                          uint32_t payload_len)
 {
-    struct active_transfer *transfer;
     const file_protocol_handler_t *handler;
-    file_transfer_response_info_t resp_info;
-    const uint8_t *body_data;
-    uint32_t body_len;
-    bool is_upload;
+    struct active_transfer *transfer;
     int ret;
 
     if (ctx == NULL || flow == NULL ||
@@ -889,152 +1035,29 @@ int file_detector_check(file_detector_ctx_t *ctx,
         handler->observe_packet(flow, payload, payload_len);
     }
 
-    /* Check if this is a file transfer response start (or an upload
-     * request start) */
     if (handler->is_file_response_start != NULL &&
         handler->is_file_response_start(flow, payload, payload_len)) {
-
-        /* Parse response to extract file info */
-        ret = handler->parse_file_response(flow, payload, payload_len,
-                                           &resp_info);
-        if (ret == DPI_SUCCESS) {
-            body_data = payload + resp_info.body_offset;
-            body_len = payload_len - resp_info.body_offset;
-            is_upload = (resp_info.direction == FILE_DIR_UPLOAD);
-
-            /* Uploads are already file-shaped (multipart file part
-             * found by the handler); downloads need the heuristic */
-            if (is_upload || is_file_download(resp_info.content_type,
-                                              resp_info.expected_size,
-                                              body_data, body_len, ctx)) {
-
-                /* Check if we already have a transfer for this flow */
-                transfer = find_transfer_by_flow(ctx, flow->flow_id);
-
-                if (transfer == NULL) {
-                    /* Start new file transfer */
-                    transfer = alloc_transfer(ctx, flow->flow_id,
-                                               &flow->key, handler);
-                    if (transfer == NULL) {
-                        return -DPI_ENOMEM;
-                    }
-
-                    /* Fill transfer info */
-                    transfer->info.file_id = transfer->file_id;
-                    transfer->info.flow_id = flow->flow_id;
-                    transfer->info.expected_size = resp_info.expected_size;
-                    transfer->info.direction = resp_info.direction;
-                    transfer->info.state = FILE_STATE_STARTED;
-                    transfer->info.start_time = time(NULL);
-                    transfer->is_chunked = resp_info.is_chunked;
-                    transfer->is_upload = is_upload;
-
-                    /* Configure the handler pipeline mode */
-                    if (handler->set_mode != NULL) {
-                        ret = handler->set_mode(transfer->protocol_state,
-                                                &resp_info);
-                        if (ret != DPI_SUCCESS) {
-                            LOG_ERROR("Failed to set handler mode: %s",
-                                      dpi_strerror(ret));
-                            free_transfer(ctx, transfer);
-                            ctx->files_failed++;
-                            return ret;
-                        }
-                    }
-
-                    dpi_strlcpy(transfer->info.filename, resp_info.filename,
-                                sizeof(transfer->info.filename));
-                    dpi_strlcpy(transfer->info.content_type, resp_info.content_type,
-                                sizeof(transfer->info.content_type));
-
-                    /* Send file start message */
-                    ret = send_file_start(ctx, worker_id, transfer);
-                    if (ret != DPI_SUCCESS) {
-                        LOG_ERROR("Failed to send file start: %s", dpi_strerror(ret));
-                        free_transfer(ctx, transfer);
-                        ctx->files_failed++;
-                        return ret;
-                    }
-
-                    ctx->files_started++;
-                    transfer->info.state = FILE_STATE_DATA;
-
-                    LOG_INFO("Detected file %s: %s (%s)",
-                             is_upload ? "upload" : "download",
-                             transfer->info.filename,
-                             resp_info.is_chunked ? "chunked" : "stream");
-
-                    /* Process initial body data */
-                    if (body_len > 0) {
-                        if ((resp_info.is_chunked || is_upload) &&
-                            handler->process_data != NULL) {
-                            ret = detector_run_upload_pipeline(ctx, worker_id,
-                                                               handler, &transfer,
-                                                               body_data, body_len);
-                            if (ret != DPI_SUCCESS) {
-                                return ret;
-                            }
-                            if (transfer == NULL) {
-                                /* Whole transfer arrived in this packet */
-                                return DPI_SUCCESS;
-                            }
-                        } else {
-                            ret = process_file_data(ctx, worker_id, transfer,
-                                                    body_data, body_len);
-                            if (ret != DPI_SUCCESS) {
-                                LOG_ERROR("Failed to process file data: %s",
-                                          dpi_strerror(ret));
-                            }
-                            transfer->info.bytes_received += body_len;
-                        }
-                    }
-                }
-            }
+        ret = detector_handle_response_start(ctx, worker_id, handler, flow,
+                                             payload, payload_len);
+        if (ret != DPI_SUCCESS) {
+            return ret;
         }
     } else {
         /* Not a response start, might be data packet */
         transfer = find_transfer_by_flow(ctx, flow->flow_id);
         if (transfer != NULL && transfer->info.state == FILE_STATE_DATA) {
-            /* Process data using handler pipeline (chunked download or
-             * multipart upload) */
-            if ((transfer->is_chunked || transfer->is_upload) &&
-                handler->process_data != NULL) {
-                ret = detector_run_upload_pipeline(ctx, worker_id, handler,
-                                                   &transfer, payload, payload_len);
-                if (ret != DPI_SUCCESS) {
-                    return ret;
-                }
-                if (transfer == NULL) {
-                    /* Transfer complete */
-                    return DPI_SUCCESS;
-                }
-            } else {
-                /* Non-chunked: direct processing */
-                ret = process_file_data(ctx, worker_id, transfer, payload, payload_len);
-                if (ret != DPI_SUCCESS) {
-                    LOG_ERROR("Failed to process file data: %s", dpi_strerror(ret));
-                }
-                transfer->info.bytes_received += payload_len;
+            ret = detector_feed_data(ctx, worker_id, handler, &transfer,
+                                     payload, payload_len);
+            if (ret != DPI_SUCCESS) {
+                return ret;
             }
-
-            transfer->info.last_activity = time(NULL);
+            if (transfer != NULL) {
+                transfer->info.last_activity = time(NULL);
+            }
         }
     }
 
-    /* Check for existing transfer - check completion */
-    transfer = find_transfer_by_flow(ctx, flow->flow_id);
-    if (transfer != NULL && transfer->info.state == FILE_STATE_DATA) {
-        /* Check if complete (non-chunked) */
-        if (!transfer->is_chunked &&
-            transfer->info.expected_size > 0 &&
-            transfer->info.bytes_received >= transfer->info.expected_size) {
-            /* Send file end */
-            send_file_end(ctx, worker_id, transfer, 1);
-            ctx->files_completed++;
-            ctx->bytes_transferred += transfer->info.bytes_received;
-            free_transfer(ctx, transfer);
-        }
-    }
+    detector_check_completion(ctx, worker_id, flow->flow_id);
 
     return DPI_SUCCESS;
 }
