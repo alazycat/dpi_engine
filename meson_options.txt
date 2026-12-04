@@ -4,4 +4,5 @@ option('enable_debug', type: 'boolean', value: false, description: 'Enable debug
 option('enable_coverage', type: 'boolean', value: false, description: 'Enable code coverage')
 option('enable_integration_tests', type: 'boolean', value: false, description: 'Build integration tests (requires DPDK)')
 option('enable_werror', type: 'boolean', value: true, description: 'Treat compiler warnings as errors')
+option('enable_perf_baseline', type: 'boolean', value: false, description: 'Register the offline throughput baseline as a test')
 option('enable_fuzz', type: 'boolean', value: false, description: 'Build standalone fuzz targets (tests/fuzz)')

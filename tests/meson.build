@@ -90,6 +90,16 @@ foreach test_src : dpdk_test_sources
   test(test_name, test_exe, timeout: 30)
 endforeach
 
+# Offline throughput baseline (opt-in: timing-sensitive, not a unit test)
+if get_option('enable_perf_baseline')
+  test('perf_baseline',
+    find_program('perf/run_perf_baseline.sh'),
+    args: [meson.global_build_root()],
+    timeout: 600,
+    is_parallel: false,
+  )
+endif
+
 # Integration tests (require DPDK)
 if get_option('enable_integration_tests')
   subdir('integration')

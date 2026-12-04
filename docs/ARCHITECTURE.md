@@ -938,6 +938,10 @@ pcap_replay --pcap cap.pcap --loop 100 # 重复 100 遍（基准）
 
 ## 11. 性能基准
 
+> 离线回放基线（可执行门禁）：`docs/PERFORMANCE.md`，
+> 脚本 `tests/perf/run_perf_baseline.sh`。下表的线速目标仍需要真实网卡 + 多核验证。
+
+
 ### 11.1 目标指标
 
 | 指标 | 目标值 | 测试方法 |

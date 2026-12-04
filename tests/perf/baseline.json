@@ -1,0 +1,20 @@
+{
+  "_comment": [
+    "Throughput floor for tests/perf/run_perf_baseline.sh.",
+    "The number is deliberately conservative: the gate exists to catch a",
+    "regression (order of magnitude / accidental per-packet allocation),",
+    "not to police CI jitter. Reference measurements were taken on the",
+    "machine described in 'reference' with a release build and --no-huge.",
+    "Update 'min_pps' only after measuring on the target CI machine."
+  ],
+  "flows": 20000,
+  "runs": 3,
+  "min_pps": 150000,
+  "reference": {
+    "date": "2026-12-04",
+    "cpu": "WSL2 on x86-64, 16 lcores, single lcore replay",
+    "build": "release (-O3), -Werror, pcap_replay --no-huge -m 256 --no-pci",
+    "measured_median_pps": 441176,
+    "measured_runs_pps": [359281, 447761, 441176]
+  }
+}
