@@ -76,6 +76,7 @@ struct dlp_state {
     bool configured;
     uint32_t enabled_mask;
     char keywords[SCAN_DLP_KEYWORD_MAX][SCAN_DLP_KEYWORD_LEN];
+    uint8_t keyword_shift[SCAN_DLP_KEYWORD_MAX][256]; /**< BMH tables */
     uint32_t keyword_count;
     uint32_t max_bytes;
     uint32_t max_hits;
@@ -150,27 +151,58 @@ static bool boundary_ok(const uint8_t *buf, size_t len, size_t start,
     return left_ok && right_ok;
 }
 
-/* Case-insensitive search (ASCII) */
-static const uint8_t *find_ci(const uint8_t *buf, size_t len,
-                              const uint8_t *needle, size_t nlen)
+/* Case-insensitive search (ASCII) via Boyer-Moore-Horspool: the shift
+ * table turns the naive O(len * nlen) inner loop into an expected
+ * O(len / nlen) comparisons per pattern (smell report W1). Tables are
+ * uint8_t, valid because every pattern here is shorter than 64 bytes
+ * (SCAN_DLP_KEYWORD_LEN); the clamp keeps the table well-defined if
+ * that ever changes. */
+static void bmh_make_table(const uint8_t *needle, size_t nlen,
+                           uint8_t table[256])
 {
-    size_t i;
     size_t j;
+
+    memset(table, (uint8_t)(nlen > 255 ? 255 : nlen), 256);
+    for (j = 0; j + 1 < nlen; j++) {
+        table[ascii_lower(needle[j])] = (uint8_t)(nlen - 1 - j);
+    }
+}
+
+/** Search with a pre-built shift table (callers scanning repeatedly) */
+static const uint8_t *bmh_find_ci(const uint8_t *buf, size_t len,
+                                  const uint8_t *needle, size_t nlen,
+                                  const uint8_t *table)
+{
+    size_t pos;
 
     if (nlen == 0 || len < nlen) {
         return NULL;
     }
-    for (i = 0; i + nlen <= len; i++) {
-        for (j = 0; j < nlen; j++) {
-            if (ascii_lower(buf[i + j]) != ascii_lower(needle[j])) {
-                break;
+
+    pos = nlen - 1;
+    while (pos < len) {
+        size_t start = pos - nlen + 1;
+        size_t j = nlen - 1;
+
+        while (ascii_lower(buf[start + j]) == ascii_lower(needle[j])) {
+            if (j == 0) {
+                return buf + start;
             }
+            j--;
         }
-        if (j == nlen) {
-            return buf + i;
-        }
+        pos += table[ascii_lower(buf[pos])];
     }
     return NULL;
+}
+
+/* One-shot convenience: builds the shift table on the stack */
+static const uint8_t *find_ci(const uint8_t *buf, size_t len,
+                              const uint8_t *needle, size_t nlen)
+{
+    uint8_t table[256];
+
+    bmh_make_table(needle, nlen, table);
+    return bmh_find_ci(buf, len, needle, nlen, table);
 }
 
 static bool contains(const uint8_t *buf, size_t len, const char *needle)
@@ -472,17 +504,20 @@ static size_t scan_private_key(const uint8_t *buf, size_t len, uint32_t limit)
     size_t p;
 
     for (p = 0; p < sizeof(heads) / sizeof(heads[0]); p++) {
+        uint8_t table[256];
+        size_t nlen = strlen(heads[p]);
         size_t i = 0;
 
+        bmh_make_table((const uint8_t *)heads[p], nlen, table);
         while (i < len && hits < limit) {
-            const uint8_t *found = find_ci(buf + i, len - i,
-                                           (const uint8_t *)heads[p],
-                                           strlen(heads[p]));
+            const uint8_t *found = bmh_find_ci(buf + i, len - i,
+                                               (const uint8_t *)heads[p],
+                                               nlen, table);
             if (found == NULL) {
                 break;
             }
             hits++;
-            i = (size_t)(found - buf) + strlen(heads[p]);
+            i = (size_t)(found - buf) + nlen;
         }
     }
 
@@ -496,12 +531,15 @@ static size_t scan_password(const uint8_t *buf, size_t len, uint32_t limit)
     size_t p;
 
     for (p = 0; p < sizeof(keys) / sizeof(keys[0]); p++) {
+        uint8_t table[256];
+        size_t nlen = strlen(keys[p]);
         size_t i = 0;
 
+        bmh_make_table((const uint8_t *)keys[p], nlen, table);
         while (i < len && hits < limit) {
-            const uint8_t *found = find_ci(buf + i, len - i,
-                                           (const uint8_t *)keys[p],
-                                           strlen(keys[p]));
+            const uint8_t *found = bmh_find_ci(buf + i, len - i,
+                                               (const uint8_t *)keys[p],
+                                               nlen, table);
             size_t at;
             size_t vstart;
             size_t vlen;
@@ -509,7 +547,7 @@ static size_t scan_password(const uint8_t *buf, size_t len, uint32_t limit)
             if (found == NULL) {
                 break;
             }
-            at = (size_t)(found - buf) + strlen(keys[p]);
+            at = (size_t)(found - buf) + nlen;
             i = at;
 
             while (at < len && (buf[at] == ' ' || buf[at] == '\t' ||
@@ -551,13 +589,14 @@ static size_t scan_keywords(const uint8_t *buf, size_t len, uint32_t limit,
 
     for (k = 0; k < s_state.keyword_count && hits < limit; k++) {
         size_t nlen = strlen(s_state.keywords[k]);
+        const uint8_t *table = s_state.keyword_shift[k];
         size_t i = 0;
         size_t rule_hits = 0;
 
         while (i < len) {
-            const uint8_t *found = find_ci(buf + i, len - i,
-                                           (const uint8_t *)s_state.keywords[k],
-                                           nlen);
+            const uint8_t *found = bmh_find_ci(buf + i, len - i,
+                                               (const uint8_t *)s_state.keywords[k],
+                                               nlen, table);
             if (found == NULL) {
                 break;
             }
@@ -714,6 +753,8 @@ static void load_keywords(const char *path)
 
         dpi_strlcpy(s_state.keywords[s_state.keyword_count], p,
                     SCAN_DLP_KEYWORD_LEN);
+        bmh_make_table((const uint8_t *)p, len,
+                       s_state.keyword_shift[s_state.keyword_count]);
         s_state.keyword_count++;
     }
 
