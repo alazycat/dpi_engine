@@ -5,11 +5,20 @@
  *
  * Design: docs/FILE_SCAN_L3_DLP_DESIGN.md
  *
- * Hand-written matchers instead of POSIX regex (design §2 D1): the
- * shapes are bounded (18-digit ID, 16-19 digit card, "AKIA" + 16), so a
- * scan is shorter, faster and has no backtracking risk. Anything that
- * can be validated is validated (design §2 D2), and matched values never
- * reach the event (design §2 D5).
+ * Two matcher families instead of regexes (design §2 D1):
+ *
+ * - Shape scanners (email, CN ID, CN mobile, bank card, JWT) are
+ *   hand-written single-pass state machines, because the shapes are
+ *   bounded and a regex engine would only add backtracking risk.
+ * - Literal patterns (operator keywords, PEM headers, password keys,
+ *   cloud key prefixes) all go into ONE Aho-Corasick automaton
+ *   (scan_ac.h), so the cost is one pass over the buffer no matter how
+ *   many patterns are configured. Measured before/after: 1000 keywords
+ *   on a 4 MiB file went from 1172 ms to a single-digit millisecond
+ *   range (tests/perf/test_perf_dlp.c).
+ *
+ * Anything that can be validated is validated (design §2 D2), and
+ * matched values never reach the event (design §2 D5).
  */
 
 #include <ctype.h>
@@ -21,6 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "scan_ac.h"
 #include "scan_dlp.h"
 #include "common/log.h"
 #include "common/utils.h"
@@ -34,9 +44,9 @@
 #define DLP_READ_BUF        (64 * 1024)
 #define DLP_TEXT_SAMPLE     (4 * 1024)
 #define DLP_TEXT_RATIO      95          /* percent printable to accept */
-#define DLP_CLOCK_STEP      (1024 * 1024)
 #define DLP_REASON_LEN      SCAN_REASON_LEN
 #define DLP_KEYWORD_REASON  40          /* room for "dlp:kw:" + term */
+#define DLP_LIT_MAX         (SCAN_DLP_KEYWORD_MAX + 16)
 
 /* Rule identifiers, index-aligned with stats.rule_hits */
 enum dlp_rule {
@@ -72,12 +82,37 @@ static const struct dlp_rule_def {
  * State
  * ============================================================================ */
 
+/** Which rule owns a literal pattern, and its index inside that rule's set */
+struct dlp_lit_slot {
+    uint8_t rule;       /**< enum dlp_rule */
+    uint16_t sub;       /**< index inside the rule's own pattern table */
+    uint16_t plen;      /**< pattern length (needed by the validators) */
+};
+
+/** Per-file accumulator filled by the single literal pass */
+struct dlp_lit_hits {
+    const uint8_t *buf;
+    size_t len;
+    uint32_t keyword[SCAN_DLP_KEYWORD_MAX];
+    uint32_t private_key;
+    uint32_t password;
+    uint32_t aws;
+    size_t aws_until;       /**< end of the last accepted AWS key */
+    bool gcp_marker[2];     /**< service_account, "private_key" */
+    uint32_t total;         /**< matches so far (against max_hits) */
+    uint32_t budget;
+    uint64_t deadline_us;   /**< 0 = no wall-clock budget */
+    bool timed_out;
+};
+
 struct dlp_state {
     bool configured;
     uint32_t enabled_mask;
     char keywords[SCAN_DLP_KEYWORD_MAX][SCAN_DLP_KEYWORD_LEN];
-    uint8_t keyword_shift[SCAN_DLP_KEYWORD_MAX][256]; /**< BMH tables */
     uint32_t keyword_count;
+    struct scan_ac *ac;                 /**< all literal patterns, one pass */
+    struct dlp_lit_slot lit[DLP_LIT_MAX];
+    uint32_t lit_count;
     uint32_t max_bytes;
     uint32_t max_hits;
     bool flag_suspicious;
@@ -97,11 +132,6 @@ static uint64_t now_us(void)
 
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)(ts.tv_nsec / 1000);
-}
-
-static int ascii_lower(int c)
-{
-    return (c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c;
 }
 
 static bool is_digit(uint8_t c)
@@ -151,63 +181,174 @@ static bool boundary_ok(const uint8_t *buf, size_t len, size_t start,
     return left_ok && right_ok;
 }
 
-/* Case-insensitive search (ASCII) via Boyer-Moore-Horspool: the shift
- * table turns the naive O(len * nlen) inner loop into an expected
- * O(len / nlen) comparisons per pattern (smell report W1). Tables are
- * uint8_t, valid because every pattern here is shorter than 64 bytes
- * (SCAN_DLP_KEYWORD_LEN); the clamp keeps the table well-defined if
- * that ever changes. */
-static void bmh_make_table(const uint8_t *needle, size_t nlen,
-                           uint8_t table[256])
-{
-    size_t j;
+/* ============================================================================
+ * Literal Matchers (one Aho-Corasick pass, see scan_ac.h)
+ * ============================================================================ */
 
-    memset(table, (uint8_t)(nlen > 255 ? 255 : nlen), 256);
-    for (j = 0; j + 1 < nlen; j++) {
-        table[ascii_lower(needle[j])] = (uint8_t)(nlen - 1 - j);
+/* Built-in literal pattern sets. Groups are appended to the pattern array
+ * in this order and tracked by s_state.lit[]; keep them contiguous. */
+static const char *const s_private_key_heads[] = {
+    "-----BEGIN PRIVATE KEY-----",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "-----BEGIN EC PRIVATE KEY-----",
+    "-----BEGIN OPENSSH PRIVATE KEY-----",
+    "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+};
+#define PRIVATE_KEY_HEAD_COUNT \
+    (sizeof(s_private_key_heads) / sizeof(s_private_key_heads[0]))
+
+static const char *const s_password_keys[] = { "password", "passwd", "pwd" };
+#define PASSWORD_KEY_COUNT (sizeof(s_password_keys) / sizeof(s_password_keys[0]))
+
+static const char *const s_aws_prefixes[] = { "AKIA", "ASIA" };
+#define AWS_PREFIX_COUNT (sizeof(s_aws_prefixes) / sizeof(s_aws_prefixes[0]))
+
+static const char *const s_gcp_markers[] = {
+    "service_account",
+    "\"private_key\"",
+};
+#define GCP_MARKER_COUNT (sizeof(s_gcp_markers) / sizeof(s_gcp_markers[0]))
+
+/**
+ * "password" followed by a separator and a value of at least 6 chars.
+ * Mirrors the pre-automaton scanner: a bare mention of the word is not a
+ * finding, a plausible assignment is.
+ */
+static bool password_value_at(const uint8_t *buf, size_t len, size_t at)
+{
+    size_t vstart;
+
+    while (at < len && (buf[at] == ' ' || buf[at] == '\t' || buf[at] == '"' ||
+                        buf[at] == '\'')) {
+        at++;
     }
+    if (at >= len || (buf[at] != '=' && buf[at] != ':')) {
+        return false;
+    }
+    at++;
+    while (at < len && (buf[at] == ' ' || buf[at] == '\t' || buf[at] == '"' ||
+                        buf[at] == '\'')) {
+        at++;
+    }
+
+    vstart = at;
+    while (at < len && !is_space(buf[at]) && buf[at] != '"' &&
+           buf[at] != '\'' && buf[at] != ',' && buf[at] != ';' &&
+           buf[at] != '\n') {
+        at++;
+    }
+
+    return (at - vstart) >= 6;
 }
 
-/** Search with a pre-built shift table (callers scanning repeatedly) */
-static const uint8_t *bmh_find_ci(const uint8_t *buf, size_t len,
-                                  const uint8_t *needle, size_t nlen,
-                                  const uint8_t *table)
+/** AWS access key body: exactly 16 uppercase alphanumerics after the prefix */
+static bool aws_body_ok(const uint8_t *buf, size_t len, size_t at)
 {
-    size_t pos;
+    size_t k;
 
-    if (nlen == 0 || len < nlen) {
-        return NULL;
+    if (at + 16 > len) {
+        return false;
     }
-
-    pos = nlen - 1;
-    while (pos < len) {
-        size_t start = pos - nlen + 1;
-        size_t j = nlen - 1;
-
-        while (ascii_lower(buf[start + j]) == ascii_lower(needle[j])) {
-            if (j == 0) {
-                return buf + start;
-            }
-            j--;
+    for (k = 0; k < 16; k++) {
+        if (!is_alnum_upper(buf[at + k])) {
+            return false;
         }
-        pos += table[ascii_lower(buf[pos])];
     }
-    return NULL;
+    return true;
 }
 
-/* One-shot convenience: builds the shift table on the stack */
-static const uint8_t *find_ci(const uint8_t *buf, size_t len,
-                              const uint8_t *needle, size_t nlen)
+/** Match callback: dispatch one automaton hit to its owning rule */
+static bool dlp_lit_match(void *user, uint32_t pattern, size_t end)
 {
-    uint8_t table[256];
+    struct dlp_lit_hits *h = user;
+    const struct dlp_lit_slot *slot;
 
-    bmh_make_table(needle, nlen, table);
-    return bmh_find_ci(buf, len, needle, nlen, table);
+    if (pattern >= s_state.lit_count) {
+        return true;
+    }
+    slot = &s_state.lit[pattern];
+
+    switch (slot->rule) {
+    case DLP_RULE_KEYWORD:
+        h->keyword[slot->sub]++;
+        break;
+    case DLP_RULE_PRIVATE_KEY:
+        h->private_key++;
+        break;
+    case DLP_RULE_PASSWORD:
+        if (!password_value_at(h->buf, h->len, end)) {
+            return true;
+        }
+        h->password++;
+        break;
+    case DLP_RULE_AWS_KEY: {
+        size_t start = end - slot->plen;
+
+        /* The old scanner consumed the 20 bytes of an accepted key, so a
+         * key overlapping one already counted must not count twice. */
+        if (start < h->aws_until) {
+            return true;
+        }
+        if (!aws_body_ok(h->buf, h->len, end)) {
+            return true;
+        }
+        h->aws++;
+        h->aws_until = end + 16;
+        break;
+    }
+    case DLP_RULE_GCP_KEY:
+        h->gcp_marker[slot->sub] = true;
+        break;
+    default:
+        return true;
+    }
+
+    h->total++;
+    return h->total < h->budget;
 }
 
-static bool contains(const uint8_t *buf, size_t len, const char *needle)
+/** Deadline hook: called by the automaton every SCAN_AC_POLL_STEP bytes */
+static bool dlp_lit_poll(void *user)
 {
-    return find_ci(buf, len, (const uint8_t *)needle, strlen(needle)) != NULL;
+    struct dlp_lit_hits *h = user;
+
+    if (h->deadline_us == 0) {
+        return true;
+    }
+    if (now_us() <= h->deadline_us) {
+        return true;
+    }
+    h->timed_out = true;
+    return false;
+}
+
+/** One pass over every literal pattern configured for this process */
+static void dlp_literal_pass(const uint8_t *buf, size_t len,
+                             uint64_t deadline_us, struct dlp_lit_hits *h)
+{
+    struct scan_ac_hooks hooks;
+    bool aborted = false;
+
+    memset(h, 0, sizeof(*h));
+    h->buf = buf;
+    h->len = len;
+    h->budget = s_state.max_hits;
+    h->deadline_us = deadline_us;
+
+    if (s_state.ac == NULL) {
+        return;
+    }
+
+    hooks.on_match = dlp_lit_match;
+    hooks.on_poll = dlp_lit_poll;
+    hooks.user = h;
+
+    (void)scan_ac_scan(s_state.ac, buf, len, &hooks, &aborted);
+
+    if (h->timed_out) {
+        s_stats.timeouts++;
+    }
 }
 
 /* ============================================================================
@@ -399,50 +540,6 @@ static size_t scan_card(const uint8_t *buf, size_t len, uint32_t limit)
     return hits;
 }
 
-static size_t scan_aws_key(const uint8_t *buf, size_t len, uint32_t limit)
-{
-    static const char *const prefixes[] = { "AKIA", "ASIA" };
-    size_t hits = 0;
-    size_t p;
-
-    for (p = 0; p < sizeof(prefixes) / sizeof(prefixes[0]); p++) {
-        size_t i = 0;
-
-        while (i + 20 <= len && hits < limit) {
-            if (memcmp(buf + i, prefixes[p], 4) == 0) {
-                size_t k;
-                bool ok = true;
-
-                for (k = 4; k < 20; k++) {
-                    if (!is_alnum_upper(buf[i + k])) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (ok) {
-                    hits++;
-                    i += 20;
-                    continue;
-                }
-            }
-            i++;
-        }
-    }
-
-    return hits;
-}
-
-static size_t scan_gcp_key(const uint8_t *buf, size_t len, uint32_t limit)
-{
-    (void)limit;
-
-    if (contains(buf, len, "service_account") &&
-        contains(buf, len, "\"private_key\"")) {
-        return 1;
-    }
-    return 0;
-}
-
 static size_t scan_jwt(const uint8_t *buf, size_t len, uint32_t limit)
 {
     size_t hits = 0;
@@ -485,137 +582,6 @@ static size_t scan_jwt(const uint8_t *buf, size_t len, uint32_t limit)
 
         hits++;
         i = seg3;
-    }
-
-    return hits;
-}
-
-static size_t scan_private_key(const uint8_t *buf, size_t len, uint32_t limit)
-{
-    static const char *const heads[] = {
-        "-----BEGIN PRIVATE KEY-----",
-        "-----BEGIN RSA PRIVATE KEY-----",
-        "-----BEGIN EC PRIVATE KEY-----",
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
-        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
-    };
-    size_t hits = 0;
-    size_t p;
-
-    for (p = 0; p < sizeof(heads) / sizeof(heads[0]); p++) {
-        uint8_t table[256];
-        size_t nlen = strlen(heads[p]);
-        size_t i = 0;
-
-        bmh_make_table((const uint8_t *)heads[p], nlen, table);
-        while (i < len && hits < limit) {
-            const uint8_t *found = bmh_find_ci(buf + i, len - i,
-                                               (const uint8_t *)heads[p],
-                                               nlen, table);
-            if (found == NULL) {
-                break;
-            }
-            hits++;
-            i = (size_t)(found - buf) + nlen;
-        }
-    }
-
-    return hits;
-}
-
-static size_t scan_password(const uint8_t *buf, size_t len, uint32_t limit)
-{
-    static const char *const keys[] = { "password", "passwd", "pwd" };
-    size_t hits = 0;
-    size_t p;
-
-    for (p = 0; p < sizeof(keys) / sizeof(keys[0]); p++) {
-        uint8_t table[256];
-        size_t nlen = strlen(keys[p]);
-        size_t i = 0;
-
-        bmh_make_table((const uint8_t *)keys[p], nlen, table);
-        while (i < len && hits < limit) {
-            const uint8_t *found = bmh_find_ci(buf + i, len - i,
-                                               (const uint8_t *)keys[p],
-                                               nlen, table);
-            size_t at;
-            size_t vstart;
-            size_t vlen;
-
-            if (found == NULL) {
-                break;
-            }
-            at = (size_t)(found - buf) + nlen;
-            i = at;
-
-            while (at < len && (buf[at] == ' ' || buf[at] == '\t' ||
-                                buf[at] == '"' || buf[at] == '\'')) {
-                at++;
-            }
-            if (at >= len || (buf[at] != '=' && buf[at] != ':')) {
-                continue;
-            }
-            at++;
-            while (at < len && (buf[at] == ' ' || buf[at] == '\t' ||
-                                buf[at] == '"' || buf[at] == '\'')) {
-                at++;
-            }
-
-            vstart = at;
-            while (at < len && !is_space(buf[at]) && buf[at] != '"' &&
-                   buf[at] != '\'' && buf[at] != ',' && buf[at] != ';' &&
-                   buf[at] != '\n') {
-                at++;
-            }
-            vlen = at - vstart;
-
-            if (vlen >= 6) {
-                hits++;
-                i = at;
-            }
-        }
-    }
-
-    return hits;
-}
-
-static size_t scan_keywords(const uint8_t *buf, size_t len, uint32_t limit,
-                            struct scan_file_result *result)
-{
-    size_t hits = 0;
-    uint32_t k;
-
-    for (k = 0; k < s_state.keyword_count && hits < limit; k++) {
-        size_t nlen = strlen(s_state.keywords[k]);
-        const uint8_t *table = s_state.keyword_shift[k];
-        size_t i = 0;
-        size_t rule_hits = 0;
-
-        while (i < len) {
-            const uint8_t *found = bmh_find_ci(buf + i, len - i,
-                                               (const uint8_t *)s_state.keywords[k],
-                                               nlen, table);
-            if (found == NULL) {
-                break;
-            }
-            rule_hits++;
-            i = (size_t)(found - buf) + nlen;
-        }
-
-        if (rule_hits > 0) {
-            char reason[DLP_REASON_LEN];
-            char term[DLP_KEYWORD_REASON];
-
-            hits += rule_hits;
-            s_stats.rule_hits[DLP_RULE_KEYWORD] += rule_hits;
-
-            dpi_strlcpy(term, s_state.keywords[k], sizeof(term));
-            snprintf(reason, sizeof(reason), "dlp:kw:%s", term);
-            scan_result_add_reason(result, reason);
-            (void)limit;
-        }
     }
 
     return hits;
@@ -753,13 +719,78 @@ static void load_keywords(const char *path)
 
         dpi_strlcpy(s_state.keywords[s_state.keyword_count], p,
                     SCAN_DLP_KEYWORD_LEN);
-        bmh_make_table((const uint8_t *)p, len,
-                       s_state.keyword_shift[s_state.keyword_count]);
         s_state.keyword_count++;
     }
 
     fclose(fp);
     LOG_INFO("DLP: loaded %u keywords from %s", s_state.keyword_count, path);
+}
+
+/**
+ * Build the single literal automaton over every enabled literal rule.
+ *
+ * Patterns are appended group by group and the slot table records which
+ * rule owns each index; the groups are few and small, so the extra table
+ * is cheaper than six separate automata (and one pass instead of six).
+ */
+static int build_literals(void)
+{
+    const char *patterns[DLP_LIT_MAX];
+    uint32_t n = 0;
+    uint32_t i;
+
+    scan_ac_free(s_state.ac);
+    s_state.ac = NULL;
+    s_state.lit_count = 0;
+
+    for (i = 0; i < s_state.keyword_count; i++) {
+        if (!(s_state.enabled_mask & (1u << DLP_RULE_KEYWORD))) {
+            break;
+        }
+        patterns[n] = s_state.keywords[i];
+        s_state.lit[n].rule = DLP_RULE_KEYWORD;
+        s_state.lit[n].sub = (uint16_t)i;
+        s_state.lit[n].plen = (uint16_t)strlen(s_state.keywords[i]);
+        n++;
+    }
+
+#define ADD_GROUP(mask_bit, table, count, rule_id)                            \
+    do {                                                                      \
+        if (s_state.enabled_mask & (1u << (mask_bit))) {                       \
+            for (i = 0; i < (uint32_t)(count); i++) {                          \
+                patterns[n] = (table)[i];                                     \
+                s_state.lit[n].rule = (rule_id);                               \
+                s_state.lit[n].sub = (uint16_t)i;                              \
+                s_state.lit[n].plen = (uint16_t)strlen((table)[i]);             \
+                n++;                                                          \
+            }                                                                  \
+        }                                                                     \
+    } while (0)
+
+    ADD_GROUP(DLP_RULE_PRIVATE_KEY, s_private_key_heads,
+              PRIVATE_KEY_HEAD_COUNT, DLP_RULE_PRIVATE_KEY);
+    ADD_GROUP(DLP_RULE_PASSWORD, s_password_keys, PASSWORD_KEY_COUNT,
+              DLP_RULE_PASSWORD);
+    ADD_GROUP(DLP_RULE_AWS_KEY, s_aws_prefixes, AWS_PREFIX_COUNT,
+              DLP_RULE_AWS_KEY);
+    ADD_GROUP(DLP_RULE_GCP_KEY, s_gcp_markers, GCP_MARKER_COUNT,
+              DLP_RULE_GCP_KEY);
+#undef ADD_GROUP
+
+    if (n == 0) {
+        return DPI_SUCCESS;
+    }
+    if (n > DLP_LIT_MAX) {
+        return -DPI_EINVAL;
+    }
+
+    s_state.ac = scan_ac_build(patterns, n);
+    if (s_state.ac == NULL) {
+        return -DPI_ENOMEM;
+    }
+    s_state.lit_count = n;
+
+    return DPI_SUCCESS;
 }
 
 int scan_dlp_init(const struct scan_dlp_config *cfg)
@@ -786,6 +817,17 @@ int scan_dlp_init(const struct scan_dlp_config *cfg)
         LOG_INFO("DLP: keyword rule enabled (%u terms)", s_state.keyword_count);
     }
 
+    if (build_literals() != DPI_SUCCESS) {
+        /* Detection degrades, it does not fail: the shape scanners are
+         * unaffected and the stage contract allows a partial verdict. */
+        LOG_ERROR("DLP: literal automaton build failed, literal rules off");
+        s_state.enabled_mask &= ~((1u << DLP_RULE_KEYWORD) |
+                                  (1u << DLP_RULE_PRIVATE_KEY) |
+                                  (1u << DLP_RULE_PASSWORD) |
+                                  (1u << DLP_RULE_AWS_KEY) |
+                                  (1u << DLP_RULE_GCP_KEY));
+    }
+
     s_stats.rules_enabled = (uint32_t)__builtin_popcount(s_state.enabled_mask);
     s_stats.keywords_loaded = s_state.keyword_count;
 
@@ -803,16 +845,19 @@ int scan_dlp_init(const struct scan_dlp_config *cfg)
 
 void scan_dlp_cleanup(void)
 {
+    scan_ac_free(s_state.ac);
     memset(&s_state, 0, sizeof(s_state));
 }
 
 int scan_dlp_run(const struct scan_file_ctx *ctx,
                  struct scan_file_result *result)
 {
+    struct dlp_lit_hits lit;
     uint8_t *buf;
     uint64_t deadline_us = 0;
     size_t total = 0;
     size_t hit_budget;
+    bool timed_out = false;
     uint32_t rule;
     int fd;
 
@@ -864,9 +909,9 @@ int scan_dlp_run(const struct scan_file_ctx *ctx,
         }
         total += (size_t)n;
 
-        if (deadline_us != 0 && total >= DLP_CLOCK_STEP &&
-            (total % DLP_CLOCK_STEP) < (size_t)n && now_us() > deadline_us) {
+        if (deadline_us != 0 && now_us() > deadline_us) {
             s_stats.timeouts++;
+            timed_out = true;
             break;
         }
     }
@@ -884,12 +929,24 @@ int scan_dlp_run(const struct scan_file_ctx *ctx,
         return DPI_SUCCESS;
     }
 
+    /* All literal patterns in one pass. The pass owns its own deadline
+     * check (every SCAN_AC_POLL_STEP bytes) and its own hit budget. */
+    dlp_literal_pass(buf, total, deadline_us, &lit);
+    if (lit.timed_out) {
+        timed_out = true;
+    }
+
     hit_budget = s_state.max_hits;
-    for (rule = 0; rule < SCAN_DLP_RULE_COUNT; rule++) {
+    for (rule = 0; rule < SCAN_DLP_RULE_COUNT && !timed_out; rule++) {
         size_t hits = 0;
 
         if (!(s_state.enabled_mask & (1u << rule))) {
             continue;
+        }
+
+        if (deadline_us != 0 && now_us() > deadline_us) {
+            s_stats.timeouts++;
+            break;
         }
 
         switch (rule) {
@@ -905,35 +962,52 @@ int scan_dlp_run(const struct scan_file_ctx *ctx,
         case DLP_RULE_CARD:
             hits = scan_card(buf, total, (uint32_t)hit_budget);
             break;
-        case DLP_RULE_AWS_KEY:
-            hits = scan_aws_key(buf, total, (uint32_t)hit_budget);
-            break;
-        case DLP_RULE_GCP_KEY:
-            hits = scan_gcp_key(buf, total, (uint32_t)hit_budget);
-            break;
         case DLP_RULE_JWT:
             hits = scan_jwt(buf, total, (uint32_t)hit_budget);
             break;
+
+        /* Literal rules were resolved by the automaton pass above */
+        case DLP_RULE_AWS_KEY:
+            hits = lit.aws;
+            break;
+        case DLP_RULE_GCP_KEY:
+            hits = (lit.gcp_marker[0] && lit.gcp_marker[1]) ? 1 : 0;
+            break;
         case DLP_RULE_PRIVATE_KEY:
-            hits = scan_private_key(buf, total, (uint32_t)hit_budget);
+            hits = lit.private_key;
             break;
         case DLP_RULE_PASSWORD:
-            hits = scan_password(buf, total, (uint32_t)hit_budget);
+            hits = lit.password;
             break;
-        case DLP_RULE_KEYWORD:
-            /* Keywords add their own reasons and count their own hits */
-            hits = scan_keywords(buf, total, (uint32_t)hit_budget, result);
-            break;
-        default:
-            break;
-        }
 
-        if (rule == DLP_RULE_KEYWORD) {
-            if (hits > 0) {
-                result->dlp_hits += (uint32_t)hits;
-                hit_budget = (hit_budget > hits) ? hit_budget - hits : 0;
+        case DLP_RULE_KEYWORD: {
+            /* One reason per matching keyword, in list order */
+            size_t kw_total = 0;
+            uint32_t k;
+
+            for (k = 0; k < s_state.keyword_count; k++) {
+                char reason[DLP_REASON_LEN];
+                char term[DLP_KEYWORD_REASON];
+
+                if (lit.keyword[k] == 0) {
+                    continue;
+                }
+                kw_total += lit.keyword[k];
+                dpi_strlcpy(term, s_state.keywords[k], sizeof(term));
+                snprintf(reason, sizeof(reason), "dlp:kw:%s", term);
+                scan_result_add_reason(result, reason);
+            }
+
+            if (kw_total > 0) {
+                s_stats.rule_hits[DLP_RULE_KEYWORD] += kw_total;
+                result->dlp_hits += (uint32_t)kw_total;
+                hit_budget = (hit_budget > kw_total) ? hit_budget - kw_total
+                                                     : 0;
             }
             continue;
+        }
+        default:
+            break;
         }
 
         if (hits > 0) {

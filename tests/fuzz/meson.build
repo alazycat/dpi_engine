@@ -13,6 +13,7 @@ fuzz_targets = {
   'fuzz_http_parser': 'fuzz_http_parser.c',
   'fuzz_scan_l0': 'fuzz_scan_l0.c',
   'fuzz_scan_dlp': 'fuzz_scan_dlp.c',
+  'fuzz_scan_ac': 'fuzz_scan_ac.c',
   'fuzz_meta': 'fuzz_meta.c',
   'fuzz_file_magic': 'fuzz_file_magic.c',
 }

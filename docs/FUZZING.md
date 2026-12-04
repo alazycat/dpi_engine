@@ -54,6 +54,7 @@ FUZZ_REPORT_STATS=1 scripts/run_fuzz.sh 0 -V
 | `tests/fuzz/fuzz_http_parser.c` | HTTP 响应/请求头、chunked 批量与流式解码、multipart 定位、header 参数 |
 | `tests/fuzz/fuzz_scan_l0.c` | L0 检测：魔数/扩展名/声明类型三方比对、分段熵、摘要信誉 |
 | `tests/fuzz/fuzz_scan_dlp.c` | L3 敏感数据扫描：9 条手写扫描器 + 校验算法（身份证/Luhn/日期）+ 关键词表 |
+| `tests/fuzz/fuzz_scan_ac.c` | Aho-Corasick 自动机：模式表建表 + 扫描；除崩溃外还断言「上报命中必须真在原位」的语义不变量 |
 | `tests/fuzz/fuzz_meta.c` | 11 个协议元数据解析器（HTTP/TLS/DNS/SMTP/FTP/SSH/MySQL/PostgreSQL/Redis/Modbus/MQTT） |
 | `tests/fuzz/fuzz_file_magic.c` | 魔数表（含非零偏移签名、掩码比较、文本/JSON 启发式、扩展名/MIME 字符串查表） |
 | `tests/fuzz/meson.build` | `-Denable_fuzz=true` 时构建 |
@@ -162,6 +163,17 @@ fuzz 进程需要 `rte_eal_init`（hugepage/root）。现由
 [fuzz] meta: Redis      chunks=1 state=1 type=0 json=80
 ```
 
+### `fuzz_scan_ac`
+
+输入按 NUL 切分为「模式表 + 干草堆」（空模式终止列表），同时覆盖建表
+（字母表压缩/trie/失败链/边布局）与扫描。除崩溃外校验语义不变量：每个
+上报命中必须在原位真的是该模式（ASCII 大小写不敏感）——失败链写错会
+表现为假阳性而不是线上误报。
+
+```
+[fuzz] ac: 0 bogus matches of 12
+```
+
 ## 6. 已跑结果
 
 | 日期 | 目标 | 输入数 | 结果 |
@@ -172,6 +184,7 @@ fuzz 进程需要 `rte_eal_init`（hugepage/root）。现由
 | 2026-12-04 | `fuzz_scan_dlp` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 540 exec/s |
 | 2026-12-04 | `fuzz_meta` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 490 exec/s |
 | 2026-12-04 | `fuzz_file_magic` | 20 000 | 0 crash / 0 timeout / 0 failure，~2 690 exec/s |
+| 2026-12-04 | `fuzz_scan_ac` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 890 exec/s |
 
 开发期 harness 自身被 ASan 抓到 2 个缺陷（内置语料数组少一个槽位越界写；变异器 base/len 取自不同语料下标导致堆越界读），均已修复——这也是检测链路有效的证据。
 

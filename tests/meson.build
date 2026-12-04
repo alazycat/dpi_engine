@@ -27,6 +27,7 @@ simple_test_sources = [
   'unit/test_scan_output.c',
   'unit/test_scan_unpack.c',
   'unit/test_scan_dlp.c',
+  'unit/test_scan_ac.c',
   'unit/test_scan_sandbox.c',
   'unit/test_ipv6_parse.c',
   'unit/test_ipv6_hash.c',
@@ -124,6 +125,14 @@ executable('test_perf_hash',
 
 executable('test_perf_ipc',
   'perf/test_perf_ipc.c',
+  include_directories: inc_dir,
+  dependencies: [dpi_engine_dep],
+  c_args: cflags,
+)
+
+# L3 DLP matcher throughput (smell report W1 decision data)
+executable('test_perf_dlp',
+  'perf/test_perf_dlp.c',
   include_directories: inc_dir,
   dependencies: [dpi_engine_dep],
   c_args: cflags,
