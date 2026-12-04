@@ -841,14 +841,259 @@ static void output_stats(void)
 }
 
 /* ============================================================================
+ * Pipeline Lifecycle
+ * ============================================================================ */
+
+/* Bring up the whole scan pipeline: directories, TI lists, the L0-L4
+ * stage chain, the result output channel, the queue and the JSONL tail.
+ * Returns 0 on success or the process exit code; pipeline_stop() is
+ * safe to call after any outcome (every cleanup is idempotent, so no
+ * startup path needs a hand-rolled unwind chain). */
+static int pipeline_start(void)
+{
+    struct scan_l0_config l0_cfg;
+    char state_file[512];
+    int ret;
+
+    /* Output directory (result JSONL + default state file) */
+    if (g_app_config.output_dir[0] == '\0') {
+        fprintf(stderr, "Error: [file_scan] output_dir is not set\n");
+        return 1;
+    }
+    ret = setup_output_dir();
+    if (ret != DPI_SUCCESS) {
+        return 4;
+    }
+
+    /* Input directory must exist: no JSONL source is a configuration
+     * error, not an idle-run situation */
+    {
+        struct stat st;
+
+        if (stat(g_app_config.input_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            LOG_ERROR("Input directory missing: %s", g_app_config.input_dir);
+            return 1;
+        }
+    }
+
+    /* State file: explicit config value or <output_dir>/scan_state.json */
+    if (g_app_config.state_file[0] != '\0') {
+        snprintf(state_file, sizeof(state_file), "%s",
+                 g_app_config.state_file);
+    } else {
+        snprintf(state_file, sizeof(state_file), "%s/scan_state.json",
+                 g_app_config.output_dir);
+    }
+
+    /* TI lists: empty config value = that list stays absent */
+    ret = scan_repute_init(g_app_config.ti_blacklist[0] != '\0'
+                               ? g_app_config.ti_blacklist : NULL,
+                           g_app_config.ti_whitelist[0] != '\0'
+                               ? g_app_config.ti_whitelist : NULL,
+                           g_app_config.max_ti_entries);
+    if (ret != DPI_SUCCESS) {
+        LOG_ERROR("Failed to initialize TI lists: %s", dpi_strerror(ret));
+        return 1;
+    }
+
+    memset(&l0_cfg, 0, sizeof(l0_cfg));
+    l0_cfg.entropy_high = g_app_config.entropy_high;
+    l0_cfg.magic_sample_kb = g_app_config.magic_sample_kb;
+    l0_cfg.entropy_sample_mb = 1;
+    l0_cfg.scan_timeout_ms = g_app_config.scan_timeout_ms;
+    scan_l0_set_config(&l0_cfg);
+
+    /* L0 always runs; L1 YARA joins only with a usable rule set */
+    ret = scan_stage_register("l0", scan_l0_run);
+    if (ret < 0) {
+        LOG_ERROR("Failed to register L0 stage: %s", dpi_strerror(ret));
+        return 1;
+    }
+
+    scan_yara_set_timeout(g_app_config.scan_timeout_ms);
+    ret = scan_yara_init(g_app_config.yara_rules_dir[0] != '\0'
+                             ? g_app_config.yara_rules_dir : NULL,
+                         g_app_config.yara_max_rules);
+    if (ret != DPI_SUCCESS) {
+        LOG_WARN("YARA stage disabled: %s", dpi_strerror(ret));
+    } else if (scan_yara_available()) {
+        ret = scan_stage_register("l1", scan_yara_run);
+        if (ret < 0) {
+            LOG_ERROR("Failed to register L1 stage: %s", dpi_strerror(ret));
+            return 1;
+        }
+        LOG_INFO("L1 YARA stage registered (%u rules)",
+                 scan_yara_rule_count());
+    }
+
+    /* L2 archive unpacking joins last: the cheapest checks already ran
+     * (design §2 D5) */
+    if (g_app_config.unpack_enabled) {
+        struct scan_unpack_config unpack_cfg;
+        char temp_dir[512];
+
+        if (g_app_config.unpack_temp_dir[0] != '\0') {
+            dpi_strlcpy(temp_dir, g_app_config.unpack_temp_dir,
+                        sizeof(temp_dir));
+        } else {
+            snprintf(temp_dir, sizeof(temp_dir), "%s/l2_unpack",
+                     g_app_config.output_dir);
+        }
+
+        memset(&unpack_cfg, 0, sizeof(unpack_cfg));
+        unpack_cfg.temp_dir = temp_dir;
+        unpack_cfg.max_depth = g_app_config.unpack_max_depth;
+        unpack_cfg.max_entries = g_app_config.unpack_max_entries;
+        unpack_cfg.max_bytes = g_app_config.unpack_max_bytes;
+        unpack_cfg.max_entry_bytes = g_app_config.unpack_max_entry_bytes;
+        unpack_cfg.max_ratio = g_app_config.unpack_max_ratio;
+        unpack_cfg.flag_encrypted = g_app_config.unpack_flag_encrypted;
+        unpack_cfg.scan_timeout_ms = g_app_config.scan_timeout_ms;
+
+        ret = scan_unpack_init(&unpack_cfg);
+        if (ret != DPI_SUCCESS) {
+            LOG_WARN("L2 unpack stage disabled: %s", dpi_strerror(ret));
+        } else {
+            scan_unpack_set_submit(submit_child, NULL);
+            ret = scan_stage_register("l2", scan_unpack_run);
+            if (ret < 0) {
+                LOG_ERROR("Failed to register L2 stage: %s",
+                          dpi_strerror(ret));
+                return 1;
+            }
+            LOG_INFO("L2 unpack stage registered (depth=%u)",
+                     g_app_config.unpack_max_depth);
+        }
+    }
+
+    /* L3 rides on the same chain, so archive members get scanned too */
+    if (g_app_config.dlp_enabled) {
+        struct scan_dlp_config dlp_cfg;
+
+        memset(&dlp_cfg, 0, sizeof(dlp_cfg));
+        dlp_cfg.rules = (g_app_config.dlp_rules[0] != '\0')
+                            ? g_app_config.dlp_rules
+                            : NULL;
+        dlp_cfg.keywords_path = (g_app_config.dlp_keywords[0] != '\0')
+                                    ? g_app_config.dlp_keywords
+                                    : NULL;
+        dlp_cfg.max_bytes = g_app_config.dlp_max_bytes;
+        dlp_cfg.max_hits = g_app_config.dlp_max_hits;
+        dlp_cfg.flag_suspicious = g_app_config.dlp_flag;
+        dlp_cfg.scan_timeout_ms = g_app_config.scan_timeout_ms;
+
+        ret = scan_dlp_init(&dlp_cfg);
+        if (ret != DPI_SUCCESS) {
+            LOG_WARN("L3 DLP stage disabled: %s", dpi_strerror(ret));
+        } else {
+            ret = scan_stage_register("l3", scan_dlp_run);
+            if (ret < 0) {
+                LOG_ERROR("Failed to register L3 stage: %s",
+                          dpi_strerror(ret));
+                return 1;
+            }
+            LOG_INFO("L3 DLP stage registered");
+        }
+    }
+
+    /* L4 submits samples out of band; results arrive as event=verdict */
+    if (g_app_config.sandbox_url[0] != '\0') {
+        struct scan_sandbox_config sb_cfg;
+
+        memset(&sb_cfg, 0, sizeof(sb_cfg));
+        sb_cfg.base_url = g_app_config.sandbox_url;
+        sb_cfg.api_key = (g_app_config.sandbox_api_key[0] != '\0')
+                             ? g_app_config.sandbox_api_key
+                             : NULL;
+        sb_cfg.queue_depth = g_app_config.sandbox_queue_depth;
+        sb_cfg.timeout_ms = g_app_config.sandbox_timeout_ms;
+        sb_cfg.verdict_timeout_ms = g_app_config.sandbox_verdict_timeout_ms;
+        sb_cfg.poll_ms = g_app_config.sandbox_poll_ms;
+        sb_cfg.retries = g_app_config.sandbox_retries;
+        sb_cfg.cache_entries = g_app_config.sandbox_cache_entries;
+        sb_cfg.cache_ttl_s = g_app_config.sandbox_cache_ttl_s;
+        sb_cfg.upload_files = g_app_config.sandbox_upload_files;
+
+        ret = scan_sandbox_init(&sb_cfg);
+        if (ret != DPI_SUCCESS) {
+            LOG_WARN("L4 sandbox stage disabled: %s", dpi_strerror(ret));
+        } else if (!scan_sandbox_enabled()) {
+            LOG_INFO("L4 sandbox not configured");
+        } else {
+            ret = scan_stage_register("l4", scan_sandbox_run);
+            if (ret < 0) {
+                LOG_ERROR("Failed to register L4 stage: %s",
+                          dpi_strerror(ret));
+                return 1;
+            }
+            LOG_INFO("L4 sandbox stage registered");
+        }
+    }
+
+    ret = scan_output_init(g_app_config.output_dir,
+                           g_app_config.output_rotate_mb);
+    if (ret != DPI_SUCCESS) {
+        LOG_ERROR("Failed to initialize scan output: %s", dpi_strerror(ret));
+        return 4;
+    }
+    if (g_app_config.output_compress) {
+        scan_output_set_compress(true);
+        LOG_INFO("Scan output: rotated files are gzip-compressed");
+    }
+
+    g_queue = scan_queue_create(g_app_config.max_queue_depth);
+    if (g_queue == NULL) {
+        LOG_ERROR("Failed to allocate scan queue (%u entries)",
+                  g_app_config.max_queue_depth);
+        return 1;
+    }
+
+    g_tail = scan_tail_create(g_app_config.input_dir, state_file,
+                              on_restore_line, NULL);
+    if (g_tail == NULL) {
+        LOG_ERROR("Failed to create JSONL tail on %s",
+                  g_app_config.input_dir);
+        return 1;
+    }
+
+    LOG_INFO("File scan process ready (input=%s, output=%s)",
+             g_app_config.input_dir, g_app_config.output_dir);
+    LOG_INFO("Restore trust prefix: %s", g_app_config.restore_dir);
+
+    return DPI_SUCCESS;
+}
+
+/* Tear down everything the pipeline holds. Safe from any state: each
+ * module cleanup is idempotent, and the queue/tail handles are NULL
+ * when startup failed before creating them. Unpack budgets are forced
+ * out before the queue memory goes away (children still queued at
+ * SIGQUIT never reach scan_unpack_release()). */
+static void pipeline_stop(void)
+{
+    if (g_tail != NULL) {
+        scan_tail_save_state(g_tail);
+        scan_tail_destroy(g_tail);
+        g_tail = NULL;
+    }
+    scan_unpack_cleanup();
+    if (g_queue != NULL) {
+        scan_queue_destroy(g_queue);
+        g_queue = NULL;
+    }
+    scan_output_cleanup();
+    scan_yara_cleanup();
+    scan_dlp_cleanup();
+    scan_sandbox_cleanup();
+    scan_repute_cleanup();
+}
+
+/* ============================================================================
  * Main Entry Point
  * ============================================================================ */
 
 int main(int argc, char **argv)
 {
-    struct scan_l0_config l0_cfg;
     log_config_t log_config;
-    char state_file[512];
     struct scan_sandbox_result sb_result;
     time_t last_stats_time;
     int ret;
@@ -912,243 +1157,13 @@ int main(int argc, char **argv)
 
     LOG_INFO("DPI Engine File Scan v%s starting...", DPI_VERSION_STRING);
 
-    /* Output directory (result JSONL + default state file) */
-    if (g_app_config.output_dir[0] == '\0') {
-        fprintf(stderr, "Error: [file_scan] output_dir is not set\n");
+    /* Bring up directories, TI lists, the stage chain, output, queue
+     * and tail; pipeline_stop() unwinds any partial startup */
+    ret = pipeline_start();
+    if (ret != 0) {
         config_cleanup();
-        return 1;
+        return ret;
     }
-    ret = setup_output_dir();
-    if (ret != DPI_SUCCESS) {
-        config_cleanup();
-        return 4;
-    }
-
-    /* Input directory must exist: no JSONL source is a configuration
-     * error, not an idle-run situation */
-    {
-        struct stat st;
-
-        if (stat(g_app_config.input_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-            LOG_ERROR("Input directory missing: %s", g_app_config.input_dir);
-            config_cleanup();
-            return 1;
-        }
-    }
-
-    /* State file: explicit config value or <output_dir>/scan_state.json */
-    if (g_app_config.state_file[0] != '\0') {
-        snprintf(state_file, sizeof(state_file), "%s",
-                 g_app_config.state_file);
-    } else {
-        snprintf(state_file, sizeof(state_file), "%s/scan_state.json",
-                 g_app_config.output_dir);
-    }
-
-    /* TI lists: empty config value = that list stays absent */
-    ret = scan_repute_init(g_app_config.ti_blacklist[0] != '\0'
-                               ? g_app_config.ti_blacklist : NULL,
-                           g_app_config.ti_whitelist[0] != '\0'
-                               ? g_app_config.ti_whitelist : NULL,
-                           g_app_config.max_ti_entries);
-    if (ret != DPI_SUCCESS) {
-        LOG_ERROR("Failed to initialize TI lists: %s", dpi_strerror(ret));
-        config_cleanup();
-        return 1;
-    }
-
-    memset(&l0_cfg, 0, sizeof(l0_cfg));
-    l0_cfg.entropy_high = g_app_config.entropy_high;
-    l0_cfg.magic_sample_kb = g_app_config.magic_sample_kb;
-    l0_cfg.entropy_sample_mb = 1;
-    l0_cfg.scan_timeout_ms = g_app_config.scan_timeout_ms;
-    scan_l0_set_config(&l0_cfg);
-
-    /* L0 always runs; L1 YARA joins only with a usable rule set */
-    ret = scan_stage_register("l0", scan_l0_run);
-    if (ret < 0) {
-        LOG_ERROR("Failed to register L0 stage: %s", dpi_strerror(ret));
-        scan_repute_cleanup();
-        config_cleanup();
-        return 1;
-    }
-
-    scan_yara_set_timeout(g_app_config.scan_timeout_ms);
-    ret = scan_yara_init(g_app_config.yara_rules_dir[0] != '\0'
-                             ? g_app_config.yara_rules_dir : NULL,
-                         g_app_config.yara_max_rules);
-    if (ret != DPI_SUCCESS) {
-        LOG_WARN("YARA stage disabled: %s", dpi_strerror(ret));
-    } else if (scan_yara_available()) {
-        ret = scan_stage_register("l1", scan_yara_run);
-        if (ret < 0) {
-            LOG_ERROR("Failed to register L1 stage: %s", dpi_strerror(ret));
-            scan_yara_cleanup();
-            scan_repute_cleanup();
-            config_cleanup();
-            return 1;
-        }
-        LOG_INFO("L1 YARA stage registered (%u rules)",
-                 scan_yara_rule_count());
-    }
-
-    /* L2 archive unpacking joins last: the cheapest checks already ran
-     * (design §2 D5) */
-    if (g_app_config.unpack_enabled) {
-        struct scan_unpack_config unpack_cfg;
-        char temp_dir[512];
-
-        if (g_app_config.unpack_temp_dir[0] != '\0') {
-            dpi_strlcpy(temp_dir, g_app_config.unpack_temp_dir,
-                        sizeof(temp_dir));
-        } else {
-            snprintf(temp_dir, sizeof(temp_dir), "%s/l2_unpack",
-                     g_app_config.output_dir);
-        }
-
-        memset(&unpack_cfg, 0, sizeof(unpack_cfg));
-        unpack_cfg.temp_dir = temp_dir;
-        unpack_cfg.max_depth = g_app_config.unpack_max_depth;
-        unpack_cfg.max_entries = g_app_config.unpack_max_entries;
-        unpack_cfg.max_bytes = g_app_config.unpack_max_bytes;
-        unpack_cfg.max_entry_bytes = g_app_config.unpack_max_entry_bytes;
-        unpack_cfg.max_ratio = g_app_config.unpack_max_ratio;
-        unpack_cfg.flag_encrypted = g_app_config.unpack_flag_encrypted;
-        unpack_cfg.scan_timeout_ms = g_app_config.scan_timeout_ms;
-
-        ret = scan_unpack_init(&unpack_cfg);
-        if (ret != DPI_SUCCESS) {
-            LOG_WARN("L2 unpack stage disabled: %s", dpi_strerror(ret));
-        } else {
-            scan_unpack_set_submit(submit_child, NULL);
-            ret = scan_stage_register("l2", scan_unpack_run);
-            if (ret < 0) {
-                LOG_ERROR("Failed to register L2 stage: %s",
-                          dpi_strerror(ret));
-                scan_unpack_cleanup();
-                scan_yara_cleanup();
-                scan_repute_cleanup();
-                config_cleanup();
-                return 1;
-            }
-            LOG_INFO("L2 unpack stage registered (depth=%u)",
-                     g_app_config.unpack_max_depth);
-        }
-    }
-
-    /* L3 rides on the same chain, so archive members get scanned too */
-    if (g_app_config.dlp_enabled) {
-        struct scan_dlp_config dlp_cfg;
-
-        memset(&dlp_cfg, 0, sizeof(dlp_cfg));
-        dlp_cfg.rules = (g_app_config.dlp_rules[0] != '\0')
-                            ? g_app_config.dlp_rules
-                            : NULL;
-        dlp_cfg.keywords_path = (g_app_config.dlp_keywords[0] != '\0')
-                                    ? g_app_config.dlp_keywords
-                                    : NULL;
-        dlp_cfg.max_bytes = g_app_config.dlp_max_bytes;
-        dlp_cfg.max_hits = g_app_config.dlp_max_hits;
-        dlp_cfg.flag_suspicious = g_app_config.dlp_flag;
-        dlp_cfg.scan_timeout_ms = g_app_config.scan_timeout_ms;
-
-        ret = scan_dlp_init(&dlp_cfg);
-        if (ret != DPI_SUCCESS) {
-            LOG_WARN("L3 DLP stage disabled: %s", dpi_strerror(ret));
-        } else {
-            ret = scan_stage_register("l3", scan_dlp_run);
-            if (ret < 0) {
-                LOG_ERROR("Failed to register L3 stage: %s",
-                          dpi_strerror(ret));
-                scan_dlp_cleanup();
-                scan_unpack_cleanup();
-                scan_yara_cleanup();
-                scan_repute_cleanup();
-                config_cleanup();
-                return 1;
-            }
-            LOG_INFO("L3 DLP stage registered");
-        }
-    }
-
-    /* L4 submits samples out of band; results arrive as event=verdict */
-    if (g_app_config.sandbox_url[0] != '\0') {
-        struct scan_sandbox_config sb_cfg;
-
-        memset(&sb_cfg, 0, sizeof(sb_cfg));
-        sb_cfg.base_url = g_app_config.sandbox_url;
-        sb_cfg.api_key = (g_app_config.sandbox_api_key[0] != '\0')
-                             ? g_app_config.sandbox_api_key
-                             : NULL;
-        sb_cfg.queue_depth = g_app_config.sandbox_queue_depth;
-        sb_cfg.timeout_ms = g_app_config.sandbox_timeout_ms;
-        sb_cfg.verdict_timeout_ms = g_app_config.sandbox_verdict_timeout_ms;
-        sb_cfg.poll_ms = g_app_config.sandbox_poll_ms;
-        sb_cfg.retries = g_app_config.sandbox_retries;
-        sb_cfg.cache_entries = g_app_config.sandbox_cache_entries;
-        sb_cfg.cache_ttl_s = g_app_config.sandbox_cache_ttl_s;
-        sb_cfg.upload_files = g_app_config.sandbox_upload_files;
-
-        ret = scan_sandbox_init(&sb_cfg);
-        if (ret != DPI_SUCCESS) {
-            LOG_WARN("L4 sandbox stage disabled: %s", dpi_strerror(ret));
-        } else if (!scan_sandbox_enabled()) {
-            LOG_INFO("L4 sandbox not configured");
-        } else {
-            ret = scan_stage_register("l4", scan_sandbox_run);
-            if (ret < 0) {
-                LOG_ERROR("Failed to register L4 stage: %s",
-                          dpi_strerror(ret));
-                scan_sandbox_cleanup();
-                scan_dlp_cleanup();
-                scan_unpack_cleanup();
-                scan_yara_cleanup();
-                scan_repute_cleanup();
-                config_cleanup();
-                return 1;
-            }
-            LOG_INFO("L4 sandbox stage registered");
-        }
-    }
-
-    ret = scan_output_init(g_app_config.output_dir,
-                           g_app_config.output_rotate_mb);
-    if (ret != DPI_SUCCESS) {
-        LOG_ERROR("Failed to initialize scan output: %s", dpi_strerror(ret));
-        scan_repute_cleanup();
-        config_cleanup();
-        return 4;
-    }
-    if (g_app_config.output_compress) {
-        scan_output_set_compress(true);
-        LOG_INFO("Scan output: rotated files are gzip-compressed");
-    }
-
-    g_queue = scan_queue_create(g_app_config.max_queue_depth);
-    if (g_queue == NULL) {
-        LOG_ERROR("Failed to allocate scan queue (%u entries)",
-                  g_app_config.max_queue_depth);
-        scan_output_cleanup();
-        scan_repute_cleanup();
-        config_cleanup();
-        return 1;
-    }
-
-    g_tail = scan_tail_create(g_app_config.input_dir, state_file,
-                              on_restore_line, NULL);
-    if (g_tail == NULL) {
-        LOG_ERROR("Failed to create JSONL tail on %s",
-                  g_app_config.input_dir);
-        scan_queue_destroy(g_queue);
-        scan_output_cleanup();
-        scan_repute_cleanup();
-        config_cleanup();
-        return 1;
-    }
-
-    LOG_INFO("File scan process ready (input=%s, output=%s)",
-             g_app_config.input_dir, g_app_config.output_dir);
-    LOG_INFO("Restore trust prefix: %s", g_app_config.restore_dir);
 
     /* Main loop: poll tail -> scan queue -> idle sleep */
     while (!g_quit) {
@@ -1227,17 +1242,7 @@ int main(int argc, char **argv)
     LOG_INFO("Shutting down file scan process...");
     output_stats();
 
-    scan_tail_save_state(g_tail);
-    scan_tail_destroy(g_tail);
-    /* Force-release unpack budgets before the queue memory goes away:
-     * children still queued at SIGQUIT never reach scan_unpack_release() */
-    scan_unpack_cleanup();
-    scan_queue_destroy(g_queue);
-    scan_output_cleanup();
-    scan_yara_cleanup();
-    scan_dlp_cleanup();
-    scan_sandbox_cleanup();
-    scan_repute_cleanup();
+    pipeline_stop();
     config_cleanup();
     log_cleanup();
 
