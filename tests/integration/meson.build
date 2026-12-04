@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: LGPL-3.0
+# Copyright (C) 2026 DPI Engine Authors
+#
+# Integration scripts (enable with -Denable_integration_tests=true).
+#
+# Each script builds its own fixtures under /tmp and takes the build
+# directory as its first argument. None of them needs a NIC; the replay
+# test needs DPDK EAL but runs headless (--no-huge).
+
+integration_env = environment()
+integration_env.set('DPI_BUILD_DIR', meson.global_build_root())
+
+test('integration_file_scan',
+  find_program('test_file_scan.sh'),
+  args: [meson.global_build_root()],
+  env: integration_env,
+  timeout: 120,
+  is_parallel: false,
+)
+
+test('integration_file_scan_sandbox',
+  find_program('test_file_scan_sandbox.sh'),
+  args: [meson.global_build_root()],
+  env: integration_env,
+  timeout: 120,
+  is_parallel: false,
+)
+
+test('integration_pcap_replay',
+  find_program('test_pcap_replay.sh'),
+  args: [meson.global_build_root()],
+  env: integration_env,
+  timeout: 180,
+  is_parallel: false,
+)

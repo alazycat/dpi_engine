@@ -921,6 +921,21 @@ typedef enum fr_result {
 
 ---
 
+## 10.7 离线回放（pcap_replay）
+
+集成测试与性能基准不需要网卡：`src/apps/pcap_replay.c` 把 pcap 文件喂进
+**与 RX worker 完全相同的** 单包处理函数（`src/dpi/dpi_packet.c`，RX 循环
+也调用它），因此两者不会漂移。EAL 以无网卡参数启动
+（`--no-huge -m 256 --no-pci`），不做端口配置。
+
+```
+pcap_replay --pcap cap.pcap            # 全部报文跑一遍
+pcap_replay --pcap cap.pcap --loop 100 # 重复 100 遍（基准）
+```
+
+输出摘要包含报文/字节/分片计数、活跃流、pps、文件传输统计与协议直方图，
+可作为冒烟测试与性能基线的机器可读输入（`tests/integration/test_pcap_replay.sh`）。
+
 ## 11. 性能基准
 
 ### 11.1 目标指标

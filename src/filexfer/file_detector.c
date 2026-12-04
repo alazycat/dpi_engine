@@ -13,6 +13,8 @@
 #include <time.h>
 
 #include "file_detector.h"
+#include "http_file_handler.h"
+#include "ftp_file_handler.h"
 #include "file_protocol_handler.h"
 #include "file_magic.h"
 #include "common/log.h"
@@ -563,6 +565,24 @@ int file_detector_init(const file_detector_config_t *config,
 
     /* Set as default for handler registry */
     g_default_detector = internal;
+
+    /* Register the built-in protocol handlers. Nothing else does this, and
+     * an empty registry makes file_detector_check() return immediately, so
+     * without these two calls no transfer is ever detected. */
+    ret = file_detector_register_handler(http_file_handler_get());
+    if (ret != DPI_SUCCESS && ret != -DPI_EEXIST) {
+        LOG_WARN("Cannot register HTTP file handler: %s", dpi_strerror(ret));
+    }
+    /* FTP needs both halves: the control channel publishes the data
+     * connection correlation consumed by the data-channel handler */
+    ret = file_detector_register_handler(ftp_control_file_handler_get());
+    if (ret != DPI_SUCCESS && ret != -DPI_EEXIST) {
+        LOG_WARN("Cannot register FTP control handler: %s", dpi_strerror(ret));
+    }
+    ret = file_detector_register_handler(ftp_data_file_handler_get());
+    if (ret != DPI_SUCCESS && ret != -DPI_EEXIST) {
+        LOG_WARN("Cannot register FTP data handler: %s", dpi_strerror(ret));
+    }
 
     *ctx = internal;
 

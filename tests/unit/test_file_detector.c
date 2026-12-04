@@ -95,17 +95,11 @@ static int test_setup(void **state)
     };
     int ret;
 
-    /* Initialize file detector with NULL IPC (we can't send messages in unit tests) */
+    /* NULL IPC: unit tests cannot send restore messages. The built-in
+     * handlers (HTTP + both FTP halves) must be registered by init itself;
+     * test_builtin_handlers_registered guards that. */
     ret = file_detector_init(&config, NULL, &g_detector);
     if (ret != DPI_SUCCESS) {
-        return -1;
-    }
-
-    /* Register HTTP file handler */
-    ret = file_detector_register_handler(http_file_handler_get());
-    if (ret != DPI_SUCCESS && ret != -DPI_EEXIST) {
-        file_detector_cleanup(g_detector);
-        g_detector = NULL;
         return -1;
     }
 
@@ -501,6 +495,24 @@ static void test_non_http_protocol(void **state)
     assert_int_equal(file_detector_active_count(g_detector), 0);
 }
 
+/* Regression: file_detector_init() must register the built-in handlers.
+ *
+ * It did not, so file_detector_find_handler() always returned NULL,
+ * file_detector_check() returned immediately and no transfer was ever
+ * detected -- in the pipeline as well as in this test, which used to
+ * register the handler itself and therefore hid the bug. */
+static void test_builtin_handlers_registered(void **state)
+{
+    (void)state;
+
+    assert_true(file_detector_has_handler(NDPI_PROTOCOL_HTTP));
+    assert_true(file_detector_has_handler(NDPI_PROTOCOL_FTP_CONTROL));
+    assert_true(file_detector_has_handler(NDPI_PROTOCOL_FTP_DATA));
+
+    /* An unhandled protocol must not report a handler */
+    assert_false(file_detector_has_handler(NDPI_PROTOCOL_DNS));
+}
+
 /* ============================================================================
  * Main
  * ============================================================================ */
@@ -508,6 +520,8 @@ static void test_non_http_protocol(void **state)
 int main(void)
 {
     const struct CMUnitTest tests[] = {
+        cmocka_unit_test_setup_teardown(test_builtin_handlers_registered,
+                                        test_setup, test_teardown),
         /* HTTP parsing tests */
         cmocka_unit_test_setup_teardown(test_detect_pdf_download,
                                           test_setup, test_teardown),

@@ -6,7 +6,7 @@
 |------|------|
 | 版本 | 1.11 |
 | 日期 | 2026-12-02 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节）；阶段 15「L4 外置沙箱」✅（1.17 节）；阶段 16「零警告门禁修复」✅（1.18 节）；阶段 17「元数据可测化 + fuzz 全覆盖」✅（1.19 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节）；阶段 15「L4 外置沙箱」✅（1.17 节）；阶段 16「零警告门禁修复」✅（1.18 节）；阶段 17「元数据可测化 + fuzz 全覆盖」✅（1.19 节）；阶段 18「pcap 离线回放 + 文件检测断链修复」✅（1.20 节） |
 
 ---
 
@@ -493,6 +493,27 @@ part_file=1`（请求+multipart 生效）；`scan_l0` 输出
 验证：WSL 普通构建 **44/44** 测试组、零警告（`-Werror` 生效）；ASan
 **44/44**；`fuzz_meta` 20 000 输入（ASan+UBSan+LSan）0 crash / 0 timeout
 / 0 failure，~1 490 exec/s；四目标 `TARGET=all` 与既有集成测试不受影响。
+
+---
+
+### 1.20 阶段 18「pcap 离线回放 + 文件检测断链修复」完成记录（2026-12-04）
+
+目标：集成测试与性能基准不再依赖网卡。过程中发现并修复了一个
+**功能级断链**（见下表第 2 行）。
+
+| 内容 | 说明 |
+|------|------|
+| `src/pcap/pcap_reader.{c,h}` | 经典 pcap 读取（两种字节序、us/ns 时间戳、Ethernet/RAW linktype）；流式读取、显式拒绝截断记录与 `caplen > wirelen`。**不依赖 DPDK**，因此可用纯文件单测覆盖 |
+| `src/dpi/dpi_packet.{c,h}`（提取） | 把 RX worker 循环里「流表 → 协议检测 → 元数据 → 文件检测」这段逻辑抽成 `dpi_packet_process()`，`dpi_main` 与回放共用同一实现（原先只能各写一遍，必然漂移） |
+| `src/apps/pcap_replay.c` | 新的入口：无网卡 EAL 默认参数、mbuf 池、流表（1 shard）、可选元数据/重组/文件检测，逐包喂真实管线；输出 `packets/bytes/fragments/pps/files/protocols` 摘要；支持 `--loop/--limit/--no-metadata/--no-file-detection` |
+| **CRITICAL：文件检测从未生效** | `file_detector_init()` 只把 `g_default_detector` 指向自己，**从不注册任何 handler**；`file_detector_find_handler()` 因此永远返回 NULL，`file_detector_check()` 立刻 return —— 整条文件检测/还原链路在生产中是死的。单测之所以通过，是因为 `test_file_detector.c` 自己手动 `register_handler()`，把缺陷藏住了。修复：init 内注册 HTTP + FTP 控制/数据三个内置 handler，并新增 `test_builtin_handlers_registered` 回归用例（同时删掉测试里的手动注册） |
+| `tests/unit/test_pcap_reader.c`（新组，9 例） | 两种字节序、ns 时间戳、非 pcap/截断头/空文件、不支持的 linktype、记录头截断、包体截断、`caplen>wirelen`、超长 caplen、零长报文、NULL 安全 |
+| `tests/integration/test_pcap_replay.sh`（8 项） | python3 生成双向 HTTP 会话（含 `Content-Disposition` 下载）→ 断言 2 包/HTTP 双包/文件传输 1 次、`--loop 3`、`--limit 1`、缺失文件、非 pcap、缺 `--pcap` 的报错路径 |
+| `tests/integration/meson.build`（新增） | `enable_integration_tests=true` 时把三个集成脚本注册进 ctest（此前 `subdir('integration')` 指向不存在的文件，等于该选项从未可用） |
+
+验证：普通构建 **45/45** 测试组、零警告；ASan **45/45**；
+`-Denable_integration_tests=true` 下 **48/48**（含三个集成脚本）；回放实测
+`files: started=1 completed=1 bytes=64`（修复前恒为 0）。
 
 ---
 

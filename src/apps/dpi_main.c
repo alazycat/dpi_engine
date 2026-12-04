@@ -33,6 +33,7 @@
 #include "dpi/dpi_engine.h"
 #include "dpi/dpi_flow.h"
 #include "dpi/dpi_flow_shard.h"
+#include "dpi/dpi_packet.h"
 #include "filexfer/file_detector.h"
 #include "ipc/ipc_ring.h"
 #include "ipc/ipc_msg.h"
@@ -69,6 +70,7 @@ struct worker_context {
     struct file_detector_ctx *file_detector;
     struct dpdk_reasm_table *reasm;   /**< NULL = reassembly disabled */
     uint8_t *assemble_buf;            /**< Assembled-datagram scratch */
+    struct dpi_packet_ctx pkt;        /**< Shared per-packet pipeline */
 };
 
 /* Flow timeout callback: abort in-progress transfers and notify the
@@ -180,8 +182,6 @@ static int worker_loop(void *arg)
     struct rte_mbuf *mbufs[DPI_DEFAULT_BURST_SIZE];
     uint16_t nb_rx;
     uint16_t i;
-    struct dpi_flow_entry *flow;
-    int ret;
     uint64_t last_cleanup = 0;
     uint64_t now;
     uint64_t packets_processed = 0;
@@ -199,59 +199,12 @@ static int worker_loop(void *arg)
             continue;
         }
 
-        /* Process each packet */
+        /* Process each packet through the shared pipeline (also used by
+         * the offline pcap replay, so both stay identical) */
         for (i = 0; i < nb_rx; i++) {
-            const uint8_t *assembled_payload = NULL;
-            uint32_t assembled_len = 0;
-
-            /* Process packet through sharded flow table, feeding
-             * fragments to the worker's reassembly table (phase 4) */
-            ret = flow_table_process_packet_ex(ctx->flow_table, ctx->worker_id,
-                                               mbufs[i], ctx->reasm,
-                                               ctx->assemble_buf,
-                                               DPDK_REASM_OUT_BUF_SIZE,
-                                               &flow, &assembled_payload,
-                                               &assembled_len);
-
-            if (ret == DPI_SUCCESS) {
+            if (dpi_packet_process(&ctx->pkt, mbufs[i], NULL) == DPI_SUCCESS) {
                 packets_processed++;
-
-                /* Check if protocol was detected */
-                if (flow->protocol_detected) {
-                    /* Metadata extraction is handled in
-                     * flow_table_process_packet_ex */
-
-                    /* File transfer detection: assembled datagrams
-                     * provide the L4 payload directly (no re-parse of
-                     * the first-fragment mbuf); atomic packets parse
-                     * the mbuf as before. */
-                    if (ctx->file_detector != NULL) {
-                        const uint8_t *payload;
-                        uint32_t payload_len;
-
-                        if (assembled_payload != NULL) {
-                            payload = assembled_payload;
-                            payload_len = assembled_len;
-                        } else {
-                            struct dpi_pkt_info pkt_info;
-
-                            payload = NULL;
-                            payload_len = 0;
-                            if (dpi_mbuf_parse(mbufs[i], &pkt_info) == DPI_SUCCESS) {
-                                payload = pkt_info.payload;
-                                payload_len = pkt_info.payload_len;
-                            }
-                        }
-                        if (payload != NULL && payload_len > 0) {
-                            file_detector_check(ctx->file_detector, ctx->worker_id,
-                                                flow,
-                                                payload, payload_len);
-                        }
-                    }
-                }
             }
-
-            /* Free mbuf */
             rte_pktmbuf_free(mbufs[i]);
         }
 
@@ -556,6 +509,12 @@ int main(int argc, char **argv)
                 }
             }
         }
+
+        /* The shared pipeline context follows whatever reassembly ended up
+         * being configured */
+        worker_ctxs[i].pkt.reasm = worker_ctxs[i].reasm;
+        worker_ctxs[i].pkt.assemble_buf = worker_ctxs[i].assemble_buf;
+        worker_ctxs[i].pkt.assemble_buf_size = DPDK_REASM_OUT_BUF_SIZE;
     }
 
     /* Verify enough worker lcores are available for all RX queues */

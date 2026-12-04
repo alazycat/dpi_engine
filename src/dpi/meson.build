@@ -6,4 +6,5 @@ dpi_sources = files(
   'dpi_engine.c',
   'dpi_flow.c',
   'dpi_flow_shard.c',
+  'dpi_packet.c',
 )

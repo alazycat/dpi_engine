@@ -22,6 +22,14 @@ executable('file_restore_main',
   install: true,
 )
 
+executable('pcap_replay',
+  'pcap_replay.c',
+  include_directories: inc_dir,
+  dependencies: dpi_engine_dep,
+  c_args: cflags,
+  install: true,
+)
+
 executable('file_scan_main',
   'file_scan_main.c',
   include_directories: inc_dir,
