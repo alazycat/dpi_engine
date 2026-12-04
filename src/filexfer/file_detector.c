@@ -125,34 +125,40 @@ struct file_detector_ctx {
 
 int file_detector_register_handler(const file_protocol_handler_t *handler)
 {
+    file_detector_ctx_t *det = g_default_detector;
+    int free_slot = -1;
     uint32_t i;
 
     if (handler == NULL) {
         return -DPI_EINVAL;
     }
 
-    /* Check if already registered */
+    /* Single pass: remember the first free slot while checking for a
+     * duplicate registration (the duplicate check wins regardless of
+     * where in the table it sits) */
     for (i = 0; i < MAX_PROTOCOL_HANDLERS; i++) {
-        if (g_default_detector != NULL &&
-            g_default_detector->handlers[i].registered &&
-            g_default_detector->handlers[i].handler->protocol_id == handler->protocol_id) {
+        if (det == NULL || !det->handlers[i].registered) {
+            if (free_slot < 0) {
+                free_slot = (int)i;
+            }
+            continue;
+        }
+        if (det->handlers[i].handler->protocol_id == handler->protocol_id) {
             return -DPI_EEXIST;
         }
     }
 
-    /* Find free slot */
-    for (i = 0; i < MAX_PROTOCOL_HANDLERS; i++) {
-        if (g_default_detector == NULL || !g_default_detector->handlers[i].registered) {
-            g_default_detector->handlers[i].handler = handler;
-            g_default_detector->handlers[i].registered = 1;
-            g_default_detector->handler_count++;
-            LOG_INFO("Registered file handler: %s (protocol=%u)",
-                     handler->name, handler->protocol_id);
-            return DPI_SUCCESS;
-        }
+    if (free_slot < 0) {
+        return -DPI_ENOSPC;
     }
 
-    return -DPI_ENOSPC;
+    det->handlers[free_slot].handler = handler;
+    det->handlers[free_slot].registered = 1;
+    det->handler_count++;
+    LOG_INFO("Registered file handler: %s (protocol=%u)",
+             handler->name, handler->protocol_id);
+
+    return DPI_SUCCESS;
 }
 
 int file_detector_unregister_handler(uint16_t protocol_id)
