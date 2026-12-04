@@ -14,6 +14,7 @@ fuzz_targets = {
   'fuzz_scan_l0': 'fuzz_scan_l0.c',
   'fuzz_scan_dlp': 'fuzz_scan_dlp.c',
   'fuzz_meta': 'fuzz_meta.c',
+  'fuzz_file_magic': 'fuzz_file_magic.c',
 }
 
 foreach name, src : fuzz_targets

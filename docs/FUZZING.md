@@ -1,7 +1,7 @@
 # 模糊测试（fuzzing）
 
 > 目标：为解析/解包这类**直接吃不可信字节**的代码提供持续崩溃挖掘。
-> 当前覆盖五个目标：L2 归档解包、共享 HTTP 解析层（含 chunked 两套解码）、L0 文件检测、L3 敏感数据扫描、11 个协议元数据解析器。
+> 当前覆盖六个目标：L2 归档解包、共享 HTTP 解析层（含 chunked 两套解码）、L0 文件检测、L3 敏感数据扫描、11 个协议元数据解析器、魔数表。
 > 同一套骨架可 5 行接入新目标。
 
 ## 1. 为什么是自研 driver
@@ -55,6 +55,7 @@ FUZZ_REPORT_STATS=1 scripts/run_fuzz.sh 0 -V
 | `tests/fuzz/fuzz_scan_l0.c` | L0 检测：魔数/扩展名/声明类型三方比对、分段熵、摘要信誉 |
 | `tests/fuzz/fuzz_scan_dlp.c` | L3 敏感数据扫描：9 条手写扫描器 + 校验算法（身份证/Luhn/日期）+ 关键词表 |
 | `tests/fuzz/fuzz_meta.c` | 11 个协议元数据解析器（HTTP/TLS/DNS/SMTP/FTP/SSH/MySQL/PostgreSQL/Redis/Modbus/MQTT） |
+| `tests/fuzz/fuzz_file_magic.c` | 魔数表（含非零偏移签名、掩码比较、文本/JSON 启发式、扩展名/MIME 字符串查表） |
 | `tests/fuzz/meson.build` | `-Denable_fuzz=true` 时构建 |
 | `scripts/run_fuzz.sh` | 一键配置 + 构建 + 运行 |
 
@@ -170,6 +171,7 @@ fuzz 进程需要 `rte_eal_init`（hugepage/root）。现由
 | 2026-12-04 | `fuzz_scan_l0` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 660 exec/s |
 | 2026-12-04 | `fuzz_scan_dlp` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 540 exec/s |
 | 2026-12-04 | `fuzz_meta` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 490 exec/s |
+| 2026-12-04 | `fuzz_file_magic` | 20 000 | 0 crash / 0 timeout / 0 failure，~2 690 exec/s |
 
 开发期 harness 自身被 ASan 抓到 2 个缺陷（内置语料数组少一个槽位越界写；变异器 base/len 取自不同语料下标导致堆越界读），均已修复——这也是检测链路有效的证据。
 
@@ -205,8 +207,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 ```
 
 在 `tests/fuzz/meson.build` 的 `fuzz_targets` 字典里加一行即可。已接入
-`scan_unpack` / `http_parser` / `scan_l0` / `scan_dlp` / `meta`；剩余候选：
-`file_magic`（魔数表）。
+`scan_unpack` / `http_parser` / `scan_l0` / `scan_dlp` / `meta` / `file_magic`；
+当前吃不可信字节的模块已全覆盖。
 
 ## 8. 上 clang 后如何切到 libFuzzer
 

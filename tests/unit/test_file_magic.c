@@ -481,6 +481,92 @@ static void test_magic_count(void **state)
     assert_true(count >= 20);
 }
 
+/* Table self-consistency: the type-info table is indexed by
+ * file_type_id_t and is also the source for the extension and MIME
+ * lookups, so a mismatch there silently breaks the extension comparison
+ * in L0 and the MIME mapping in the metadata layer. */
+static void test_type_info_table_consistency(void **state)
+{
+    int id;
+
+    (void)state;
+
+    for (id = 1; id < FILE_TYPE_MAX; id++) {
+        const file_type_info_t *info = file_magic_get_info((file_type_id_t)id);
+        const file_type_info_t *by_ext;
+        const file_type_info_t *by_mime;
+
+        assert_non_null(info);
+        assert_int_equal(info->type_id, id);
+        assert_non_null(info->name);
+        assert_non_null(info->extension);
+        assert_non_null(info->mime_type);
+
+        by_ext = file_magic_by_extension(info->extension);
+        assert_non_null(by_ext);
+        /* Several types may share an extension; what matters is that the
+         * lookup lands on a type with the same extension */
+        assert_string_equal(by_ext->extension, info->extension);
+
+        by_mime = file_magic_by_mime_type(info->mime_type);
+        assert_non_null(by_mime);
+        assert_string_equal(by_mime->mime_type, info->mime_type);
+    }
+
+    /* Out-of-range and unknown ids must be rejected, not wrap around */
+    assert_null(file_magic_get_info(FILE_TYPE_UNKNOWN));
+    assert_null(file_magic_get_info(FILE_TYPE_MAX));
+    assert_null(file_magic_get_info((file_type_id_t)(FILE_TYPE_MAX + 5)));
+}
+
+/* A signature table entry whose type id falls outside the info table
+ * would make identify() return an out-of-range pointer; every registered
+ * signature must therefore point at a real type. Indirect check: an
+ * identified type always has a non-empty name and a valid category. */
+static void test_identified_types_are_valid(void **state)
+{
+    static const uint8_t png[] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    static const uint8_t pdf[] = { '%', 'P', 'D', 'F', '-', '1', '.', '7' };
+    static const uint8_t zip[] = { 'P', 'K', 0x03, 0x04 };
+    static const uint8_t elf[] = { 0x7f, 'E', 'L', 'F' };
+    static const uint8_t exe[] = { 'M', 'Z' };
+    static const uint8_t gz[] = { 0x1f, 0x8b };
+    /* WAV needs the full 12-byte RIFF/WAVE header */
+    static const uint8_t wav[] = { 'R', 'I', 'F', 'F', 0, 0, 0, 0,
+                                   'W', 'A', 'V', 'E' };
+    static const struct {
+        const uint8_t *data;
+        uint32_t len;
+    } probes[] = {
+        { png, sizeof(png) },
+        { pdf, sizeof(pdf) },
+        { zip, sizeof(zip) },
+        { elf, sizeof(elf) },
+        { exe, sizeof(exe) },
+        { gz, sizeof(gz) },
+        { wav, sizeof(wav) },
+    };
+    size_t i;
+
+    (void)state;
+
+    for (i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+        const file_type_info_t *info =
+            file_magic_identify(probes[i].data, probes[i].len);
+
+        if (info == NULL) {
+            fail_msg("probe %zu was not identified", i);
+        }
+        assert_true(info->type_id > FILE_TYPE_UNKNOWN);
+        assert_true(info->type_id < FILE_TYPE_MAX);
+        assert_true(info->name[0] != '\0');
+        /* The pointer must come from the info table itself */
+        assert_ptr_equal(info, file_magic_get_info(info->type_id));
+        assert_true(info->category > FILE_CAT_UNKNOWN);
+        assert_true(info->category < 9);
+    }
+}
+
 /* ============================================================================
  * Main
  * ============================================================================ */
@@ -516,6 +602,12 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_identify_text, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_identify_xml, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_identify_html, test_setup, test_teardown),
+
+        /* Table self-consistency */
+        cmocka_unit_test_setup_teardown(test_type_info_table_consistency,
+                                        test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_identified_types_are_valid,
+                                        test_setup, test_teardown),
 
         /* Extension and MIME tests */
         cmocka_unit_test_setup_teardown(test_by_extension, test_setup, test_teardown),
