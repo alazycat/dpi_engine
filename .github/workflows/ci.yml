@@ -242,7 +242,7 @@ jobs:
             -C .. config scripts README.md LICENSE
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           files: dpi-engine-*.tar.gz
           generate_release_notes: true
