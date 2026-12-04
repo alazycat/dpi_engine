@@ -42,6 +42,14 @@ extern "C" {
 int scan_output_init(const char *dir, uint32_t rotate_mb);
 
 /**
+ * @brief gzip rotated result files (call after init)
+ *
+ * Compression runs on the background compressor; rotation is rare, so the
+ * scan loop is never blocked by it.
+ */
+void scan_output_set_compress(bool enabled);
+
+/**
  * @brief Flush and close the output file
  */
 void scan_output_cleanup(void);

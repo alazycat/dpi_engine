@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "metadata_output.h"
+#include "common/file_compress.h"
 #include "common/log.h"
 #include "common/utils.h"
 
@@ -41,11 +42,20 @@ struct metadata_out_channel {
 static struct metadata_out_channel g_out_channels[METADATA_OUTPUT_MAX_WORKERS];
 static uint32_t g_out_workers;
 static uint64_t g_out_rotate_bytes;
+static bool g_out_compress;
 static bool g_out_enabled;
 
 /* ============================================================================
  * Internal Functions
  * ============================================================================ */
+
+void metadata_output_set_compress(bool enabled)
+{
+    g_out_compress = enabled;
+    if (enabled) {
+        (void)file_compress_async_init(64, 0);
+    }
+}
 
 /* Build the channel path for the current rotate sequence */
 static void channel_build_path(struct metadata_out_channel *ch)

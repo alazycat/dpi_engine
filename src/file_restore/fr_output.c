@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "fr_output.h"
+#include "common/file_compress.h"
 #include "common/log.h"
 #include "common/utils.h"
 #include "dpi_const.h"
@@ -29,6 +30,14 @@ static FILE *g_fr_out_fp;
 static char g_fr_out_path[FR_OUT_PATH_LEN];
 static bool g_fr_out_warned;
 static bool g_fr_out_enabled;
+
+/* Rotation (opt-in; see fr_output_set_rotation) */
+static char g_fr_out_dir[FR_OUT_PATH_LEN];
+static char g_fr_out_ts[16];
+static uint64_t g_fr_out_rotate_bytes;
+static uint64_t g_fr_out_bytes;
+static uint32_t g_fr_out_seq;
+static bool g_fr_out_compress;
 
 /* ============================================================================
  * Internal Functions
@@ -79,6 +88,10 @@ int fr_output_init(const char *dir)
     localtime_r(&now, &tmval);
     strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", &tmval);
 
+    dpi_strlcpy(g_fr_out_dir, dir, sizeof(g_fr_out_dir));
+    dpi_strlcpy(g_fr_out_ts, ts, sizeof(g_fr_out_ts));
+    g_fr_out_seq = 0;
+    g_fr_out_bytes = 0;
     snprintf(g_fr_out_path, sizeof(g_fr_out_path),
              "%s/file_restore_%s.jsonl", dir, ts);
 
@@ -99,6 +112,72 @@ int fr_output_init(const char *dir)
     LOG_INFO("File restore output: %s", g_fr_out_path);
 
     return DPI_SUCCESS;
+}
+
+/**
+ * @brief Enable size-based rotation (and optional compression of rotated files)
+ *
+ * Rotated files are named file_restore_<ts>.rNNNN.jsonl so the lexical order
+ * the file_scan tail relies on stays correct past r9. Compression is handed
+ * to the async compressor with a minimum age: the tail may still be reading
+ * a file that was just sealed, and replacing it under the reader is worse
+ * than leaving it uncompressed.
+ */
+void fr_output_set_rotation(uint64_t rotate_bytes, bool compress,
+                            uint32_t compress_min_age_s)
+{
+    g_fr_out_rotate_bytes = rotate_bytes;
+    g_fr_out_compress = compress;
+
+    if (compress) {
+        (void)file_compress_async_init(32, compress_min_age_s);
+    }
+}
+
+/* Caller holds no lock; the channel is single-threaded by design */
+static void fr_output_rotate(void)
+{
+    char prev[FR_OUT_PATH_LEN];
+
+    if (g_fr_out_fp != NULL) {
+        fflush(g_fr_out_fp);
+        fclose(g_fr_out_fp);
+        g_fr_out_fp = NULL;
+    }
+
+    dpi_strlcpy(prev, g_fr_out_path, sizeof(prev));
+
+    g_fr_out_seq++;
+    /* Checked on purpose: a truncated name would break the tail's ordering */
+    if (snprintf(g_fr_out_path, sizeof(g_fr_out_path),
+                 "%s/file_restore_%s.r%04u.jsonl", g_fr_out_dir, g_fr_out_ts,
+                 g_fr_out_seq) >= (int)sizeof(g_fr_out_path)) {
+        LOG_WARN("File restore output: rotated path too long, channel disabled");
+        g_fr_out_enabled = false;
+        g_fr_out_path[0] = '\0';
+        if (g_fr_out_compress) {
+            (void)file_compress_async(prev);
+        }
+        return;
+    }
+
+    g_fr_out_fp = fopen(g_fr_out_path, "w");
+    if (g_fr_out_fp == NULL) {
+        if (!g_fr_out_warned) {
+            LOG_WARN("File restore output: cannot open %s, channel disabled",
+                     g_fr_out_path);
+            g_fr_out_warned = true;
+        }
+        g_fr_out_enabled = false;
+        return;
+    }
+    setvbuf(g_fr_out_fp, NULL, _IOFBF, FR_OUT_BUF_SIZE);
+    g_fr_out_bytes = 0;
+    LOG_INFO("File restore output rotated: %s", g_fr_out_path);
+
+    if (g_fr_out_compress) {
+        (void)file_compress_async(prev);
+    }
 }
 
 void fr_output_file_event(uint64_t file_id, uint64_t flow_id,
@@ -180,6 +259,14 @@ void fr_output_file_event(uint64_t file_id, uint64_t flow_id,
     }
 
     len = strlen(line);
+    if (g_fr_out_rotate_bytes > 0 && g_fr_out_bytes > 0 &&
+        g_fr_out_bytes + len > g_fr_out_rotate_bytes) {
+        fr_output_rotate();
+        if (!g_fr_out_enabled || g_fr_out_fp == NULL) {
+            return;
+        }
+    }
+
     if (fwrite(line, 1, len, g_fr_out_fp) != len) {
         if (!g_fr_out_warned) {
             LOG_WARN("File restore output: write failed, channel disabled");
@@ -187,6 +274,8 @@ void fr_output_file_event(uint64_t file_id, uint64_t flow_id,
         }
         fclose(g_fr_out_fp);
         g_fr_out_fp = NULL;
+    } else {
+        g_fr_out_bytes += len;
     }
 }
 
@@ -206,6 +295,15 @@ void fr_output_cleanup(void)
     g_fr_out_path[0] = '\0';
     g_fr_out_warned = false;
     g_fr_out_enabled = false;
+
+    /* Rotation is per-run configuration: a re-init after cleanup must not
+     * inherit the previous run's settings */
+    g_fr_out_dir[0] = '\0';
+    g_fr_out_ts[0] = '\0';
+    g_fr_out_rotate_bytes = 0;
+    g_fr_out_bytes = 0;
+    g_fr_out_seq = 0;
+    g_fr_out_compress = false;
 }
 
 bool fr_output_enabled(void)

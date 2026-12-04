@@ -30,6 +30,9 @@ typedef struct fr_process_ctx {
     void *files_table;          /**< Internal context (fr_internal_ctx) */
     char output_dir[DPI_MAX_DIR_PATH_LEN];       /**< Output directory */
     char structured_output_dir[DPI_MAX_DIR_PATH_LEN]; /**< JSONL output directory ("" = disabled) */
+    uint64_t structured_rotate_bytes;        /**< Rotate JSONL at this size (0 = off) */
+    bool structured_compress;                /**< gzip rotated JSONL files */
+    uint32_t structured_compress_min_age_s;  /**< Wait this long before gzipping */
     uint32_t max_files;         /**< Maximum concurrent files */
     uint64_t files_processed;   /**< Total files processed */
     uint64_t bytes_written;     /**< Total bytes written */

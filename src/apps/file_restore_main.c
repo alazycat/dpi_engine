@@ -51,6 +51,9 @@ static struct {
     char config_file[256];
     char output_dir[256];
     char structured_output_dir[256];
+    uint32_t structured_rotate_mb;
+    uint32_t structured_compress_min_age_s;
+    bool structured_compress;
     char log_path[256];
     log_level_t log_level;
     uint32_t connect_timeout;
@@ -62,6 +65,9 @@ static struct {
     .config_file = "config/dpi_engine.conf",
     .output_dir = DPI_FILE_OUTPUT_DIR,
     .structured_output_dir = "",
+    .structured_rotate_mb = 0,
+    .structured_compress = false,
+    .structured_compress_min_age_s = 300,
     .log_path = "",
     .log_level = LOG_LEVEL_INFO,
     .connect_timeout = 10,
@@ -231,6 +237,15 @@ static int load_config(void)
         }
 
         /* Structured completion output directory (empty = disabled) */
+        g_app_config.structured_rotate_mb = config_get_uint(
+            "file_restore", "structured_output_rotate_mb",
+            g_app_config.structured_rotate_mb);
+        g_app_config.structured_compress = config_get_bool(
+            "file_restore", "structured_output_compress", false);
+        g_app_config.structured_compress_min_age_s = config_get_uint(
+            "file_restore", "structured_output_compress_min_age_s",
+            g_app_config.structured_compress_min_age_s);
+
         str_val = config_get_string("file_restore", "structured_output_dir",
                                     NULL);
         if (str_val != NULL) {
@@ -481,6 +496,11 @@ int main(int argc, char **argv)
                 sizeof(fr_ctx.output_dir));
     dpi_strlcpy(fr_ctx.structured_output_dir, g_app_config.structured_output_dir,
                 sizeof(fr_ctx.structured_output_dir));
+    fr_ctx.structured_rotate_bytes =
+        (uint64_t)g_app_config.structured_rotate_mb * 1024ULL * 1024ULL;
+    fr_ctx.structured_compress = g_app_config.structured_compress;
+    fr_ctx.structured_compress_min_age_s =
+        g_app_config.structured_compress_min_age_s;
     fr_ctx.max_files = DPI_FILE_MAX_CONCURRENT;
 
     ret = fr_process_init(&fr_ctx);

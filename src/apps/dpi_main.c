@@ -358,6 +358,10 @@ int main(int argc, char **argv)
         if (ret != DPI_SUCCESS) {
             LOG_WARN("Metadata output disabled: cannot open files in %s",
                      meta_out_dir);
+        } else if (config_get_bool("metadata", "output_compress", false)) {
+            /* Rotation happens in the workers: compression is backgrounded */
+            metadata_output_set_compress(true);
+            LOG_INFO("Metadata output: rotated files are gzip-compressed");
         }
     }
 

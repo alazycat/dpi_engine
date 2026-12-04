@@ -168,6 +168,66 @@ static void test_complete_event_content(void **state)
         "3a3b3c3d3e3f\""));
 }
 
+/* Rotation: a rotated file must appear with the zero-padded .rNNNN suffix
+ * the file_scan tail's lexical ordering depends on. */
+static void test_rotation_creates_sequenced_file(void **state)
+{
+    char path[700];
+    char rotated[600];
+    char content[1024];
+    struct stat st;
+    int i;
+
+    char base[600];
+    size_t base_len;
+
+    (void)state;
+
+    assert_int_equal(fr_output_init(g_test_dir), DPI_SUCCESS);
+    assert_true(fr_output_get_path(path, sizeof(path)));
+
+    /* Remember the un-rotated base name to predict the rotated path */
+    dpi_strlcpy(base, path, sizeof(base));
+    base_len = strlen(base);
+    assert_true(base_len > 6);
+    base[base_len - 6] = '\0';   /* strip ".jsonl" */
+
+    /* Rotate as soon as the next line would exceed 200 bytes */
+    fr_output_set_rotation(200, false, 0);
+
+    for (i = 0; i < 4; i++) {
+        fr_output_file_event((uint64_t)(100 + i), 7, "/var/dpi/files/a.bin",
+                             "application/octet-stream", 1024, true, true,
+                             FR_OUTPUT_REASON_END, NULL, NULL);
+    }
+    fr_output_flush();
+
+    /* The current file was rotated at least once */
+    assert_true(fr_output_get_path(rotated, sizeof(rotated)) > 0);
+    assert_non_null(strstr(rotated, ".r"));
+    assert_non_null(strstr(rotated, ".jsonl"));
+
+    /* The first rotated file exists and holds the earlier events */
+    {
+        char first_rotated[900];
+
+        snprintf(first_rotated, sizeof(first_rotated), "%s.r0001.jsonl",
+                 base);
+        assert_int_equal(stat(first_rotated, &st), 0);
+        assert_true(st.st_size > 0);
+        read_output(first_rotated, content, sizeof(content));
+        /* The first line went to the initial file; rotation starts
+         * with the second one */
+        assert_non_null(strstr(content, "\"file_id\":101"));
+    }
+
+
+    /* Rotation must not lose or duplicate the current file's content */
+    assert_int_equal(fr_output_get_path(rotated, sizeof(rotated)), 1);
+    read_output(rotated, content, sizeof(content));
+    assert_non_null(strstr(content, "\"file_id\":103"));
+}
+
 static void test_failed_events_no_digests(void **state)
 {
     char path[512];
@@ -280,6 +340,8 @@ int main(void)
 
         /* These use the temp directory */
         cmocka_unit_test_setup_teardown(test_complete_event_content, dir_setup, dir_teardown),
+        cmocka_unit_test_setup_teardown(test_rotation_creates_sequenced_file,
+                                        dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_failed_events_no_digests, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_path_json_escaped, dir_setup, dir_teardown),
         cmocka_unit_test_setup_teardown(test_content_type_json_escaped, dir_setup, dir_teardown),

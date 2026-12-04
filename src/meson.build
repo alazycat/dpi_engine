@@ -5,7 +5,7 @@
 # this file wires them into the engine library and declares the dependency.
 
 # Per-layer dependencies (order: foundational first)
-common_deps = [pthread_dep]
+common_deps = [pthread_dep, zlib_dep]
 dpdk_deps = [dpdk_dep]
 dpi_deps = [ndpi_dep, yara_dep]
 # Scan stack only (L2 unpacking); kept separate so the DPDK entrypoints do

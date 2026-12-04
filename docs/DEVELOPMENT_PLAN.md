@@ -6,7 +6,7 @@
 |------|------|
 | 版本 | 1.11 |
 | 日期 | 2026-12-02 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节）；阶段 15「L4 外置沙箱」✅（1.17 节）；阶段 16「零警告门禁修复」✅（1.18 节）；阶段 17「元数据可测化 + fuzz 全覆盖」✅（1.19 节）；阶段 18「pcap 离线回放 + 文件检测断链修复」✅（1.20 节）；阶段 19「魔数表 fuzz + 表一致性回归」✅（1.21 节）；阶段 20「性能基线脚本化」✅（1.22 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节）；阶段 15「L4 外置沙箱」✅（1.17 节）；阶段 16「零警告门禁修复」✅（1.18 节）；阶段 17「元数据可测化 + fuzz 全覆盖」✅（1.19 节）；阶段 18「pcap 离线回放 + 文件检测断链修复」✅（1.20 节）；阶段 19「魔数表 fuzz + 表一致性回归」✅（1.21 节）；阶段 20「性能基线脚本化」✅（1.22 节）；阶段 21「输出轮转与压缩」✅（1.23 节） |
 
 ---
 
@@ -555,6 +555,29 @@ pcap 回放就绪后，把「怎么测、阈值多少、回归怎么拦」固化
 
 验证：普通构建 **45/45** 测试组、零警告（`-Werror`）；ASan **45/45**；
 `-Denable_perf_baseline=true` 时 `perf_baseline` 通过（约 2.7s）。
+
+---
+
+### 1.23 阶段 21「输出轮转与压缩」完成记录（2026-12-04）
+
+三个 JSONL 通道此前只有「大小轮转」（`metadata_output`/`scan_output`），
+`fr_output` 连轮转都没有，且全部不压缩。本轮补成一套可复用的能力。
+
+| 内容 | 说明 |
+|------|------|
+| `src/common/file_compress.{c,h}`（新） | ① 同步 gzip：`file_compress_gzip()` 写 `*.gz.tmp` 再 rename，失败不留半截 `.gz`；② **异步压缩器**：单 worker + 有界队列，`file_compress_async()` 永不阻塞调用者（队列满即丢弃并计数），并带 **最小文件年龄** 门（`min_age_s`）：刚封口的文件可能仍有读者，替换它比不压缩更糟 |
+| `metadata_output` | 新增 `metadata_output_set_compress()`；轮转时把已封口的旧文件交给异步压缩器（该通道无人 tail，无年龄限制）。dpi_main 读 `[metadata] output_compress` |
+| `scan_output` | 新增 `scan_output_set_compress()`；轮转时压缩旧文件（扫描进程自己是消费者，无年龄限制）。file_scan_main 读 `[file_scan] output_compress` |
+| `fr_output` | 新增 `fr_output_set_rotation(rotate_bytes, compress, min_age_s)`：按大小轮转，名字为 `file_restore_<ts>.rNNNN.jsonl`（**零填充**，否则 `r10` 会排在 `r2` 前面，破坏 tail 的字典序）；压缩仅作用于已轮转文件且受最小年龄约束（默认 300s）。`fr_output_cleanup()` 同时清空轮转配置——重开后不再继承上一轮设置 |
+| 配置 | `[metadata] output_compress`、`[file_scan] output_compress`、`[file_restore] structured_output_rotate_mb` / `structured_output_compress` / `structured_output_compress_min_age_s`，`config/dpi_engine.conf` 全部带注释说明 |
+| 依赖 | 新增 `zlib_dep`（`package_config('zlib')`），已并入 `common_deps` |
+| 测试 | `test_file_compress`（新组，6 例）：gzip 往返（用 zlib 解压后逐字节比对）、源文件被替换且不留 `.tmp`、异步完成与计数（`bytes_out < bytes_in`）、最小年龄拒绝年轻文件、未初始化返回 `-DPI_EAGAIN`、shutdown 前把队列排空。`test_fr_output` 新增轮转用例（`r0001.jsonl` 存在且内容连续、当前文件不丢行） |
+
+关键教训（已写进测试注释）：**队列空 ≠ 压缩完成**——worker 先出队再压缩，
+所以等待要盯结果计数而不是队列长度；这条在写测试时踩到过。
+
+验证：普通构建 **46/46** 测试组、零警告（`-Werror`）；ASan **46/46**；
+三个集成脚本不受影响（32/8/8）。
 
 ---
 

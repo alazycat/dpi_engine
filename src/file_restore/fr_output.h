@@ -45,6 +45,18 @@ typedef enum {
 int fr_output_init(const char *dir);
 
 /**
+ * @brief Enable size-based rotation, optionally compressing rotated files
+ *
+ * @param rotate_bytes Rotate when the current file would exceed this (0 = off)
+ * @param compress     gzip rotated files (opt-in: the file_scan tail may
+ *                     still be reading a just-sealed file, so compression is
+ *                     age-gated and only ever applies to rotated files)
+ * @param compress_min_age_s Minimum file age before compressing (0 = none)
+ */
+void fr_output_set_rotation(uint64_t rotate_bytes, bool compress,
+                            uint32_t compress_min_age_s);
+
+/**
  * @brief Record the terminal state of one file transfer as a JSONL line
  *
  * Successful events carry MD5/SHA256 (hex); failed events omit the digest

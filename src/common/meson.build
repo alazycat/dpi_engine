@@ -7,4 +7,5 @@ common_sources = files(
   'log.c',
   'utils.c',
   'hash.c',
+  'file_compress.c',
 )

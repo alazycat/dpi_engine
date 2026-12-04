@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "scan_output.h"
+#include "common/file_compress.h"
 #include "common/log.h"
 #include "common/utils.h"
 #include "dpi_const.h"
@@ -34,6 +35,7 @@ static char g_path[SCAN_OUT_PATH_LEN + 32]; /* + rotate suffix headroom */
 static uint64_t g_bytes_written;
 static uint32_t g_rotate_seq;
 static uint64_t g_rotate_bytes;           /* 0 = no rotation */
+static bool g_compress;                   /* gzip rotated files */
 static bool g_warned;
 static bool g_enabled;
 
@@ -63,6 +65,10 @@ static void build_path(char *buf, size_t size)
 /** Close the current file and open the next rotate sequence */
 static void rotate_file(void)
 {
+    char prev[SCAN_OUT_PATH_LEN + 32];
+
+    dpi_strlcpy(prev, g_path, sizeof(prev));
+
     if (g_fp != NULL) {
         fclose(g_fp);
         g_fp = NULL;
@@ -84,6 +90,20 @@ static void rotate_file(void)
     }
     setvbuf(g_fp, NULL, _IOFBF, SCAN_OUT_BUF_SIZE);
     LOG_INFO("Scan output rotated: %s", g_path);
+
+    /* The scanner is the tail consumer itself, so nothing else reads the
+     * sealed file: no minimum age needed */
+    if (g_compress) {
+        (void)file_compress_async(prev);
+    }
+}
+
+void scan_output_set_compress(bool enabled)
+{
+    g_compress = enabled;
+    if (enabled) {
+        (void)file_compress_async_init(64, 0);
+    }
 }
 
 static const char *verdict_name(scan_verdict_t verdict)

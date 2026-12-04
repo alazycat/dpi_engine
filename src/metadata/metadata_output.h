@@ -49,6 +49,14 @@ int metadata_output_init(const char *dir, uint32_t num_workers,
                          uint64_t rotate_bytes);
 
 /**
+ * @brief gzip rotated JSONL files (must be called after init)
+ *
+ * Rotation happens in the data plane, so compression runs on the shared
+ * background compressor and never blocks a worker.
+ */
+void metadata_output_set_compress(bool enabled);
+
+/**
  * @brief Write one metadata record (already JSON-encoded) for a worker
  *
  * Appends the record as a single line. Channel write failures close the

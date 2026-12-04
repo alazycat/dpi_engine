@@ -506,6 +506,14 @@ int fr_process_init(fr_process_ctx_t *ctx)
     if (ret != DPI_SUCCESS) {
         LOG_WARN("File restore structured output disabled: cannot open "
                  "file in %s", ctx->structured_output_dir);
+    } else if (ctx->structured_rotate_bytes > 0 ||
+               ctx->structured_compress) {
+        fr_output_set_rotation(ctx->structured_rotate_bytes,
+                               ctx->structured_compress,
+                               ctx->structured_compress_min_age_s);
+        LOG_INFO("File restore output: rotate=%llu bytes, compress=%s",
+                 (unsigned long long)ctx->structured_rotate_bytes,
+                 ctx->structured_compress ? "yes (rotated files only)" : "no");
     }
 
     /* Store internal context */

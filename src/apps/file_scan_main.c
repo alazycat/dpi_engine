@@ -97,6 +97,7 @@ static struct {
     log_level_t log_level;
     bool enabled;
     uint32_t output_rotate_mb;
+    bool output_compress;
     uint32_t input_poll_ms;
     uint32_t max_ti_entries;
     uint32_t yara_max_rules;
@@ -144,6 +145,7 @@ static struct {
     .log_level = LOG_LEVEL_INFO,
     .enabled = true,
     .output_rotate_mb = FS_DEFAULT_ROTATE_MB,
+    .output_compress = false,
     .input_poll_ms = FS_DEFAULT_POLL_MS,
     .max_ti_entries = FS_DEFAULT_TI_ENTRIES,
     .yara_max_rules = FS_DEFAULT_YARA_RULES,
@@ -347,6 +349,8 @@ static int load_config(void)
         if (uint_val <= 65536) {
             g_app_config.output_rotate_mb = uint_val;
         }
+        g_app_config.output_compress =
+            config_get_bool("file_scan", "output_compress", false);
 
         uint_val = config_get_uint("file_scan", "input_poll_ms",
                                    g_app_config.input_poll_ms);
@@ -1184,6 +1188,10 @@ int main(int argc, char **argv)
         scan_repute_cleanup();
         config_cleanup();
         return 4;
+    }
+    if (g_app_config.output_compress) {
+        scan_output_set_compress(true);
+        LOG_INFO("Scan output: rotated files are gzip-compressed");
     }
 
     g_queue = scan_queue_create(g_app_config.max_queue_depth);
