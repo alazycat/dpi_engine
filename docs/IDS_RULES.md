@@ -376,7 +376,7 @@ sticky buffer，content 继承它。**每种缓冲一组自动机**（大小写�
 | 组 | 覆盖 |
 |---|---|
 | `test_ids_http`（6 例） | 请求/响应字段、逐字节分片、消息体跳过（体内含 CRLFCRLF 不会误判）、超长头部丢弃后可恢复、参数守卫 |
-| `test_ids_rule`（22 → 23 例） | `test_sticky_buffers`：raw pass 只命中 raw 规则、message pass 只命中 5 条缓冲规则；`alert http` 只在应用层 pass 评估 |
+| `test_ids_rule`（23 → 24 例） | `test_sticky_buffers`：raw pass 只命中 raw 规则、message pass 只命中 5 条缓冲规则；`alert http` 只在应用层 pass 评估 |
 | `test_ids_engine`（4 → 5 例） | `http_uri` 跨两段拼齐后命中 sid 2000、`http_host` 命中 sid 2001，`http_messages >= 1` |
 | `test_ids_stream`（7 例） | 回调新增 `new_len`，测试断言"调用方必须能区分新增字节与 overlap" |
 
@@ -390,6 +390,51 @@ sticky buffer，content 继承它。**每种缓冲一组自动机**（大小写�
 3. 把匹配器做成**有状态流扫描器**，解决 §10.4 里 `distance`/`within` 跨回调
    漏报；
 4. `pcre`（Hyperscan）、`byte_*`、`threshold` 等零头（§9.1 的实测顺序）。
+
+## 12. P2 之后的实测（ET Open, suricata-6.0）
+
+P2 闭环（§11）落地后重测，并顺带修了报告本身的可用性（拒绝原因表 16 → 64 项，
+之前 2.3 万条被折叠进 `other`，掩盖了真实分布）：
+
+| | 之前（P1 后） | **现在（P2 后）** |
+|---|---:|---:|
+| 可用规则 | 2,254（4.3%） | **11,219（21.6%）** |
+
+**关键发现**：ET Open 用的是 **Suricata 6 的点号写法**（`http.method`
+7,678、`http.uri` 5,201、`http.host` 3,268、`http.user_agent` 1,002、
+`http.header` 282），而我第一版只实现了 Snort 的下划线写法。补上别名 +
+`http.stat_code` + `http.cookie` + `urilen` 之后，可用规则从 2,559 → 11,219。
+如果没有这一步重测，这 1.7 万条会一直"看起来像 app-proto 的锅"。
+
+当前分布（`ids_rulecheck --vars config/ids_vars.conf.example`）：
+
+| 拦截原因 | 条数 | 说明 |
+|---|---:|---|
+| **app-proto** | 24,208 | `alert tls`/`dns`/`smtp`/`ftp`/`smb`/`dcerpc`… —— 下一个大块 |
+| pcre | 4,545 | P2 之前只有 9 条：应用层规则通了之后才露出来 |
+| http.request_body | 2,482 | 需要消息体缓冲 |
+| bsize | 1,559 | 与 dsize 同形，作用于当前缓冲 |
+| file_data / file.data | 2,158 | 需要消息体缓冲 |
+| syntax | 1,101 | 待查（下一步抓样例） |
+| http.header_names | 1,008 | 头部名列表缓冲 |
+| threshold | 640 | 告警降噪 |
+| http.content_type | 545 | 再一个头部字段缓冲 |
+| http.response_body | 481 | 消息体 |
+| http.request_line | 316 | 起始行缓冲 |
+| byte_test / isdataat / stream_size / byte_jump | 835 | 零头 |
+
+### 12.1 由此确定的顺序
+
+| 优先级 | 工作 | 预期 |
+|---|---|---|
+| P3a | `bsize` + `http.content_type` + `http.request_line` + `http.header_names` | +3.4k（全部复用现有缓冲/匹配机构） |
+| P3b | 消息体缓冲（`http.request_body`/`response_body`/`file_data`）：需要保留 body + chunked 解码 | +4.8k |
+| P3c | `pcre`（Hyperscan 或 PCRE2） | +4.5k |
+| P2b | **TLS / DNS 事务**（`tls_sni`、`dns_query`；证书链与 JA3 已就绪） | +24k（最大单块） |
+| P4 | `threshold`/`isdataat`/`byte_*`/`stream_size` | +1.5k |
+
+数字说明一件事：**继续做协议事务（TLS/DNS）比补零头的收益大一个数量级**，
+而 P3a 是几乎白送的 3.4k。
 
 ## 8. 后续
 

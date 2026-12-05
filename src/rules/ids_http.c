@@ -203,6 +203,10 @@ static void parse_message(const uint8_t *hdr, size_t hdr_len,
                                "user-agent")) {
                 msg->user_agent = hdr + vstart;
                 msg->user_agent_len = vlen;
+            } else if (name_is(hdr + line_start, colon - line_start,
+                               "cookie")) {
+                msg->cookie = hdr + vstart;
+                msg->cookie_len = vlen;
             }
         }
         pos += 2;

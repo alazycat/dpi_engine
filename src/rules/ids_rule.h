@@ -79,6 +79,8 @@ enum ids_buffer {
     IDS_BUF_HTTP_UA,        /**< User-Agent value (http_user_agent) */
     IDS_BUF_HTTP_METHOD,    /**< Request method (http_method) */
     IDS_BUF_HTTP_HEADER,    /**< Whole header block (http_header) */
+    IDS_BUF_HTTP_STAT_CODE, /**< Response status digits (http_stat_code) */
+    IDS_BUF_HTTP_COOKIE,    /**< Cookie header value (http_cookie) */
     IDS_BUF_COUNT,
 };
 
@@ -117,7 +119,7 @@ struct ids_match_hit {
 };
 
 /** Distinct skip reasons kept per rule set (then folded into "other") */
-#define IDS_REJECT_MAX          16
+#define IDS_REJECT_MAX          64
 #define IDS_REJECT_NAME_LEN     24
 
 /** One "why was this rule skipped" bucket */
@@ -265,6 +267,10 @@ struct ids_buffers {
     size_t http_method_len;
     const uint8_t *http_header;
     size_t http_header_len;
+    const uint8_t *http_stat_code;
+    size_t http_stat_code_len;
+    const uint8_t *http_cookie;
+    size_t http_cookie_len;
 };
 
 /** Packet/flow facts a rule is evaluated against */

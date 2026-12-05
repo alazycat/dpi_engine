@@ -73,6 +73,10 @@ struct ids_rule {
     bool has_dsize;
     uint32_t dsize_min;
     uint32_t dsize_max;
+    /* urilen: length of the request URI buffer */
+    bool has_urilen;
+    uint32_t urilen_min;
+    uint32_t urilen_max;
     /* sticky buffer selected by http_* options (applies to contents) */
     uint8_t sticky;
     /* contents */
@@ -704,6 +708,35 @@ static bool parse_dsize(const char *val, struct ids_rule *rule)
     return true;
 }
 
+static bool parse_urilen(const char *val, struct ids_rule *rule)
+{
+    const char *op = strstr(val, "<>");
+
+    rule->has_urilen = true;
+    if (op != NULL) {
+        rule->urilen_min = (uint32_t)strtoul(val, NULL, 10);
+        rule->urilen_max = (uint32_t)strtoul(op + 2, NULL, 10);
+        return rule->urilen_min <= rule->urilen_max;
+    }
+    if (val[0] == '>') {
+        rule->urilen_min = (uint32_t)strtoul(val + 1, NULL, 10) + 1;
+        rule->urilen_max = 0xFFFFFFFFu;
+        return true;
+    }
+    if (val[0] == '<') {
+        unsigned long m = strtoul(val + 1, NULL, 10);
+
+        if (m == 0) {
+            return false;
+        }
+        rule->urilen_min = 0;
+        rule->urilen_max = (uint32_t)(m - 1);
+        return true;
+    }
+    rule->urilen_min = rule->urilen_max = (uint32_t)strtoul(val, NULL, 10);
+    return true;
+}
+
 static bool parse_flow(const char *val, struct ids_rule *rule)
 {
     char buf[128];
@@ -879,26 +912,47 @@ static int apply_option(struct ids_rule *rule, const char *key,
         }
         return 1;
     }
-    if (strcmp(key, "http_uri") == 0 || strcmp(key, "http_raw_uri") == 0) {
+    /* Sticky buffers, in both spellings: Snort's legacy underscore form and
+     * Suricata 6's dotted form (ET Open, the ruleset we measure against,
+     * uses the dotted one for ~17k rules). */
+    if (strcmp(key, "http_uri") == 0 || strcmp(key, "http_raw_uri") == 0 ||
+        strcmp(key, "http.uri") == 0 || strcmp(key, "http.uri.raw") == 0) {
         rule->sticky = IDS_BUF_HTTP_URI;
         return 1;
     }
-    if (strcmp(key, "http_host") == 0) {
+    if (strcmp(key, "http_host") == 0 || strcmp(key, "http.host") == 0 ||
+        strcmp(key, "http.host.raw") == 0) {
         rule->sticky = IDS_BUF_HTTP_HOST;
         return 1;
     }
-    if (strcmp(key, "http_user_agent") == 0) {
+    if (strcmp(key, "http_user_agent") == 0 ||
+        strcmp(key, "http.user_agent") == 0) {
         rule->sticky = IDS_BUF_HTTP_UA;
         return 1;
     }
-    if (strcmp(key, "http_method") == 0) {
+    if (strcmp(key, "http_method") == 0 || strcmp(key, "http.method") == 0) {
         rule->sticky = IDS_BUF_HTTP_METHOD;
         return 1;
     }
     if (strcmp(key, "http_header") == 0 ||
-        strcmp(key, "http_raw_header") == 0) {
+        strcmp(key, "http_raw_header") == 0 ||
+        strcmp(key, "http.header") == 0 ||
+        strcmp(key, "http.header.raw") == 0) {
         rule->sticky = IDS_BUF_HTTP_HEADER;
         return 1;
+    }
+    if (strcmp(key, "http_stat_code") == 0 ||
+        strcmp(key, "http.stat_code") == 0) {
+        rule->sticky = IDS_BUF_HTTP_STAT_CODE;
+        return 1;
+    }
+    if (strcmp(key, "http_cookie") == 0 || strcmp(key, "http.cookie") == 0) {
+        rule->sticky = IDS_BUF_HTTP_COOKIE;
+        return 1;
+    }
+    if (strcmp(key, "urilen") == 0) {
+        /* Same operator set as dsize, applied to the URI buffer */
+        return parse_urilen(val, rule) ? 1 : -1;
     }
     if (strcmp(key, "dsize") == 0) {
         return parse_dsize(val, rule) ? 1 : -1;
@@ -1602,6 +1656,12 @@ static const uint8_t *buffer_bytes(const struct ids_packet *pkt, uint8_t which,
     case IDS_BUF_HTTP_HEADER:
         *len = b->http_header_len;
         return b->http_header;
+    case IDS_BUF_HTTP_STAT_CODE:
+        *len = b->http_stat_code_len;
+        return b->http_stat_code;
+    case IDS_BUF_HTTP_COOKIE:
+        *len = b->http_cookie_len;
+        return b->http_cookie;
     default:
         *len = 0;
         return NULL;
@@ -1658,6 +1718,17 @@ static bool rule_matches(const struct ids_rule *rule,
 
     if (rule->app_proto != IDS_RULE_APP_ANY && pkt->buffers == NULL) {
         return false;               /* needs the app-layer buffer pass */
+    }
+    if (rule->has_urilen) {
+        size_t uri_len;
+
+        if (pkt->buffers == NULL || pkt->buffers->http_uri == NULL) {
+            return false;           /* cannot evaluate without the URI */
+        }
+        uri_len = pkt->buffers->http_uri_len;
+        if (uri_len < rule->urilen_min || uri_len > rule->urilen_max) {
+            return false;
+        }
     }
     if (!header_matches(rule, pkt, reversed)) {
         return false;

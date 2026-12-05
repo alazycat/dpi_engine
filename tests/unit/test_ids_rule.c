@@ -743,6 +743,100 @@ static void test_sticky_buffers(void **state)
     ids_ruleset_free(rs);
 }
 
+/* Suricata 6 spells the sticky buffers with dots (ET Open's dominant form),
+ * plus three options that ride on the same machinery: status code buffer,
+ * cookie value buffer, and urilen. */
+static void test_dotted_buffers_and_urilen(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_packet pkt;
+    struct ids_buffers bufs;
+    struct ids_match_hit hits[IDS_MAX_ALERTS];
+    static const uint8_t uri[] = "/a/very/long/target.php";
+    static const uint8_t host[] = "evil.example";
+    static const uint8_t ua[] = "curl/8.0";
+    static const uint8_t method[] = "GET";
+    static const uint8_t status[] = "404";
+    static const uint8_t cookie[] = "session=abc123";
+    static const uint8_t hdr[] = "GET /a/very/long/target.php HTTP/1.1\r\n"
+                                 "Host: evil.example\r\n\r\n";
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    /* Dotted spellings */
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"d.uri\"; http.uri; "
+                                         "content:\"target.php\"; sid:170;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"d.host\"; http.host; "
+                                         "content:\"evil.example\"; sid:171;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"d.ua\"; http.user_agent; "
+                                         "content:\"curl\"; sid:172;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"d.method\"; http.method; "
+                                         "content:\"GET\"; sid:173;)",
+                                     &stats), DPI_SUCCESS);
+    /* Status code buffer */
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"code\"; http.stat_code; "
+                                         "content:\"404\"; sid:174;)",
+                                     &stats), DPI_SUCCESS);
+    /* Cookie value buffer */
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"ck\"; http.cookie; "
+                                         "content:\"session=abc\"; sid:175;)",
+                                     &stats), DPI_SUCCESS);
+    /* urilen: the URI above is 25 bytes */
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"u1\"; http_uri; urilen:>20; "
+                                         "content:\"target\"; sid:176;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"u2\"; http_uri; urilen:<10; "
+                                         "content:\"target\"; sid:177;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 8);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    memset(&bufs, 0, sizeof(bufs));
+    bufs.http_uri = uri;
+    bufs.http_uri_len = sizeof(uri) - 1;
+    bufs.http_host = host;
+    bufs.http_host_len = sizeof(host) - 1;
+    bufs.http_ua = ua;
+    bufs.http_ua_len = sizeof(ua) - 1;
+    bufs.http_method = method;
+    bufs.http_method_len = sizeof(method) - 1;
+    bufs.http_stat_code = status;
+    bufs.http_stat_code_len = sizeof(status) - 1;
+    bufs.http_cookie = cookie;
+    bufs.http_cookie_len = sizeof(cookie) - 1;
+    bufs.http_header = hdr;
+    bufs.http_header_len = sizeof(hdr) - 1;
+
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.payload = hdr;
+    pkt.len = sizeof(hdr) - 1;
+    pkt.buffers = &bufs;
+    /* Every rule except the too-small urilen fires */
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 7);
+    {
+        int i;
+
+        for (i = 0; i < 7; i++) {
+            assert_true(hits[i].sid != 177);
+        }
+    }
+
+    ids_ruleset_free(rs);
+}
+
 /* ============================================================================
  * Loader
  * ============================================================================ */
@@ -874,6 +968,7 @@ int main(void)
         /* content */
         cmocka_unit_test(test_variable_expansion),
         cmocka_unit_test(test_sticky_buffers),
+        cmocka_unit_test(test_dotted_buffers_and_urilen),
         cmocka_unit_test(test_real_world_syntax),
         cmocka_unit_test(test_case_sensitivity),
         cmocka_unit_test(test_offset_depth),

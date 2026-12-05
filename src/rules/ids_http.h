@@ -52,6 +52,8 @@ struct ids_http_msg {
     size_t host_len;
     const uint8_t *user_agent;
     size_t user_agent_len;
+    const uint8_t *cookie;          /**< Cookie header value */
+    size_t cookie_len;
     const uint8_t *header;          /**< Whole header block, CRLF separated */
     size_t header_len;
 };

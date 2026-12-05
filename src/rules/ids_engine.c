@@ -369,8 +369,16 @@ static int match_http_message(struct match_job *job,
                               const struct ids_http_msg *msg)
 {
     struct ids_buffers buffers;
+    char status[8];
 
     memset(&buffers, 0, sizeof(buffers));
+    if (msg->status != 0) {
+        snprintf(status, sizeof(status), "%u", (unsigned)msg->status);
+        buffers.http_stat_code = (const uint8_t *)status;
+        buffers.http_stat_code_len = strlen(status);
+    }
+    buffers.http_cookie = msg->cookie;
+    buffers.http_cookie_len = msg->cookie_len;
     if (msg->is_request) {
         buffers.http_method = (const uint8_t *)msg->method;
         buffers.http_method_len = strlen(msg->method);
