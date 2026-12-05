@@ -1,0 +1,186 @@
+/* SPDX-License-Identifier: LGPL-3.0
+ * Copyright (C) 2026 DPI Engine Authors
+ *
+ * ids_rule.h - Snort/Suricata Rule Subset (parse + match)
+ *
+ * Design: docs/IDS_RULES.md
+ *
+ * What this is: a compatibility layer for the *rule format*, not an IDS.
+ * It parses a well-defined subset of Snort 2 / Suricata rules, builds a
+ * multi-pattern prefilter over their content anchors (the shared
+ * Aho-Corasick engine), verifies candidates against the rest of the rule,
+ * and reports matches with sid/rev/msg.
+ *
+ * What it is not: no stream reassembly (a content pattern split across TCP
+ * segments is not found), no protocol parsers (http_uri/tls_sni buffers are
+ * not implemented), no PCRE. Those show up in ids_load_stats as skipped
+ * options/rules so the coverage of a ruleset is measurable instead of
+ * assumed. docs/IDS_RULES.md lists the supported subset and the semantics
+ * deviations.
+ *
+ * Layering: this module is pure text/bytes (no logging, no I/O beyond
+ * reading the rule file) and depends only on scan_ac, so it can be tested
+ * and fuzzed standalone.
+ */
+
+#ifndef IDS_RULE_H
+#define IDS_RULE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dpi_errno.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * Limits
+ * ============================================================================ */
+
+#define IDS_MAX_RULES           8192    /**< Rules per rule set */
+#define IDS_RULE_LINE_MAX       4096    /**< One rule line, after \
+                                         *   backslash continuation */
+#define IDS_MAX_CONTENTS        8       /**< content options per rule */
+#define IDS_MAX_PORTS           4       /**< Port ranges per side */
+#define IDS_MAX_ADDRS           4       /**< CIDR prefixes per side */
+#define IDS_MSG_LEN             96
+#define IDS_MAX_ALERTS          16      /**< Matches reported per packet */
+
+/* Rule severity (Snort classtype priority order) */
+#define IDS_SEV_HIGH            1
+#define IDS_SEV_MEDIUM          2
+#define IDS_SEV_LOW             3
+#define IDS_SEV_INFO            4
+
+/* ============================================================================
+ * Rule Representation
+ * ============================================================================ */
+
+/** One `content` option with its sticky modifiers */
+struct ids_content {
+    uint8_t *bytes;         /**< Owned by the rule set */
+    uint16_t len;
+    bool negated;           /**< "content:!"... */
+    bool nocase;
+    bool startswith;
+    bool endswith;
+    int32_t offset;         /**< -1 = unset (absolute window start) */
+    int32_t depth;          /**< -1 = unset (window length from offset) */
+    int32_t distance;       /**< -1 = unset (relative to the last match) */
+    int32_t within;         /**< -1 = unset (window length from distance) */
+};
+
+/** Inclusive port range; lo == 0 && hi == 0xFFFF means "any" */
+struct ids_port_range {
+    uint16_t lo;
+    uint16_t hi;
+};
+
+/** IPv4 CIDR prefix */
+struct ids_addr {
+    uint32_t net;           /**< Host byte order */
+    uint8_t bits;           /**< Prefix length */
+};
+
+struct ids_match_hit {
+    uint32_t sid;
+    uint32_t rev;
+    uint8_t severity;
+    const char *msg;        /**< Points into the rule set (stable) */
+};
+
+/** Counters for a rule set (how much of a file was actually usable) */
+struct ids_load_stats {
+    uint32_t rules_loaded;
+    uint32_t rules_skipped;         /**< Unsupported option / bad syntax */
+    uint32_t options_ignored;       /**< Options accepted but not enforced */
+    uint32_t comments;
+    uint32_t errors;
+};
+
+struct ids_ruleset;
+
+/* ============================================================================
+ * Loading
+ * ============================================================================ */
+
+/**
+ * @brief Create an empty rule set
+ *
+ * Rules are added with ids_ruleset_add(), then ids_ruleset_build() makes it
+ * matchable (that is where the prefilter is built).
+ */
+struct ids_ruleset *ids_ruleset_create(void);
+
+/**
+ * @brief Add one rule line
+ *
+ * Accepts a complete Snort/Suricata rule (comments and blank lines are
+ * skipped and counted). A rule that uses an option we cannot honour is
+ * rejected as a whole - a partially applied rule would match things it
+ * should not.
+ *
+ * @return DPI_SUCCESS (added or skipped, see @p stats), -DPI_ENOMEM,
+ *         -DPI_EINVAL for no rule set / no text
+ */
+int ids_ruleset_add(struct ids_ruleset *rs, const char *line,
+                    struct ids_load_stats *stats);
+
+/**
+ * @brief Load a rule file and build the rule set
+ *
+ * Lines ending in '\\' are joined (Suricata style). Reading stops after
+ * IDS_MAX_RULES rules.
+ *
+ * @return Rule set (release with ids_ruleset_free), or NULL when the file
+ *         cannot be read or nothing usable was loaded
+ */
+struct ids_ruleset *ids_ruleset_load(const char *path,
+                                     struct ids_load_stats *stats);
+
+/** @brief Build the match prefilter (called by ids_ruleset_load) */
+int ids_ruleset_build(struct ids_ruleset *rs);
+
+/** @brief Release a rule set (NULL is a no-op) */
+void ids_ruleset_free(struct ids_ruleset *rs);
+
+/** @brief Number of matchable rules */
+uint32_t ids_ruleset_count(const struct ids_ruleset *rs);
+
+/* ============================================================================
+ * Matching
+ * ============================================================================ */
+
+/** Packet/flow facts a rule is evaluated against */
+struct ids_packet {
+    const uint8_t *payload;
+    size_t len;
+    uint8_t ip_proto;           /**< 6 = TCP, 17 = UDP, 0 = unknown */
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint32_t src_ip;            /**< Host byte order; 0 = unknown */
+    uint32_t dst_ip;
+    bool to_server;             /**< Direction, when known */
+    bool direction_known;       /**< false: flow rules are not evaluated */
+};
+
+/**
+ * @brief Evaluate the rule set against one payload
+ *
+ * Anchored contents are found by one automaton pass; each candidate is then
+ * verified against the whole rule (modifiers, other contents, dsize, flow,
+ * ports, addresses). At most @p max matches are reported.
+ *
+ * @return Number of matches (0..max), negative dpi_errno on bad arguments
+ */
+int ids_ruleset_match(const struct ids_ruleset *rs, const struct ids_packet *pkt,
+                      struct ids_match_hit *out, size_t max);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* IDS_RULE_H */

@@ -26,6 +26,14 @@ test('integration_file_scan_sandbox',
   is_parallel: false,
 )
 
+test('integration_ids_rules',
+  find_program('test_ids_rules.sh'),
+  args: [meson.global_build_root()],
+  env: integration_env,
+  timeout: 180,
+  is_parallel: false,
+)
+
 test('integration_output_syslog',
   find_program('test_output_syslog.sh'),
   args: [meson.global_build_root()],

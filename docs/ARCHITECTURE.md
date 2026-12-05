@@ -84,6 +84,7 @@ dpi_engine/
 │   │   ├── ipc_ring.c/h           # DPDK Ring实现
 │   │   └── ipc_msg.c/h            # 消息定义
 │   │
+│   ├── rules/                     # Snort/Suricata 规则子集（解析 + 匹配 + 告警）
 │   ├── parser/                    # 共享载荷解析层（含 TLS 证书链解析）
 │   │   ├── http_parser.c/h        # HTTP 请求/响应解析、multipart、chunked 解码（阶段 9）
 │   │   └── ftp_parser.c/h         # FTP 控制行解析（RETR/STOR/PORT/227/150）

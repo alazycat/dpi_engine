@@ -1,0 +1,291 @@
+/* SPDX-License-Identifier: LGPL-3.0
+ * Copyright (C) 2026 DPI Engine Authors
+ *
+ * ids_engine.c - IDS Rule Runtime (rules + alert channel)
+ *
+ * Alert policy: one alert per (flow, rule) per worker slot, remembered in
+ * a small ring. Snort/Suricata would apply threshold/detection_filter;
+ * we do not implement those (they are counted as ignored options), so a
+ * single flow that keeps matching a rule must not flood the channel - the
+ * ring is the cheap approximation and the counter says how many were held
+ * back.
+ *
+ * The alert JSON is intentionally close to the other channels (ts, event,
+ * flow identity, app) plus the rule identity (sid/rev/msg/severity), so a
+ * collector can join alerts with metadata and audit records by flow_id.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "ids_engine.h"
+#include "ids_rule.h"
+#include "common/log.h"
+#include "common/utils.h"
+#include "dpi_errno.h"
+
+/* ============================================================================
+ * State
+ * ============================================================================ */
+
+struct ids_dedup_slot {
+    uint64_t flow_id;
+    uint32_t sid;
+    bool used;
+};
+
+static struct ids_ruleset *g_rules;
+static struct output_sink *g_sink;
+static struct ids_engine_stats g_stats;
+static uint32_t g_workers;
+static struct ids_dedup_slot *g_dedup;      /**< workers x slots */
+static uint32_t g_dedup_next;
+
+/* ============================================================================
+ * Helpers
+ * ============================================================================ */
+
+/** Test-and-set on the (flow, sid) ring; true when this is the first time */
+static bool dedup_first(uint32_t worker, uint64_t flow_id, uint32_t sid)
+{
+    struct ids_dedup_slot *slots;
+    uint32_t i;
+    uint32_t start;
+
+    if (g_dedup == NULL) {
+        return true;
+    }
+    slots = &g_dedup[(size_t)worker * IDS_ENGINE_DEDUP_SLOTS];
+    start = g_dedup_next % IDS_ENGINE_DEDUP_SLOTS;
+
+    for (i = 0; i < IDS_ENGINE_DEDUP_SLOTS; i++) {
+        struct ids_dedup_slot *slot = &slots[(start + i) % IDS_ENGINE_DEDUP_SLOTS];
+
+        if (slot->used && slot->flow_id == flow_id && slot->sid == sid) {
+            return false;
+        }
+    }
+    slots[start].used = true;
+    slots[start].flow_id = flow_id;
+    slots[start].sid = sid;
+    g_dedup_next++;
+    return true;
+}
+
+static void ip_to_str(uint32_t ip, char *buf, size_t size)
+{
+    if (ip == 0) {
+        dpi_strlcpy(buf, "0.0.0.0", size);
+        return;
+    }
+    dpi_ip_to_str(ip, buf, size);
+}
+
+static void alert_json(char *buf, size_t size, uint64_t flow_id,
+                       uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
+                       uint16_t dst_port, uint8_t ip_proto, bool to_server,
+                       const char *app_name, const struct ids_match_hit *hit)
+{
+    struct timespec ts;
+    struct tm tm;
+    char src[64];
+    char dst[64];
+    char app[64];
+    char msg[IDS_MSG_LEN * 2];
+    int n;
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    if (gmtime_r(&ts.tv_sec, &tm) == NULL) {
+        memset(&tm, 0, sizeof(tm));
+    }
+    ip_to_str(src_ip, src, sizeof(src));
+    ip_to_str(dst_ip, dst, sizeof(dst));
+    dpi_json_escape(app_name != NULL ? app_name : "", app, sizeof(app));
+    dpi_json_escape(hit->msg, msg, sizeof(msg));
+
+    n = snprintf(buf, size,
+                 "{\"ts\":\"%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ\","
+                 "\"event\":\"ids_alert\",\"flow_id\":%llu,"
+                 "\"sid\":%u,\"rev\":%u,\"msg\":\"%s\",\"severity\":%u,"
+                 "\"proto\":%u,\"src\":\"%s\",\"src_port\":%u,"
+                 "\"dst\":\"%s\",\"dst_port\":%u,\"dir\":\"%s\","
+                 "\"app\":\"%s\"}",
+                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+                 tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000000,
+                 (unsigned long long)flow_id, hit->sid, hit->rev, msg,
+                 hit->severity, (unsigned)ip_proto, src, (unsigned)src_port,
+                 dst, (unsigned)dst_port, to_server ? "c2s" : "s2c", app);
+    if (n < 0 || (size_t)n >= size) {
+        buf[0] = '\0';
+    }
+}
+
+/* ============================================================================
+ * Lifecycle
+ * ============================================================================ */
+
+static bool engine_open_sink(const struct ids_engine_config *cfg)
+{
+    struct output_sink_config sink_cfg;
+
+    if (cfg->backend == OUTPUT_BACKEND_NONE) {
+        return true;                    /* match and count, no channel */
+    }
+    memset(&sink_cfg, 0, sizeof(sink_cfg));
+    sink_cfg.backend = cfg->backend;
+    sink_cfg.channel = "ids";
+    sink_cfg.file_prefix = (cfg->file_prefix != NULL && cfg->file_prefix[0] != '\0')
+                               ? cfg->file_prefix
+                               : "ids_alerts";
+    sink_cfg.dir = cfg->dir;
+    sink_cfg.rotate_bytes = cfg->rotate_bytes;
+    sink_cfg.compress = cfg->compress;
+    sink_cfg.compress_min_age_s = cfg->compress_min_age_s;
+    sink_cfg.syslog.target = cfg->syslog_target;
+    sink_cfg.syslog.tag = cfg->syslog_tag;
+    sink_cfg.syslog.facility = cfg->syslog_facility;
+    sink_cfg.num_workers = cfg->num_workers;
+
+    g_sink = output_sink_create(&sink_cfg);
+    return g_sink != NULL;
+}
+
+int ids_engine_init(const struct ids_engine_config *cfg)
+{
+    struct ids_load_stats load_stats;
+
+    ids_engine_cleanup();
+
+    if (cfg == NULL || cfg->rules_file == NULL || cfg->rules_file[0] == '\0') {
+        return DPI_SUCCESS;             /* disabled by configuration */
+    }
+    if (cfg->num_workers == 0) {
+        return -DPI_EINVAL;
+    }
+
+    memset(&load_stats, 0, sizeof(load_stats));
+    g_rules = ids_ruleset_load(cfg->rules_file, &load_stats);
+    if (g_rules == NULL || ids_ruleset_count(g_rules) == 0) {
+        LOG_ERROR("IDS rules: nothing usable in %s (%u skipped)",
+                  cfg->rules_file, load_stats.rules_skipped);
+        ids_ruleset_free(g_rules);
+        g_rules = NULL;
+        return -DPI_EINVAL;
+    }
+
+    g_workers = cfg->num_workers;
+    g_dedup = calloc((size_t)g_workers * IDS_ENGINE_DEDUP_SLOTS,
+                     sizeof(*g_dedup));
+    if (g_dedup == NULL) {
+        ids_engine_cleanup();
+        return -DPI_ENOMEM;
+    }
+    if (!engine_open_sink(cfg)) {
+        LOG_ERROR("IDS rules: cannot open the alert channel, alerts dropped");
+        /* Matching still works; alerts are counted as dropped by the sink
+         * being absent. Refusing to start would break detection. */
+    }
+
+    g_stats.rules_loaded = load_stats.rules_loaded;
+    g_stats.rules_skipped = load_stats.rules_skipped;
+    g_stats.options_ignored = load_stats.options_ignored;
+
+    LOG_INFO("IDS rules: %u loaded, %u skipped, %u option(s) ignored, "
+             "channel=%s%s%s",
+             load_stats.rules_loaded, load_stats.rules_skipped,
+             load_stats.options_ignored,
+             output_sink_backend_name(cfg->backend),
+             g_sink != NULL ? " -> " : "",
+             (g_sink != NULL && cfg->dir != NULL) ? cfg->dir : "");
+    return DPI_SUCCESS;
+}
+
+void ids_engine_cleanup(void)
+{
+    ids_ruleset_free(g_rules);
+    g_rules = NULL;
+    output_sink_destroy(g_sink);
+    g_sink = NULL;
+    free(g_dedup);
+    g_dedup = NULL;
+    g_workers = 0;
+    g_dedup_next = 0;
+    memset(&g_stats, 0, sizeof(g_stats));
+}
+
+bool ids_engine_enabled(void)
+{
+    return g_rules != NULL;
+}
+
+int ids_engine_inspect(uint32_t worker, uint64_t flow_id, uint32_t src_ip,
+                       uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
+                       uint8_t ip_proto, bool to_server, const char *app_name,
+                       const uint8_t *payload, size_t len)
+{
+    struct ids_match_hit hits[IDS_MAX_ALERTS];
+    struct ids_packet pkt;
+    int matched;
+    int i;
+    int emitted = 0;
+
+    if (g_rules == NULL || payload == NULL || len == 0) {
+        return 0;
+    }
+    if (worker >= g_workers) {
+        return 0;
+    }
+    if (len > IDS_ENGINE_MAX_PAYLOAD) {
+        len = IDS_ENGINE_MAX_PAYLOAD;
+    }
+
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.payload = payload;
+    pkt.len = len;
+    pkt.ip_proto = ip_proto;
+    pkt.src_port = src_port;
+    pkt.dst_port = dst_port;
+    pkt.src_ip = src_ip;
+    pkt.dst_ip = dst_ip;
+    pkt.direction_known = true;
+    pkt.to_server = to_server;
+
+    matched = ids_ruleset_match(g_rules, &pkt, hits, IDS_MAX_ALERTS);
+    g_stats.payloads_inspected++;
+    if (matched <= 0) {
+        return 0;
+    }
+
+    for (i = 0; i < matched; i++) {
+        char line[512];
+
+        if (!dedup_first(worker, flow_id, hits[i].sid)) {
+            g_stats.alerts_suppressed++;
+            continue;
+        }
+        if (g_sink == NULL) {
+            g_stats.alerts++;
+            emitted++;
+            continue;
+        }
+        alert_json(line, sizeof(line), flow_id, src_ip, dst_ip, src_port,
+                   dst_port, ip_proto, to_server, app_name, &hits[i]);
+        if (line[0] == '\0') {
+            continue;
+        }
+        (void)output_sink_write(g_sink, worker, line, strlen(line));
+        g_stats.alerts++;
+        emitted++;
+    }
+    return emitted;
+}
+
+void ids_engine_get_stats(struct ids_engine_stats *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    *out = g_stats;
+}

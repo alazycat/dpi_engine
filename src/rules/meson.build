@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: LGPL-3.0
+# Copyright (C) 2026 DPI Engine Authors
+
+# Snort/Suricata rule subset: parser + matcher (no I/O beyond the rule file,
+# depends only on the shared Aho-Corasick engine).
+rules_sources = files(
+  'ids_rule.c',
+  'ids_engine.c',
+)

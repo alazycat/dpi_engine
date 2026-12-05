@@ -1,0 +1,1405 @@
+/* SPDX-License-Identifier: LGPL-3.0
+ * Copyright (C) 2026 DPI Engine Authors
+ *
+ * ids_rule.c - Snort/Suricata Rule Subset (parse + match)
+ *
+ * Parsing strategy: the header is tokenised (action protocol addresses
+ * ports direction addresses ports), the option block is split on ';'
+ * outside of quoted strings, and each option is applied to the rule or
+ * rejects it. Sticky modifiers (nocase/offset/depth/distance/within/
+ * startswith/endswith) bind to the content that precedes them, exactly as
+ * Snort defines them; a modifier with no content before it rejects the
+ * rule rather than being silently dropped.
+ *
+ * Matching strategy: one Aho-Corasick automaton over the "anchor" content
+ * of every rule (the first non-negated content) and a second one for
+ * case-insensitive anchors, so a packet costs two passes plus one
+ * verification per surviving candidate - the same shape Snort/Suricata
+ * use. A candidate is only reported when *all* the rule's constraints
+ * hold: header (proto/ports/addresses/direction), flow, dsize, the
+ * anchor's modifiers, every other content (in order, with distance/within)
+ * and every negated content (which must not appear at all).
+ */
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ids_rule.h"
+#include "scan/scan_ac.h"
+
+/* ============================================================================
+ * Constants
+ * ============================================================================ */
+
+enum ids_dir {
+    IDS_DIR_ANY = 0,        /**< -> or <> both allow either orientation */
+    IDS_DIR_TO_SERVER,
+    IDS_DIR_FROM_SERVER,
+    IDS_DIR_BIDIR,          /**< <> */
+};
+
+struct ids_rule {
+    uint32_t sid;
+    uint32_t rev;
+    char msg[IDS_MSG_LEN];
+    uint8_t severity;
+    uint8_t ip_proto;               /**< 6/17/1, 0 = any */
+    uint8_t dir;
+    bool has_flow;
+    bool flow_to_server;
+    bool flow_from_server;
+    /* addresses */
+    bool src_any;
+    bool src_negated;
+    struct ids_addr src[IDS_MAX_ADDRS];
+    uint8_t src_count;
+    bool dst_any;
+    bool dst_negated;
+    struct ids_addr dst[IDS_MAX_ADDRS];
+    uint8_t dst_count;
+    /* ports */
+    bool sport_any;
+    bool sport_negated;
+    struct ids_port_range sport[IDS_MAX_PORTS];
+    uint8_t sport_count;
+    bool dport_any;
+    bool dport_negated;
+    struct ids_port_range dport[IDS_MAX_PORTS];
+    uint8_t dport_count;
+    /* dsize */
+    bool has_dsize;
+    uint32_t dsize_min;
+    uint32_t dsize_max;
+    /* contents */
+    uint8_t content_count;
+    uint8_t anchor;                 /**< index of the anchored content */
+    struct ids_content content[IDS_MAX_CONTENTS];
+};
+
+struct ids_ruleset {
+    struct ids_rule *rules;
+    uint32_t rule_count;
+    uint32_t rule_cap;
+    /* Anchor byte pool: contents are copied once, rules point into it */
+    uint8_t *anchor_pool;
+    size_t anchor_pool_len;
+    size_t anchor_pool_cap;
+    struct scan_ac *ac_cs;          /**< case-sensitive anchors */
+    struct scan_ac *ac_ci;          /**< case-insensitive (nocase) anchors */
+    uint32_t *cs_rule;              /**< automaton index -> rule index */
+    uint32_t cs_count;
+    uint32_t *ci_rule;
+    uint32_t ci_count;
+    bool built;
+};
+
+/* ============================================================================
+ * Small Text Helpers
+ * ============================================================================ */
+
+static int hex_val(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/**
+ * Decode a Snort content string: "abc" or "ab|0D 0A|cd" (hex escapes).
+ * @return Decoded length, or -1 on a malformed escape / overflow
+ */
+static int content_decode(const char *in, size_t in_len, uint8_t *out,
+                          size_t out_size)
+{
+    size_t i;
+    size_t o = 0;
+
+    for (i = 0; i < in_len; i++) {
+        if (in[i] == '|') {
+            /* hex run: pairs of hex digits separated by spaces */
+            i++;
+            while (i < in_len && in[i] != '|') {
+                int hi;
+                int lo;
+
+                if (in[i] == ' ') {
+                    i++;
+                    continue;
+                }
+                if (i + 1 >= in_len) {
+                    return -1;
+                }
+                hi = hex_val((unsigned char)in[i]);
+                lo = hex_val((unsigned char)in[i + 1]);
+                if (hi < 0 || lo < 0 || o >= out_size) {
+                    return -1;
+                }
+                out[o++] = (uint8_t)((hi << 4) | lo);
+                i += 2;
+            }
+            if (i >= in_len) {
+                return -1;              /* unterminated hex run */
+            }
+            continue;
+        }
+        if (o >= out_size) {
+            return -1;
+        }
+        out[o++] = (uint8_t)in[i];
+    }
+    return (int)o;
+}
+
+/** Skip spaces/tabs */
+static const char *skip_ws(const char *p)
+{
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    return p;
+}
+
+/** Copy a token up to whitespace, bounded */
+static size_t token_copy(const char *src, char *dst, size_t size)
+{
+    size_t n = 0;
+
+    while (src[n] != '\0' && src[n] != ' ' && src[n] != '\t' && n + 1 < size) {
+        dst[n] = src[n];
+        n++;
+    }
+    dst[n] = '\0';
+    return n;
+}
+
+/* ============================================================================
+ * Header Parsing
+ * ============================================================================ */
+
+/** Parse "80", "1000:2000", ":1024", "1024:" or a comma separated list */
+static bool parse_port_list(const char *text, struct ids_port_range *out,
+                            uint8_t *count, bool *any, bool *negated)
+{
+    char buf[128];
+    char *tok;
+    char *save = NULL;
+
+    if (token_copy(text, buf, sizeof(buf)) == 0) {
+        return false;
+    }
+    if (buf[0] == '!') {
+        *negated = true;
+        memmove(buf, buf + 1, strlen(buf));
+    }
+    if (strcmp(buf, "any") == 0) {
+        *any = true;
+        return true;
+    }
+
+    for (tok = strtok_r(buf, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        unsigned long lo = 0;
+        unsigned long hi = 0;
+        char *colon;
+
+        if (*count >= IDS_MAX_PORTS) {
+            return false;
+        }
+        colon = strchr(tok, ':');
+        if (colon != NULL) {
+            *colon = '\0';
+            lo = (tok[0] == '\0') ? 0 : strtoul(tok, NULL, 10);
+            hi = (colon[1] == '\0') ? 65535 : strtoul(colon + 1, NULL, 10);
+        } else {
+            lo = hi = strtoul(tok, NULL, 10);
+        }
+        if (lo > 65535 || hi > 65535 || lo > hi) {
+            return false;
+        }
+        out[*count].lo = (uint16_t)lo;
+        out[*count].hi = (uint16_t)hi;
+        (*count)++;
+    }
+    return *count > 0;
+}
+
+/** Parse "any", "!192.168.0.0/16", "10.0.0.1", "[1.2.3.0/24,4.5.6.7]" */
+static bool parse_addr_list(const char *text, struct ids_addr *out,
+                            uint8_t *count, bool *any, bool *negated)
+{
+    char buf[256];
+    char *body;
+    char *tok;
+    char *save = NULL;
+    size_t len;
+    bool bracket;
+
+    if (token_copy(text, buf, sizeof(buf)) == 0) {
+        return false;
+    }
+    body = buf;
+    if (body[0] == '!') {
+        *negated = true;
+        body++;
+    }
+    bracket = (body[0] == '[');
+    if (bracket) {
+        len = strlen(body);
+        if (len < 3 || body[len - 1] != ']') {
+            return false;
+        }
+        body[len - 1] = '\0';
+        body++;
+    }
+    if (strcmp(body, "any") == 0) {
+        *any = true;
+        return true;
+    }
+
+    for (tok = strtok_r(body, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        struct in_addr_parse {
+            unsigned a;
+            unsigned b;
+            unsigned c;
+            unsigned d;
+            unsigned bits;
+        } ip;
+        char *slash = strchr(tok, '/');
+
+        if (*count >= IDS_MAX_ADDRS) {
+            return false;
+        }
+        ip.bits = 32;
+        if (slash != NULL) {
+            *slash = '\0';
+            ip.bits = (unsigned)strtoul(slash + 1, NULL, 10);
+            if (ip.bits > 32) {
+                return false;
+            }
+        }
+        if (sscanf(tok, "%u.%u.%u.%u", &ip.a, &ip.b, &ip.c, &ip.d) != 4 ||
+            ip.a > 255 || ip.b > 255 || ip.c > 255 || ip.d > 255) {
+            return false;               /* IPv6 and variables not supported */
+        }
+        out[*count].net = ((uint32_t)ip.a << 24) | ((uint32_t)ip.b << 16) |
+                          ((uint32_t)ip.c << 8) | ip.d;
+        out[*count].bits = (uint8_t)ip.bits;
+        /* Normalise the network part so the mask compare is a plain == */
+        if (ip.bits == 0) {
+            out[*count].net = 0;
+        } else {
+            out[*count].net &= 0xFFFFFFFFu << (32 - ip.bits);
+        }
+        (*count)++;
+    }
+    return *count > 0;
+}
+
+/** Parse the rule header into @p rule; @p rest points at the options */
+static bool parse_header(const char *text, struct ids_rule *rule,
+                         const char **rest)
+{
+    char action[16];
+    char proto[16];
+    char src_addr[256];
+    char src_port[128];
+    char dir[8];
+    char dst_addr[256];
+    char dst_port[128];
+    const char *p = text;
+    size_t n;
+
+    n = token_copy(p, action, sizeof(action));
+    if (n == 0) {
+        return false;
+    }
+    p = skip_ws(p + n);
+    n = token_copy(p, proto, sizeof(proto));
+    if (n == 0) {
+        return false;
+    }
+    p = skip_ws(p + n);
+    n = token_copy(p, src_addr, sizeof(src_addr));
+    if (n == 0) {
+        return false;
+    }
+    p = skip_ws(p + n);
+    n = token_copy(p, src_port, sizeof(src_port));
+    if (n == 0) {
+        return false;
+    }
+    p = skip_ws(p + n);
+    n = token_copy(p, dir, sizeof(dir));
+    if (n == 0) {
+        return false;
+    }
+    p = skip_ws(p + n);
+    n = token_copy(p, dst_addr, sizeof(dst_addr));
+    if (n == 0) {
+        return false;
+    }
+    p = skip_ws(p + n);
+    n = token_copy(p, dst_port, sizeof(dst_port));
+    if (n == 0) {
+        return false;
+    }
+    p = skip_ws(p + n);
+
+    /* Only "alert" (and "drop", which we treat as alert: the engine does
+     * not block) are meaningful without a policy engine. */
+    if (strcmp(action, "alert") != 0 && strcmp(action, "drop") != 0 &&
+        strcmp(action, "reject") != 0 && strcmp(action, "pass") != 0) {
+        return false;
+    }
+    if (strcmp(proto, "tcp") == 0) {
+        rule->ip_proto = 6;
+    } else if (strcmp(proto, "udp") == 0) {
+        rule->ip_proto = 17;
+    } else if (strcmp(proto, "icmp") == 0) {
+        rule->ip_proto = 1;
+    } else if (strcmp(proto, "ip") == 0 || strcmp(proto, "any") == 0) {
+        rule->ip_proto = 0;
+    } else {
+        return false;
+    }
+
+    if (strcmp(dir, "->") == 0) {
+        rule->dir = IDS_DIR_TO_SERVER;
+    } else if (strcmp(dir, "<>") == 0) {
+        rule->dir = IDS_DIR_BIDIR;
+    } else {
+        return false;
+    }
+
+    if (!parse_addr_list(src_addr, rule->src, &rule->src_count,
+                         &rule->src_any, &rule->src_negated) ||
+        !parse_addr_list(dst_addr, rule->dst, &rule->dst_count,
+                         &rule->dst_any, &rule->dst_negated) ||
+        !parse_port_list(src_port, rule->sport, &rule->sport_count,
+                         &rule->sport_any, &rule->sport_negated) ||
+        !parse_port_list(dst_port, rule->dport, &rule->dport_count,
+                         &rule->dport_any, &rule->dport_negated)) {
+        return false;
+    }
+
+    *rest = p;
+    return true;
+}
+
+/* ============================================================================
+ * Option Parsing
+ * ============================================================================ */
+
+static struct ids_content *last_content(struct ids_rule *rule)
+{
+    if (rule->content_count == 0) {
+        return NULL;
+    }
+    return &rule->content[rule->content_count - 1];
+}
+
+static bool parse_u32(const char *s, uint32_t *out)
+{
+    char *end = NULL;
+    unsigned long v;
+
+    if (s == NULL || *s == '\0') {
+        return false;
+    }
+    v = strtoul(s, &end, 10);
+    if (end == NULL || *end != '\0' || v > 0xFFFFFFFFul) {
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static uint8_t classtype_severity(const char *name)
+{
+    static const struct {
+        const char *name;
+        uint8_t severity;
+    } table[] = {
+        { "attempted-admin", IDS_SEV_HIGH },
+        { "attempted-user", IDS_SEV_HIGH },
+        { "trojan-activity", IDS_SEV_HIGH },
+        { "malware-cnc", IDS_SEV_HIGH },
+        { "shellcode-detect", IDS_SEV_HIGH },
+        { "web-application-attack", IDS_SEV_HIGH },
+        { "policy-violation", IDS_SEV_MEDIUM },
+        { "attempted-recon", IDS_SEV_MEDIUM },
+        { "network-scan", IDS_SEV_MEDIUM },
+        { "protocol-command-decode", IDS_SEV_MEDIUM },
+        { "misc-attack", IDS_SEV_MEDIUM },
+        { "not-suspicious", IDS_SEV_LOW },
+        { "unknown", IDS_SEV_LOW },
+        { "bad-unknown", IDS_SEV_LOW },
+        { "default-login-attempt", IDS_SEV_MEDIUM },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        if (strncmp(name, table[i].name, strlen(table[i].name)) == 0) {
+            return table[i].severity;
+        }
+    }
+    return IDS_SEV_INFO;
+}
+
+/** Options whose semantics we cannot honour: the rule is skipped whole */
+static bool option_unsupported(const char *key)
+{
+    static const char *const names[] = {
+        "pcre", "uricontent", "http_uri", "http_raw_uri", "http_header",
+        "http_raw_header", "http_client_body", "http_server_body",
+        "http_method", "http_cookie", "http_user_agent", "http_host",
+        "http_stat_code", "http_stat_msg", "file_data", "fileext",
+        "filename", "filemagic", "filesize", "base64", "base64_data",
+        "base64_decode", "tls_sni", "tls_cert_subject", "tls_cert_issuer",
+        "tls_cert_serial", "tls_cert_fingerprint", "tls_version",
+        "tls_store", "ja3_hash", "ja3_string", "ja4_hash", "dns_query",
+        "ssh_proto", "ssh_banner", "ip_proto", "sameip", "stream_size",
+        "byte_test", "byte_jump", "byte_extract", "pkt_data", "rawbytes",
+        "replace", "resp_", "tag", "detection_filter", "threshold",
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        size_t n = strlen(names[i]);
+
+        if (strncmp(key, names[i], n) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Options recognised but not enforced (counted, rule still usable) */
+static bool option_ignorable(const char *key)
+{
+    static const char *const names[] = {
+        "reference", "metadata", "target", "service", "app-layer-protocol",
+        "fast_pattern", "noalert", "gid", "classtype_type", "rev",
+        "sid", "msg", "priority", "flowbits", "xbits", "hostbits",
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(key, names[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_dsize(const char *val, struct ids_rule *rule)
+{
+    const char *op = strstr(val, "<>");
+    char *end = NULL;
+    unsigned long v;
+
+    rule->has_dsize = true;
+    if (op != NULL) {
+        v = strtoul(val, &end, 10);
+        rule->dsize_min = (uint32_t)v;
+        v = strtoul(op + 2, NULL, 10);
+        rule->dsize_max = (uint32_t)v;
+        return rule->dsize_min <= rule->dsize_max;
+    }
+    if (val[0] == '>') {
+        rule->dsize_min = (uint32_t)strtoul(val + 1, NULL, 10) + 1;
+        rule->dsize_max = 0xFFFFFFFFu;
+        return true;
+    }
+    if (val[0] == '<') {
+        unsigned long m = strtoul(val + 1, NULL, 10);
+
+        if (m == 0) {
+            return false;
+        }
+        rule->dsize_min = 0;
+        rule->dsize_max = (uint32_t)(m - 1);
+        return true;
+    }
+    v = strtoul(val, &end, 10);
+    rule->dsize_min = rule->dsize_max = (uint32_t)v;
+    return true;
+}
+
+static bool parse_flow(const char *val, struct ids_rule *rule)
+{
+    char buf[128];
+    char *tok;
+    char *save = NULL;
+
+    if (token_copy(val, buf, sizeof(buf)) == 0) {
+        return false;
+    }
+    rule->has_flow = true;
+    for (tok = strtok_r(buf, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        if (strcmp(tok, "to_server") == 0) {
+            rule->flow_to_server = true;
+        } else if (strcmp(tok, "from_server") == 0) {
+            rule->flow_from_server = true;
+        } else if (strncmp(tok, "established", 11) == 0) {
+            /* Accepted but not enforced: the engine sees packets, not TCP
+             * state machines (documented in docs/IDS_RULES.md). */
+        } else if (strncmp(tok, "not_established", 15) == 0) {
+            /* ditto */
+        } else if (strcmp(tok, "stateless") == 0) {
+            /* ditto */
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Apply one "key:value" option.
+ * @return 1 = applied, 0 = ignored (counted), -1 = rule must be skipped
+ */
+static int apply_option(struct ids_rule *rule, const char *key,
+                        const char *val, size_t val_len)
+{
+    char decoded[IDS_RULE_LINE_MAX];
+    struct ids_content *c;
+
+    if (strcmp(key, "msg") == 0) {
+        size_t n = 0;
+        size_t i;
+
+        /* Strip surrounding quotes, keep it printable */
+        for (i = 0; i < val_len && n + 1 < sizeof(rule->msg); i++) {
+            char ch = val[i];
+
+            if (ch == '"' || ch == '\'') {
+                continue;
+            }
+            rule->msg[n++] = (ch >= 0x20 && ch <= 0x7E) ? ch : ' ';
+        }
+        rule->msg[n] = '\0';
+        return 1;
+    }
+    if (strcmp(key, "sid") == 0) {
+        return parse_u32(val, &rule->sid) ? 1 : -1;
+    }
+    if (strcmp(key, "rev") == 0) {
+        return parse_u32(val, &rule->rev) ? 1 : -1;
+    }
+    if (strcmp(key, "priority") == 0) {
+        uint32_t v;
+
+        if (!parse_u32(val, &v) || v < 1 || v > 255) {
+            return -1;
+        }
+        rule->severity = (uint8_t)v;
+        return 1;
+    }
+    if (strcmp(key, "classtype") == 0) {
+        char name[64];
+
+        if (token_copy(val, name, sizeof(name)) == 0) {
+            return -1;
+        }
+        if (rule->severity == IDS_SEV_INFO) {
+            rule->severity = classtype_severity(name);
+        }
+        return 1;
+    }
+    if (strcmp(key, "content") == 0) {
+        int decoded_len;
+        uint16_t len = (uint16_t)val_len;
+        bool negated = false;
+
+        if (rule->content_count >= IDS_MAX_CONTENTS) {
+            return -1;
+        }
+        while (len > 0 && (val[0] == ' ' || val[0] == '\t')) {
+            val++;
+            len--;
+        }
+        if (len > 0 && val[0] == '!') {
+            negated = true;
+            val++;
+            len--;
+        }
+        while (len > 0 && (val[0] == ' ' || val[0] == '\t' ||
+                           val[0] == '"')) {
+            val++;
+            len--;
+        }
+        while (len > 0 && (val[len - 1] == ' ' || val[len - 1] == '\t' ||
+                           val[len - 1] == '"')) {
+            len--;
+        }
+        if (len == 0) {
+            return -1;
+        }
+        decoded_len = content_decode(val, len, (uint8_t *)decoded,
+                                     sizeof(decoded));
+        if (decoded_len <= 0) {
+            return -1;
+        }
+        c = &rule->content[rule->content_count];
+        memset(c, 0, sizeof(*c));
+        c->bytes = malloc((size_t)decoded_len);
+        if (c->bytes == NULL) {
+            return -1;
+        }
+        memcpy(c->bytes, decoded, (size_t)decoded_len);
+        c->len = (uint16_t)decoded_len;
+        c->negated = negated;
+        c->offset = -1;
+        c->depth = -1;
+        c->distance = -1;
+        c->within = -1;
+        if (!negated && rule->anchor == 0xFF) {
+            rule->anchor = rule->content_count;
+        }
+        rule->content_count++;
+        return 1;
+    }
+    if (strcmp(key, "nocase") == 0 || strcmp(key, "startswith") == 0 ||
+        strcmp(key, "endswith") == 0) {
+        c = last_content(rule);
+
+        if (c == NULL) {
+            return -1;                  /* modifier before any content */
+        }
+        if (key[0] == 'n') {
+            c->nocase = true;
+        } else if (key[0] == 's') {
+            c->startswith = true;
+        } else {
+            c->endswith = true;
+        }
+        return 1;
+    }
+    if (strcmp(key, "offset") == 0 || strcmp(key, "depth") == 0 ||
+        strcmp(key, "distance") == 0 || strcmp(key, "within") == 0) {
+        uint32_t v;
+
+        c = last_content(rule);
+        if (c == NULL) {
+            return -1;
+        }
+        if (!parse_u32(val, &v)) {
+            return -1;
+        }
+        if (key[0] == 'o') {
+            c->offset = (int32_t)v;
+        } else if (key[0] == 'd' && key[1] == 'e') {
+            c->depth = (int32_t)v;
+        } else if (key[0] == 'd') {
+            c->distance = (int32_t)v;
+        } else {
+            c->within = (int32_t)v;
+        }
+        return 1;
+    }
+    if (strcmp(key, "dsize") == 0) {
+        return parse_dsize(val, rule) ? 1 : -1;
+    }
+    if (strcmp(key, "flow") == 0) {
+        return parse_flow(val, rule) ? 1 : -1;
+    }
+    if (option_unsupported(key)) {
+        return -1;
+    }
+    if (option_ignorable(key)) {
+        return 0;
+    }
+    /* Unknown option: skipping the rule is safer than matching a rule that
+     * says something we did not understand. */
+    return -1;
+}
+
+/** Split the option block on ';' outside quotes and apply every option */
+static bool parse_options(const char *opts, struct ids_rule *rule,
+                          struct ids_load_stats *stats)
+{
+    const char *p = opts;
+    char key[64];
+    char val[IDS_RULE_LINE_MAX];
+
+    /* Skip the opening '(' and the trailing ')' */
+    p = skip_ws(p);
+    if (*p != '(') {
+        return false;
+    }
+    p++;
+
+    while (*p != '\0') {
+        const char *start;
+        const char *end;
+        const char *colon;
+        size_t klen;
+        size_t vlen = 0;
+        bool in_quote = false;
+        int rc;
+
+        p = skip_ws(p);
+        if (*p == ')' || *p == '\0') {
+            return true;
+        }
+
+        /* An option runs to the next unquoted ';' (or the closing ')') */
+        start = p;
+        end = p;
+        while (*end != '\0') {
+            if (*end == '"') {
+                in_quote = !in_quote;
+            } else if ((*end == ';' || *end == ')') && !in_quote) {
+                break;
+            }
+            end++;
+        }
+        if (end == start) {
+            return false;
+        }
+
+        /* "key:value" or a bare flag ("nocase", "fast_pattern", ...).
+         * Snort/Suricata modifiers have no value, so treating a missing
+         * colon as an error would reject most real rules. */
+        colon = memchr(start, ':', (size_t)(end - start));
+        if (colon != NULL) {
+            klen = (size_t)(colon - start);
+            vlen = (size_t)(end - colon - 1);
+            if (vlen >= sizeof(val)) {
+                return false;
+            }
+            memcpy(val, colon + 1, vlen);
+            val[vlen] = '\0';
+            p = colon + 1;
+        } else {
+            klen = (size_t)(end - start);
+            val[0] = '\0';
+        }
+        while (klen > 0 && (start[klen - 1] == ' ' || start[klen - 1] == '\t')) {
+            klen--;
+        }
+        if (klen == 0 || klen >= sizeof(key)) {
+            return false;
+        }
+        memcpy(key, start, klen);
+        key[klen] = '\0';
+
+        rc = apply_option(rule, key, val, vlen);
+        if (rc < 0) {
+            return false;
+        }
+        if (rc == 0 && stats != NULL) {
+            stats->options_ignored++;
+        }
+        p = (*end == ';') ? end + 1 : end;
+    }
+    return true;
+}
+
+/* ============================================================================
+ * Rule Set: loading
+ * ============================================================================ */
+
+struct ids_ruleset *ids_ruleset_create(void)
+{
+    return calloc(1, sizeof(struct ids_ruleset));
+}
+
+static void rule_free(struct ids_rule *rule)
+{
+    uint8_t i;
+
+    for (i = 0; i < rule->content_count; i++) {
+        free(rule->content[i].bytes);
+    }
+    memset(rule, 0, sizeof(*rule));
+}
+
+void ids_ruleset_free(struct ids_ruleset *rs)
+{
+    uint32_t i;
+
+    if (rs == NULL) {
+        return;
+    }
+    for (i = 0; i < rs->rule_count; i++) {
+        rule_free(&rs->rules[i]);
+    }
+    free(rs->rules);
+    free(rs->anchor_pool);
+    free(rs->cs_rule);
+    free(rs->ci_rule);
+    scan_ac_free(rs->ac_cs);
+    scan_ac_free(rs->ac_ci);
+    free(rs);
+}
+
+int ids_ruleset_add(struct ids_ruleset *rs, const char *line,
+                    struct ids_load_stats *stats)
+{
+    struct ids_rule rule;
+    const char *rest;
+    int ret = DPI_SUCCESS;
+
+    if (rs == NULL || line == NULL) {
+        return -DPI_EINVAL;
+    }
+    if (rs->built) {
+        return -DPI_EINVAL;             /* no adding after the build */
+    }
+
+    /* Trim */
+    while (*line == ' ' || *line == '\t') {
+        line++;
+    }
+    if (*line == '\0' || *line == '\n' || *line == '#') {
+        if (stats != NULL) {
+            stats->comments++;
+        }
+        return DPI_SUCCESS;
+    }
+    if (rs->rule_count >= IDS_MAX_RULES) {
+        return -DPI_ENOMEM;
+    }
+
+    memset(&rule, 0, sizeof(rule));
+    rule.anchor = 0xFF;
+    rule.severity = IDS_SEV_INFO;
+
+    if (!parse_header(line, &rule, &rest) ||
+        !parse_options(rest, &rule, stats) || rule.sid == 0) {
+        rule_free(&rule);
+        if (stats != NULL) {
+            stats->rules_skipped++;
+        }
+    } else {
+        if (rs->rule_count == rs->rule_cap) {
+            uint32_t cap = rs->rule_cap ? rs->rule_cap * 2 : 64;
+            struct ids_rule *grown;
+
+            if (cap > IDS_MAX_RULES) {
+                cap = IDS_MAX_RULES;
+            }
+            grown = realloc(rs->rules, (size_t)cap * sizeof(*grown));
+            if (grown == NULL) {
+                rule_free(&rule);
+                return -DPI_ENOMEM;
+            }
+            rs->rules = grown;
+            rs->rule_cap = cap;
+        }
+        rs->rules[rs->rule_count++] = rule;
+        if (stats != NULL) {
+            stats->rules_loaded++;
+        }
+    }
+    return ret;
+}
+
+int ids_ruleset_build(struct ids_ruleset *rs)
+{
+    const char **cs = NULL;
+    const char **ci = NULL;
+    uint32_t cs_count = 0;
+    uint32_t ci_count = 0;
+    uint32_t i;
+    int ret = DPI_SUCCESS;
+
+    if (rs == NULL || rs->built) {
+        return -DPI_EINVAL;
+    }
+    if (rs->rule_count == 0) {
+        rs->built = true;
+        return DPI_SUCCESS;
+    }
+
+    cs = calloc(rs->rule_count, sizeof(*cs));
+    ci = calloc(rs->rule_count, sizeof(*ci));
+    rs->cs_rule = calloc(rs->rule_count, sizeof(*rs->cs_rule));
+    rs->ci_rule = calloc(rs->rule_count, sizeof(*rs->ci_rule));
+    if (cs == NULL || ci == NULL || rs->cs_rule == NULL ||
+        rs->ci_rule == NULL) {
+        ret = -DPI_ENOMEM;
+        goto out;
+    }
+
+    /* Two anchor lists: one automaton per case mode. Rules whose anchor is
+     * negated or has no content at all are evaluated without a prefilter
+     * (they are rare and cheap: header/dsize-only rules). */
+    for (i = 0; i < rs->rule_count; i++) {
+        struct ids_rule *rule = &rs->rules[i];
+
+        if (rule->anchor >= rule->content_count) {
+            continue;
+        }
+        {
+            const struct ids_content *c = &rule->content[rule->anchor];
+            char *copy = malloc((size_t)c->len + 1);
+
+            if (copy == NULL) {
+                ret = -DPI_ENOMEM;
+                goto out;
+            }
+            memcpy(copy, c->bytes, c->len);
+            copy[c->len] = '\0';
+            if (c->nocase) {
+                ci[ci_count] = copy;
+                rs->ci_rule[ci_count++] = i;
+            } else {
+                cs[cs_count] = copy;
+                rs->cs_rule[cs_count++] = i;
+            }
+        }
+    }
+
+    if (cs_count > 0) {
+        rs->ac_cs = scan_ac_build_ex(cs, cs_count, false);
+        if (rs->ac_cs == NULL) {
+            ret = -DPI_ENOMEM;
+            goto out;
+        }
+    }
+    if (ci_count > 0) {
+        rs->ac_ci = scan_ac_build_ex(ci, ci_count, true);
+        if (rs->ac_ci == NULL) {
+            ret = -DPI_ENOMEM;
+            goto out;
+        }
+    }
+
+    /* The automaton reports the index we passed in, which is the position
+     * in cs_rule/ci_rule (kept for the match pass). */
+    rs->cs_count = cs_count;
+    rs->ci_count = ci_count;
+    rs->built = true;
+
+out:
+    if (cs != NULL) {
+        for (i = 0; i < cs_count; i++) {
+            free((char *)cs[i]);
+        }
+    }
+    if (ci != NULL) {
+        for (i = 0; i < ci_count; i++) {
+            free((char *)ci[i]);
+        }
+    }
+    free(cs);
+    free(ci);
+    if (ret != DPI_SUCCESS) {
+        free(rs->cs_rule);
+        free(rs->ci_rule);
+        rs->cs_rule = NULL;
+        rs->ci_rule = NULL;
+    }
+    return ret;
+}
+
+struct ids_ruleset *ids_ruleset_load(const char *path,
+                                     struct ids_load_stats *stats)
+{
+    struct ids_ruleset *rs;
+    FILE *fp;
+    char line[IDS_RULE_LINE_MAX];
+    char joined[IDS_RULE_LINE_MAX * 2];
+
+    if (path == NULL || path[0] == '\0') {
+        return NULL;
+    }
+    fp = fopen(path, "r");
+    if (fp == NULL) {
+        return NULL;
+    }
+    rs = ids_ruleset_create();
+    if (rs == NULL) {
+        fclose(fp);
+        return NULL;
+    }
+
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        size_t len = strlen(line);
+
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        /* Suricata allows a rule to be split with a trailing backslash */
+        if (len > 0 && line[len - 1] == '\\') {
+            line[len - 1] = ' ';
+            if (fgets(joined + len, (int)(sizeof(joined) - len), fp) == NULL) {
+                break;
+            }
+            {
+                size_t extra = strlen(joined + len);
+
+                while (extra > 0 &&
+                       (joined[len + extra - 1] == '\n' ||
+                        joined[len + extra - 1] == '\r')) {
+                    joined[--(extra) + len] = '\0';
+                }
+            }
+            memmove(joined, line, len);
+            (void)ids_ruleset_add(rs, joined, stats);
+            continue;
+        }
+        (void)ids_ruleset_add(rs, line, stats);
+    }
+    fclose(fp);
+
+    if (rs->rule_count == 0) {
+        ids_ruleset_free(rs);
+        return NULL;
+    }
+    if (ids_ruleset_build(rs) != DPI_SUCCESS) {
+        ids_ruleset_free(rs);
+        return NULL;
+    }
+    return rs;
+}
+
+uint32_t ids_ruleset_count(const struct ids_ruleset *rs)
+{
+    return (rs == NULL) ? 0 : rs->rule_count;
+}
+
+/* ============================================================================
+ * Matching
+ * ============================================================================ */
+
+static bool addr_in_list(uint32_t ip, const struct ids_addr *list, uint8_t count)
+{
+    uint8_t i;
+
+    for (i = 0; i < count; i++) {
+        uint32_t mask = (list[i].bits == 0) ? 0
+                                            : (0xFFFFFFFFu << (32 - list[i].bits));
+
+        if ((ip & mask) == list[i].net) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool port_in_list(uint16_t port, const struct ids_port_range *list,
+                         uint8_t count)
+{
+    uint8_t i;
+
+    for (i = 0; i < count; i++) {
+        if (port >= list[i].lo && port <= list[i].hi) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Header/flow/dsize checks that do not depend on the payload */
+static bool header_matches(const struct ids_rule *rule,
+                           const struct ids_packet *pkt,
+                           bool reversed)
+{
+    uint16_t sport = reversed ? pkt->dst_port : pkt->src_port;
+    uint16_t dport = reversed ? pkt->src_port : pkt->dst_port;
+    uint32_t sip = reversed ? pkt->dst_ip : pkt->src_ip;
+    uint32_t dip = reversed ? pkt->src_ip : pkt->dst_ip;
+
+    if (rule->ip_proto != 0 && pkt->ip_proto != 0 &&
+        rule->ip_proto != pkt->ip_proto) {
+        return false;
+    }
+    if (rule->has_dsize &&
+        ((uint32_t)pkt->len < rule->dsize_min ||
+         (uint32_t)pkt->len > rule->dsize_max)) {
+        return false;
+    }
+    if (rule->has_flow && pkt->direction_known) {
+        if (rule->flow_to_server && !rule->flow_from_server &&
+            !pkt->to_server) {
+            return false;
+        }
+        if (rule->flow_from_server && !rule->flow_to_server &&
+            pkt->to_server) {
+            return false;
+        }
+    }
+
+    if (!rule->sport_any) {
+        bool hit = port_in_list(sport, rule->sport, rule->sport_count);
+
+        if (hit == rule->sport_negated) {
+            return false;
+        }
+    }
+    if (!rule->dport_any) {
+        bool hit = port_in_list(dport, rule->dport, rule->dport_count);
+
+        if (hit == rule->dport_negated) {
+            return false;
+        }
+    }
+    /* Addresses are only checked when the caller knows them */
+    if (pkt->src_ip != 0 && pkt->dst_ip != 0) {
+        if (!rule->src_any) {
+            bool hit = addr_in_list(sip, rule->src, rule->src_count);
+
+            if (hit == rule->src_negated) {
+                return false;
+            }
+        }
+        if (!rule->dst_any) {
+            bool hit = addr_in_list(dip, rule->dst, rule->dst_count);
+
+            if (hit == rule->dst_negated) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/** Case-independent byte compare honouring the nocase flag */
+static bool bytes_equal(const uint8_t *a, const uint8_t *b, size_t len,
+                        bool nocase)
+{
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        uint8_t x = a[i];
+        uint8_t y = b[i];
+
+        if (nocase) {
+            x = (uint8_t)tolower(x);
+            y = (uint8_t)tolower(y);
+        }
+        if (x != y) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** Find @p needle in [buf, buf+len) inside an absolute window */
+static long find_in_window(const struct ids_packet *pkt,
+                           const struct ids_content *c, size_t start,
+                           size_t end)
+{
+    size_t i;
+
+    if (end > pkt->len || start > end || end - start < c->len) {
+        return -1;
+    }
+    for (i = start; i + c->len <= end; i++) {
+        if (bytes_equal(pkt->payload + i, c->bytes, c->len, c->nocase)) {
+            return (long)i;
+        }
+    }
+    return -1;
+}
+
+/** Evaluate one rule fully; @p anchor_end is where the anchor content ended */
+static bool rule_matches(const struct ids_rule *rule,
+                         const struct ids_packet *pkt, bool reversed,
+                         size_t anchor_end)
+{
+    size_t prev_end;
+    uint8_t idx;
+
+    if (!header_matches(rule, pkt, reversed)) {
+        return false;
+    }
+
+    /* Negated contents must not appear anywhere in the payload */
+    for (idx = 0; idx < rule->content_count; idx++) {
+        const struct ids_content *c = &rule->content[idx];
+
+        if (!c->negated) {
+            continue;
+        }
+        if (find_in_window(pkt, c, 0, pkt->len) >= 0) {
+            return false;
+        }
+    }
+
+    /* Rules with no positive content (header/dsize only) are decided here */
+    if (rule->anchor >= rule->content_count) {
+        return true;
+    }
+
+    prev_end = anchor_end;
+
+    /* Anchor modifiers: absolute window and edge constraints */
+    {
+        const struct ids_content *c = &rule->content[rule->anchor];
+        size_t start = (c->offset > 0) ? (size_t)c->offset : 0;
+        size_t end = (c->depth >= 0) ? start + (size_t)c->depth : pkt->len;
+
+        if (prev_end > end || prev_end < start || prev_end < c->len) {
+            return false;
+        }
+        {
+            size_t match_start = prev_end - c->len;
+
+            if (match_start < start) {
+                return false;
+            }
+            if (c->startswith && match_start != 0) {
+                return false;
+            }
+            if (c->endswith && prev_end != pkt->len) {
+                return false;
+            }
+        }
+    }
+
+    /* Contents after the anchor: sequential, honouring distance/within */
+    for (idx = (uint8_t)(rule->anchor + 1); idx < rule->content_count; idx++) {
+        const struct ids_content *c = &rule->content[idx];
+        size_t start;
+        size_t end;
+        long pos;
+
+        if (c->negated) {
+            continue;
+        }
+        start = prev_end + ((c->distance > 0) ? (size_t)c->distance : 0);
+        end = (c->within >= 0) ? prev_end + (size_t)c->within : pkt->len;
+        if (c->depth >= 0 && c->offset >= 0) {
+            end = ((size_t)c->offset + (size_t)c->depth < end)
+                      ? (size_t)c->offset + (size_t)c->depth
+                      : end;
+        }
+        pos = find_in_window(pkt, c, start, end);
+        if (pos < 0) {
+            return false;
+        }
+        prev_end = (size_t)pos + c->len;
+    }
+    return true;
+}
+
+/** Context for one automaton pass: verify every candidate in place */
+struct match_ctx {
+    const struct ids_ruleset *rs;
+    const struct ids_packet *pkt;
+    const uint32_t *rule_of;        /**< automaton index -> rule index */
+    struct ids_match_hit *out;
+    uint32_t *found_rule;           /**< rule index of each reported match */
+    size_t max;
+    size_t found;
+};
+
+/** Try both orientations (only "<>" allows the reversed one) */
+static bool verify_rule(const struct ids_rule *rule, const struct ids_packet *pkt,
+                        size_t anchor_end)
+{
+    if (rule_matches(rule, pkt, false, anchor_end)) {
+        return true;
+    }
+    if (rule->dir == IDS_DIR_BIDIR) {
+        return rule_matches(rule, pkt, true, anchor_end);
+    }
+    return false;
+}
+
+static void report(struct match_ctx *m, uint32_t rule_idx,
+                   const struct ids_rule *rule)
+{
+    size_t i;
+
+    /* Dedupe: a rule with a repeating anchor hits once per occurrence, and
+     * we only want one alert per rule per payload. The found list is short
+     * (IDS_MAX_ALERTS), so a linear scan beats a bitmap. */
+    for (i = 0; i < m->found; i++) {
+        if (m->found_rule[i] == rule_idx) {
+            return;
+        }
+    }
+    if (m->found >= m->max) {
+        return;
+    }
+    m->found_rule[m->found] = rule_idx;
+    m->out[m->found].sid = rule->sid;
+    m->out[m->found].rev = rule->rev;
+    m->out[m->found].severity = rule->severity;
+    m->out[m->found].msg = rule->msg;
+    m->found++;
+}
+
+/** Automaton callback: a content anchor ended at @p end */
+static bool on_anchor(void *user, uint32_t pattern, size_t end)
+{
+    struct match_ctx *m = user;
+    uint32_t rule_idx;
+
+    rule_idx = m->rule_of[pattern];
+    if (rule_idx >= m->rs->rule_count) {
+        return true;
+    }
+    if (verify_rule(&m->rs->rules[rule_idx], m->pkt, end)) {
+        report(m, rule_idx, &m->rs->rules[rule_idx]);
+    }
+    return m->found < m->max;
+}
+
+int ids_ruleset_match(const struct ids_ruleset *rs, const struct ids_packet *pkt,
+                      struct ids_match_hit *out, size_t max)
+{
+    struct ids_match_hit hits[IDS_MAX_ALERTS];
+    uint32_t found_rule[IDS_MAX_ALERTS];
+    struct match_ctx m;
+    bool aborted = false;
+    struct scan_ac_hooks hooks;
+    uint32_t i;
+    size_t limit = (max < IDS_MAX_ALERTS) ? max : IDS_MAX_ALERTS;
+
+    if (rs == NULL || pkt == NULL || out == NULL || max == 0) {
+        return -DPI_EINVAL;
+    }
+    if (!rs->built || pkt->payload == NULL || pkt->len == 0) {
+        return 0;
+    }
+
+    memset(&m, 0, sizeof(m));
+    m.rs = rs;
+    m.pkt = pkt;
+    m.out = hits;
+    m.found_rule = found_rule;
+    m.max = limit;
+
+    /* Rules without a usable anchor (header/dsize only, or only negated
+     * contents) are evaluated directly; there are few of them. */
+    for (i = 0; i < rs->rule_count && m.found < m.max; i++) {
+        const struct ids_rule *rule = &rs->rules[i];
+
+        if (rule->anchor < rule->content_count) {
+            continue;                   /* covered by the passes below */
+        }
+        if (verify_rule(rule, pkt, pkt->len)) {
+            report(&m, i, rule);
+        }
+    }
+
+    hooks.on_match = on_anchor;
+    hooks.on_poll = NULL;
+    hooks.user = &m;
+
+    if (rs->ac_cs != NULL) {
+        m.rule_of = rs->cs_rule;
+        (void)scan_ac_scan(rs->ac_cs, pkt->payload, pkt->len, &hooks, &aborted);
+    }
+    if (rs->ac_ci != NULL && m.found < m.max) {
+        m.rule_of = rs->ci_rule;
+        (void)scan_ac_scan(rs->ac_ci, pkt->payload, pkt->len, &hooks, &aborted);
+    }
+
+    for (i = 0; i < m.found; i++) {
+        out[i] = hits[i];
+    }
+    return (int)m.found;
+}

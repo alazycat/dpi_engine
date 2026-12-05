@@ -21,6 +21,7 @@ DPI Engine 是一个高性能的应用层协议解析引擎，专为网络流量
 | **IP 分片重组** | Per-worker IPv4/IPv6 分片重组（IPv6 遵循 RFC 5722 重叠弃整任务） |
 | **文件还原** | 独立进程重组和还原传输中的文件 |
 | **高性能 IPC** | 基于 DPDK Ring 的零拷贝进程间通信 |
+| **IDS 规则** | 直接加载 Snort 2 / Suricata 规则子集（content + 修饰符 + flow/dsize/五元组头），告警走 JSONL 或 syslog |
 | **事件出口** | JSONL 文件（轮转 + gzip）或 RFC 5424 syslog（unix/UDP/TCP），每 worker 独立通道 |
 
 ### 架构特点

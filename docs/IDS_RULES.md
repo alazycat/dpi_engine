@@ -1,0 +1,159 @@
+# Snort / Suricata 规则支持
+
+## 1. 目标与边界
+
+**目标**：让引擎能直接吃 Snort 2 / Suricata 规则文件，而不是要求用户改写。
+
+**边界（重要，先说清楚）**：这不是一个 IDS。本项目没有 TCP 流重组、
+没有协议解析缓冲（`http_uri`/`tls_sni`/`file_data` 等），也不引入 PCRE。
+因此实现的是**规则格式的子集**，并且：
+
+- 不能支持的选项 → **整条规则跳过**（不是部分生效——半条规则会命中它
+  本来不该命中的流量），跳过数量在加载统计里可查；
+- 没有流重组 → 跨 TCP 段的 content 不会命中。这一点决定了两种消费场景的
+  精度差异，见 §5。
+
+## 2. 支持的子集
+
+### 2.1 规则头
+
+```
+action proto src_addr src_port -> dst_addr dst_port (options)
+```
+
+| 语法 | 支持情况 |
+|------|----------|
+| action | `alert` / `drop` / `reject` / `pass`（全部按 alert 上报；引擎不阻断） |
+| proto | `tcp` / `udp` / `icmp` / `ip` / `any` |
+| 地址 | `any`、`A.B.C.D`、`A.B.C.D/len`、逗号列表、`!` 取反。**不支持** `$VAR`、域名、IPv6 字面量 |
+| 端口 | `any`、`N`、`N:M`、`:M`、`N:`、逗号列表、`!` 取反 |
+| 方向 | `->`、`<>`（`<>` 会尝试反向匹配） |
+
+### 2.2 规则选项
+
+| 选项 | 语义 |
+|------|------|
+| `msg` / `sid` / `rev` / `classtype` / `priority` | 完整支持（classtype 映射到 severity 1–4，`priority` 覆盖） |
+| `content` | 完整支持，含 `\|hex\|` 转义、`!` 取反 |
+| `nocase` / `startswith` / `endswith` | 支持（粘性修饰符，作用于前一个 content） |
+| `offset` / `depth` | 支持（绝对窗口，相对 payload 起点） |
+| `distance` / `within` | 支持（相对上一个 content 的结束位置） |
+| `flow:to_server/from_server` | 支持；`established/stateless/not_established` 接受但不强制（引擎看到的是包，不是 TCP 状态机） |
+| `dsize` | 支持 `N`、`>N`、`<N`、`N<>M` |
+| `reference` / `metadata` / `fast_pattern` / `service` / `target` / `gid` | 接受并忽略（计入 `options_ignored`） |
+
+**导致规则被跳过**（计入 `rules_skipped`）：`pcre`、`uricontent`、所有
+`http_*`、`tls_*`、`file_data`/`filename`/`fileext`/`filemagic`、`base64*`、
+`ja3_*`/`ja4_*`、`dns_query`、`byte_test`/`byte_jump`/`byte_extract`、
+`threshold`/`detection_filter`、`replace`、以及任何未知的选项名。
+
+> 未知选项一律跳过规则，而不是忽略：规则文本表达的是语义，看不懂的语义
+> 静默丢弃比不加载更危险。`options_ignored` 与 `rules_skipped` 两个计数
+> 让这份规则集的**实际覆盖率可测量**。
+
+## 3. 匹配实现
+
+和 Snort/Suricata 同形：**多模式预筛 + 逐条校验**。
+
+1. 规则集装载时，为每条规则选「锚」= 第一个非取反 content（`nocase` 的
+   进大小写无关自动机，其余进敏感自动机；这正是本轮给
+   `scan_ac_build_ex()` 加大小写模式的原因）。
+2. 每个 payload 只跑**两趟** Aho-Corasick（敏感 + 不敏感），得到候选规则。
+3. 每个候选逐条校验：header（proto/端口/地址/方向）→ `flow` → `dsize` →
+   取反 content 必须不出现 → 锚的修饰符 → 其余 content 按顺序（含
+   `distance`/`within`）。
+4. 每条规则对每个 payload 只报一次；重复锚命中在匹配阶段去重。
+
+没有锚的规则（只有 header/dsize 约束，或只有取反 content）不走自动机，
+直接逐条评估——这类规则很少。
+
+## 4. 接线
+
+```
+dpi_flow.c  (direction/五元组已知)         pcap_replay / dpi_main
+        │                                        │
+        └─→ ids_engine_inspect(worker, flow, …)  │ ids_engine_init(cfg)
+                     │                           │
+              ids_ruleset_match()                │
+                     │                           │
+              common/output_sink  ("ids" 通道) ←─┘
+                     │
+              file (JSONL + 轮转 + gzip) 或 syslog (RFC 5424)
+```
+
+| 位置 | 说明 |
+|------|------|
+| `src/rules/ids_rule.{c,h}` | 纯规则解析 + 匹配（无 I/O、无日志，可独立 fuzz） |
+| `src/rules/ids_engine.{c,h}` | 运行时：装载规则、每 worker 去重环、告警 JSON、出口 |
+| `src/dpi/dpi_flow.c` | 在元数据提取旁调用（方向、五元组、payload 都在手边） |
+| `src/apps/dpi_main.c` / `pcap_replay.c` | `[ids]` 配置装载 |
+| `common/output_sink` | 告警出口（与 audit/metadata 同一套后端：file/syslog） |
+
+告警 JSON（每条 `sid` 每个流一次）：
+
+```json
+{"ts":"…","event":"ids_alert","flow_id":1,"sid":9000001,"rev":1,
+ "msg":"ET TEST HTTP GET index","severity":3,"proto":6,
+ "src":"0.0.0.10","src_port":1024,"dst":"9.9.9.10","dst_port":80,
+ "dir":"c2s","app":"HTTP"}
+```
+
+`flow_id` 与 metadata / audit / scan 事件同源，可以直接在收集端 join。
+
+### 4.1 配置
+
+```ini
+[ids]
+enabled = true
+rules_file = /etc/dpi_engine/ids.rules
+backend = file            # file | syslog
+output_dir = /var/log/dpi/ids
+file_prefix = ids_alerts
+rotate_mb = 100
+compress = false
+# syslog_target = udp:127.0.0.1:514
+# syslog_tag = dpi_engine
+# syslog_facility = 16
+```
+
+## 5. 精度：为什么这也给了文件扫描一条路
+
+按包匹配的硬限制是**没有 TCP 流重组**：一个 content 如果被拆到两个段里，
+不会命中（这对文件下载类规则影响很大）。因此有两种消费方式：
+
+| 消费点 | 状态 | 精度 |
+|--------|------|------|
+| 数据面（当前实现） | ✅ | 单段内精确；跨段漏报 |
+| 文件扫描（L1 之后加一个 stage，消费还原后的完整文件） | ⏳ 后续 | 内容完整，无漏报；但规则头只能部分评估（还原事件目前不带五元组） |
+
+文件扫描那条路要先把 5-tuple + 传输方向从 `FILE_START`（IPC 消息里已有
+`struct flow_key`）一路带到 `scan_file_ctx`，再把 `ids_ruleset_match()` 用
+「整文件一次」调用。规则集与匹配器可以直接复用，工作量集中在事件字段。
+
+## 6. 与其它规则引擎的分工
+
+| 引擎 | 作用对象 | 用途 |
+|------|----------|------|
+| nDPI | 流 | 协议识别 |
+| YARA（L1） | 还原文件 | 恶意文件特征 |
+| DLP（L3） | 还原文件 | PII/凭据 |
+| **IDS 规则（本模块）** | 包 payload（数据面） | 网络行为特征（Snort/Suricata 生态） |
+| 沙箱（L4） | 还原文件 | 动态行为 |
+
+## 7. 测试与实测
+
+| 项 | 结果 |
+|----|------|
+| `test_ids_rule`（19 例） | 解析（十六进制 content、修饰符、classtype/priority、`!` 地址/端口取反、未知/不支持选项必须整条跳过、注释与续行）、匹配（大小写敏感 vs nocase、`offset`/`depth`、`distance`/`within` 边界、`startswith`/`endswith`、取反 content、`flow`、`dsize`、`<>` 反向、无 content 规则、每规则每 payload 只报一次、多规则）、装载器（文件、跳过计数、错误路径） |
+| `fuzz_ids_rule` | 输入切成「规则行 + payload」，断言：接受的规则必须可匹配、拒绝的规则不得进目录、命中必须有 sid；6000 输入 0 crash / 0 timeout / 0 failure |
+| 集成 | `[ids]` + `pcap_replay`：3 条流 → sid 9000001 命中 3 次（每流一次）、不应命中的规则 0 次、PCRE 规则被记为 skipped |
+| 全量 | 见提交说明（测试组 52） |
+
+## 8. 后续
+
+1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的
+   完整内容做一次匹配——这是把「跨段漏报」补掉的正确位置。
+2. `$(HOME_NET)` 等变量与 `snort.conf`/`suricata.yaml` 的 `vars` 段解析。
+3. 若规则集规模上到 5 万条：自动机目前按「每规则一个锚」构建，内存约
+   `总锚长 × 36 B`；届时需要锚去重（相同 content 共享）与 `fast_pattern`
+   选择最长锚。

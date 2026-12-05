@@ -40,6 +40,7 @@
 #include "metadata/metadata_handler.h"
 #include "metadata/metadata_output.h"
 #include "common/output_sink.h"
+#include "rules/ids_engine.h"
 #include "audit/audit_output.h"
 
 /* Global state */
@@ -425,6 +426,38 @@ int main(int argc, char **argv)
         }
     }
 
+    /* IDS rules (Snort/Suricata subset) applied to each inspected payload */
+    {
+        struct ids_engine_config ids_cfg;
+        const char *backend_name = config_get_string("ids", "backend", "file");
+
+        memset(&ids_cfg, 0, sizeof(ids_cfg));
+        ids_cfg.rules_file = config_get_string("ids", "rules_file", "");
+        ids_cfg.backend = output_sink_backend_parse(backend_name);
+        ids_cfg.file_prefix = config_get_string("ids", "file_prefix",
+                                                "ids_alerts");
+        ids_cfg.dir = config_get_string("ids", "output_dir", "");
+        ids_cfg.rotate_bytes =
+            (uint64_t)config_get_uint("ids", "rotate_mb", 100) * 1024ULL *
+            1024ULL;
+        ids_cfg.compress = config_get_bool("ids", "compress", false);
+        ids_cfg.compress_min_age_s =
+            config_get_uint("ids", "compress_min_age_s", 300);
+        ids_cfg.syslog_target = config_get_string("ids", "syslog_target", "");
+        ids_cfg.syslog_tag = config_get_string("ids", "syslog_tag", "");
+        ids_cfg.syslog_facility =
+            (int)config_get_uint("ids", "syslog_facility", 16);
+        ids_cfg.num_workers = g_app_config.num_workers;
+
+        if (config_get_bool("ids", "enabled", true) &&
+            ids_cfg.rules_file != NULL && ids_cfg.rules_file[0] != '\0') {
+            ret = ids_engine_init(&ids_cfg);
+            if (ret != DPI_SUCCESS) {
+                LOG_WARN("IDS rules disabled: %s", dpi_strerror(ret));
+            }
+        }
+    }
+
     /* Flow audit trail (independent of the detection outputs) */
     {
         struct audit_config audit_cfg;
@@ -672,6 +705,7 @@ int main(int argc, char **argv)
         audit_output_flush();
         audit_output_cleanup();
     }
+    ids_engine_cleanup();
 
     for (i = 0; i < g_app_config.num_workers; i++) {
         if (worker_ctxs[i].reasm != NULL) {

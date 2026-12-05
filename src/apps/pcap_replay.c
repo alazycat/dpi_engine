@@ -42,6 +42,8 @@
 #include "metadata/metadata_handler.h"
 #include "metadata/metadata_output.h"
 #include "audit/audit_output.h"
+#include "rules/ids_engine.h"
+#include "common/output_sink.h"
 #include "pcap/pcap_reader.h"
 
 /* ============================================================================
@@ -416,6 +418,36 @@ int main(int argc, char **argv)
         }
     }
 
+    {
+        struct ids_engine_config ids_cfg;
+
+        memset(&ids_cfg, 0, sizeof(ids_cfg));
+        ids_cfg.rules_file = config_get_string("ids", "rules_file", "");
+        ids_cfg.backend = output_sink_backend_parse(
+            config_get_string("ids", "backend", "file"));
+        ids_cfg.file_prefix = config_get_string("ids", "file_prefix",
+                                                "ids_alerts");
+        ids_cfg.dir = config_get_string("ids", "output_dir", "");
+        ids_cfg.rotate_bytes =
+            (uint64_t)config_get_uint("ids", "rotate_mb", 100) * 1024ULL *
+            1024ULL;
+        ids_cfg.compress = config_get_bool("ids", "compress", false);
+        ids_cfg.compress_min_age_s =
+            config_get_uint("ids", "compress_min_age_s", 300);
+        ids_cfg.syslog_target = config_get_string("ids", "syslog_target", "");
+        ids_cfg.syslog_tag = config_get_string("ids", "syslog_tag", "");
+        ids_cfg.syslog_facility =
+            (int)config_get_uint("ids", "syslog_facility", 16);
+        ids_cfg.num_workers = 1;
+
+        if (config_get_bool("ids", "enabled", true) &&
+            ids_cfg.rules_file != NULL && ids_cfg.rules_file[0] != '\0') {
+            if (ids_engine_init(&ids_cfg) != DPI_SUCCESS) {
+                LOG_WARN("IDS rules disabled");
+            }
+        }
+    }
+
     memset(&flow_cfg, 0, sizeof(flow_cfg));
     flow_cfg.max_flows_per_shard = REPLAY_FLOWS;
     flow_cfg.hash_size_per_shard = REPLAY_FLOWS * 2;
@@ -565,6 +597,17 @@ int main(int argc, char **argv)
         printf("[replay] audit: %llu flow record(s) written\n",
                (unsigned long long)as.flows_written);
         audit_output_cleanup();
+    }
+
+    if (ids_engine_enabled()) {
+        struct ids_engine_stats is;
+
+        ids_engine_get_stats(&is);
+        printf("[replay] ids: %llu alert(s) from %u rule(s) "
+               "(%u skipped, %llu suppressed)\n",
+               (unsigned long long)is.alerts, is.rules_loaded,
+               is.rules_skipped, (unsigned long long)is.alerts_suppressed);
+        ids_engine_cleanup();
     }
 
     elapsed_ms = now_ms() - started_ms;

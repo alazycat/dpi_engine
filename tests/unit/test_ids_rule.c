@@ -1,0 +1,632 @@
+/* SPDX-License-Identifier: LGPL-3.0
+ * Copyright (C) 2026 DPI Engine Authors
+ *
+ * test_ids_rule.c - Unit tests for the Snort/Suricata rule subset
+ *
+ * The tests pin three things:
+ *   - parsing: header syntax (addresses, ports, direction), content
+ *     decoding (hex escapes), sticky modifiers, and the "skip the whole
+ *     rule" policy for options we cannot honour (a half-applied rule would
+ *     fire on traffic it was never meant to match);
+ *   - matching semantics: case sensitivity, absolute (offset/depth) and
+ *     relative (distance/within) windows, negated contents, flow, ports,
+ *     addresses, dsize, and one alert per rule per payload;
+ *   - the loader: comments, line continuations, and the skip counters.
+ */
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <cmocka.h>
+
+#include "rules/ids_rule.h"
+#include "dpi_errno.h"
+
+/* ============================================================================
+ * Helpers
+ * ============================================================================ */
+
+static struct ids_packet pkt_of(const char *text)
+{
+    struct ids_packet pkt;
+
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.payload = (const uint8_t *)text;
+    pkt.len = strlen(text);
+    pkt.ip_proto = 6;
+    pkt.src_port = 40000;
+    pkt.dst_port = 80;
+    return pkt;
+}
+
+/** Build a rule set from one rule and match @p payload against it */
+static int match_one(const char *rule, struct ids_packet pkt,
+                     struct ids_match_hit *hit)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    int rc;
+
+    assert_non_null(rs);
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs, rule, &stats), DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 1);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    rc = ids_ruleset_match(rs, &pkt, hit, 1);
+    ids_ruleset_free(rs);
+    return rc;
+}
+
+/* ============================================================================
+ * Parsing
+ * ============================================================================ */
+
+static void test_parse_basic_fields(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_match_hit hit;
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(
+        rs, "alert tcp any any -> any any (msg:\"ET TEST Simple\"; "
+            "content:\"GET /evil\"; sid:1000001; rev:3; "
+            "classtype:web-application-attack;)",
+        &stats), DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 1);
+    assert_int_equal(stats.rules_skipped, 0);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_count(rs), 1);
+
+    {
+        struct ids_packet pkt = pkt_of("x GET /evil y");
+
+        assert_int_equal(ids_ruleset_match(rs, &pkt, &hit, 1), 1);
+        assert_int_equal(hit.sid, 1000001);
+        assert_int_equal(hit.rev, 3);
+        assert_string_equal(hit.msg, "ET TEST Simple");
+        assert_int_equal(hit.severity, IDS_SEV_HIGH);   /* classtype */
+    }
+    ids_ruleset_free(rs);
+}
+
+static void test_parse_hex_content_and_nocase(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_match_hit hit;
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(
+        rs, "alert tcp any any -> any any (msg:\"hex\"; "
+            "content:\"|0D 0A|Set-Cookie|3A| pa|73|s\"; nocase; sid:2;)", &stats),
+        DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    {
+        struct ids_packet pkt = pkt_of("HTTP/1.1 200\r\nset-cookie: PASSWORD=x");
+
+        assert_int_equal(ids_ruleset_match(rs, &pkt, &hit, 1), 1);
+    }
+    ids_ruleset_free(rs);
+}
+
+static void test_parse_unsupported_rules_are_skipped(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    const char *const bad[] = {
+        /* PCRE we cannot evaluate */
+        "alert tcp any any -> any any (msg:\"pcre\"; content:\"a\"; "
+        "pcre:\"/evil[0-9]+/\"; sid:10;)",
+        /* Protocol buffer selector we do not implement */
+        "alert tcp any any -> any any (msg:\"uri\"; http_uri; "
+        "content:\"/admin\"; sid:11;)",
+        /* Unknown option: refusing beats guessing */
+        "alert tcp any any -> any any (msg:\"unk\"; content:\"a\"; "
+        "some_new_option:1; sid:12;)",
+        /* Modifier without a content */
+        "alert tcp any any -> any any (msg:\"sticky\"; nocase; "
+        "content:\"a\"; sid:13;)",
+        /* Missing sid: nothing to report */
+        "alert tcp any any -> any any (msg:\"nosid\"; content:\"a\";)",
+        /* Header we cannot parse (hostname, not a CIDR) */
+        "alert tcp example.test any -> any any (msg:\"dns\"; "
+        "content:\"a\"; sid:14;)",
+    };
+    size_t i;
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        assert_int_equal(ids_ruleset_add(rs, bad[i], &stats), DPI_SUCCESS);
+    }
+    assert_int_equal(stats.rules_loaded, 0);
+    assert_int_equal(stats.rules_skipped, (uint32_t)(sizeof(bad) / sizeof(bad[0])));
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_count(rs), 0);
+
+    ids_ruleset_free(rs);
+}
+
+static void test_parse_ignorable_options_counted(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(
+        rs, "alert tcp any any -> any any (msg:\"m\"; "
+            "reference:url,example.test/x; metadata:created_at 2026_01_01; "
+            "content:\"x\"; sid:20; rev:1; fast_pattern;)", &stats),
+        DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 1);
+    assert_true(stats.options_ignored >= 3);
+    ids_ruleset_free(rs);
+}
+
+static void test_parse_comments_and_blank(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs, "# a comment", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "   ", &stats), DPI_SUCCESS);
+    assert_int_equal(stats.comments, 3);
+    assert_int_equal(stats.rules_loaded, 0);
+    ids_ruleset_free(rs);
+}
+
+/* ============================================================================
+ * Header matching
+ * ============================================================================ */
+
+static void test_header_ports_and_proto(void **state)
+{
+    struct ids_match_hit hit;
+    struct ids_packet pkt;
+
+    (void)state;
+
+    pkt = pkt_of("payload-x");
+    pkt.dst_port = 8080;
+    assert_int_equal(match_one("alert tcp any any -> any 8080 "
+                               "(msg:\"p\"; content:\"payload-x\"; sid:30;)",
+                               pkt, &hit), 1);
+    pkt.dst_port = 80;
+    assert_int_equal(match_one("alert tcp any any -> any 8080 "
+                               "(msg:\"p\"; content:\"payload-x\"; sid:30;)",
+                               pkt, &hit), 0);
+    /* UDP rule against a TCP packet */
+    assert_int_equal(match_one("alert udp any any -> any any "
+                               "(msg:\"u\"; content:\"payload-x\"; sid:31;)",
+                               pkt, &hit), 0);
+    /* Port range and negation */
+    assert_int_equal(match_one("alert tcp any any -> any 8000:9000 "
+                               "(msg:\"r\"; content:\"payload-x\"; sid:32;)",
+                               pkt_of("payload-x"), &hit), 0);
+    {
+        struct ids_packet p2 = pkt_of("payload-x");
+
+        p2.dst_port = 8081;
+        assert_int_equal(match_one("alert tcp any any -> any 8000:9000 "
+                                   "(msg:\"r\"; content:\"payload-x\"; sid:33;)",
+                                   p2, &hit), 1);
+        assert_int_equal(match_one("alert tcp any any -> any !8080 "
+                                   "(msg:\"n\"; content:\"payload-x\"; sid:34;)",
+                                   p2, &hit), 1);
+        p2.dst_port = 8080;
+        assert_int_equal(match_one("alert tcp any any -> any !8080 "
+                                   "(msg:\"n\"; content:\"payload-x\"; sid:34;)",
+                                   p2, &hit), 0);
+    }
+}
+
+static void test_header_addresses(void **state)
+{
+    struct ids_match_hit hit;
+    struct ids_packet pkt = pkt_of("needle-in-here");
+
+    (void)state;
+
+    pkt.src_ip = 0x0A000001u;       /* 10.0.0.1 */
+    pkt.dst_ip = 0xC0A80105u;       /* 192.168.1.5 */
+
+    assert_int_equal(match_one("alert tcp 10.0.0.0/8 any -> 192.168.0.0/16 any "
+                               "(msg:\"a\"; content:\"needle\"; sid:40;)",
+                               pkt, &hit), 1);
+    assert_int_equal(match_one("alert tcp 172.16.0.0/12 any -> any any "
+                               "(msg:\"a\"; content:\"needle\"; sid:41;)",
+                               pkt, &hit), 0);
+    assert_int_equal(match_one("alert tcp !172.16.0.0/12 any -> any any "
+                               "(msg:\"a\"; content:\"needle\"; sid:42;)",
+                               pkt, &hit), 1);
+    /* Unknown addresses: address constraints are not evaluated */
+    pkt.src_ip = 0;
+    pkt.dst_ip = 0;
+    assert_int_equal(match_one("alert tcp 172.16.0.0/12 any -> any any "
+                               "(msg:\"a\"; content:\"needle\"; sid:43;)",
+                               pkt, &hit), 1);
+}
+
+static void test_flow_and_direction(void **state)
+{
+    struct ids_match_hit hit;
+    struct ids_packet pkt = pkt_of("flow-needle");
+
+    (void)state;
+
+    pkt.direction_known = true;
+    pkt.to_server = true;
+
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"f\"; content:\"flow-needle\"; "
+                               "flow:to_server,established; sid:50;)",
+                               pkt, &hit), 1);
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"f\"; content:\"flow-needle\"; "
+                               "flow:from_server,established; sid:51;)",
+                               pkt, &hit), 0);
+
+    /* "<>" also matches the reversed orientation (server -> client rule
+     * evaluated against a client -> server packet) */
+    assert_int_equal(match_one("alert tcp any 80 -> any any "
+                               "(msg:\"r\"; content:\"flow-needle\"; sid:52;)",
+                               pkt, &hit), 0);
+    assert_int_equal(match_one("alert tcp any 80 <> any any "
+                               "(msg:\"r\"; content:\"flow-needle\"; sid:53;)",
+                               pkt, &hit), 1);
+}
+
+static void test_dsize(void **state)
+{
+    struct ids_match_hit hit;
+    struct ids_packet pkt = pkt_of("0123456789");
+
+    (void)state;
+
+    assert_int_equal(match_one("alert ip any any -> any any "
+                               "(msg:\"d\"; content:\"45\"; dsize:10; sid:60;)",
+                               pkt, &hit), 1);
+    assert_int_equal(match_one("alert ip any any -> any any "
+                               "(msg:\"d\"; content:\"45\"; dsize:>10; sid:61;)",
+                               pkt, &hit), 0);
+    assert_int_equal(match_one("alert ip any any -> any any "
+                               "(msg:\"d\"; content:\"45\"; dsize:4<>9; sid:62;)",
+                               pkt, &hit), 0);
+}
+
+/* ============================================================================
+ * Content semantics
+ * ============================================================================ */
+
+static void test_case_sensitivity(void **state)
+{
+    struct ids_match_hit hit;
+    struct ids_packet pkt = pkt_of("GET /EVIL/path");
+
+    (void)state;
+
+    /* Without nocase the match is case-sensitive */
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"c\"; content:\"/evil\"; sid:70;)",
+                               pkt, &hit), 0);
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"c\"; content:\"/evil\"; nocase; sid:71;)",
+                               pkt, &hit), 1);
+    /* And the anchor automaton must respect it both ways */
+    pkt = pkt_of("get /evil/path");
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"c\"; content:\"GET \"; sid:72;)",
+                               pkt, &hit), 0);
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"c\"; content:\"GET \"; nocase; sid:73;)",
+                               pkt, &hit), 1);
+}
+
+static void test_offset_depth(void **state)
+{
+    struct ids_match_hit hit;
+    struct ids_packet pkt = pkt_of("HEADERS....PAYLOADMARKER");
+
+    (void)state;
+
+    /* The pattern is at offset 11 */
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"o\"; content:\"PAYLOADMARKER\"; "
+                               "offset:11; depth:13; sid:80;)", pkt, &hit), 1);
+    /* Same pattern, window too early */
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"o\"; content:\"PAYLOADMARKER\"; "
+                               "offset:0; depth:10; sid:81;)", pkt, &hit), 0);
+    /* startswith anchors at position 0 */
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"s\"; content:\"HEAD\"; startswith; sid:82;)",
+                               pkt, &hit), 1);
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"s\"; content:\"PAYLOAD\"; startswith; sid:83;)",
+                               pkt, &hit), 0);
+    /* endswith anchors at the end of the payload */
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"e\"; content:\"MARKER\"; endswith; sid:84;)",
+                               pkt, &hit), 1);
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"e\"; content:\"HEAD\"; endswith; sid:85;)",
+                               pkt, &hit), 0);
+}
+
+static void test_sequential_contents(void **state)
+{
+    struct ids_match_hit hit;
+    struct ids_packet pkt = pkt_of("aa11bb22cc");
+
+    (void)state;
+
+    /* Ordered: "bb" must follow "aa" */
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"q\"; content:\"aa\"; content:\"bb\"; sid:90;)",
+                               pkt, &hit), 1);
+    /* Out of order in the payload */
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"q\"; content:\"bb\"; content:\"aa\"; sid:91;)",
+                               pkt, &hit), 0);
+    /* within: "cc" must be at most 6 bytes after "aa" ends (aa11bb22cc -> 8) */
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"w\"; content:\"aa\"; content:\"cc\"; "
+                               "within:8; sid:92;)", pkt, &hit), 1);
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"w\"; content:\"aa\"; content:\"cc\"; "
+                               "within:4; sid:93;)", pkt, &hit), 0);
+    /* distance counts from the end of the previous match: "aa" ends at 2
+     * and "cc" starts at 8, so exactly 6 bytes of distance fit. */
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"d\"; content:\"aa\"; content:\"cc\"; "
+                               "distance:7; sid:94;)", pkt, &hit), 0);
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"d\"; content:\"aa\"; content:\"cc\"; "
+                               "distance:6; sid:95;)", pkt, &hit), 1);
+}
+
+static void test_negated_content(void **state)
+{
+    struct ids_match_hit hit;
+    struct ids_packet pkt = pkt_of("cmd=run&safe=1");
+
+    (void)state;
+
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"n\"; content:\"cmd=\"; "
+                               "content:!\"blocked\"; sid:100;)", pkt, &hit), 1);
+    pkt = pkt_of("cmd=run&blocked=1");
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"n\"; content:\"cmd=\"; "
+                               "content:!\"blocked\"; sid:101;)", pkt, &hit), 0);
+}
+
+static void test_one_alert_per_rule_per_payload(void **state)
+{
+    struct ids_match_hit hits[IDS_MAX_ALERTS];
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_packet pkt = pkt_of("evil evil evil");
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs, "alert tcp any any -> any any "
+                                         "(msg:\"dup\"; content:\"evil\"; "
+                                         "sid:110;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 1);
+    ids_ruleset_free(rs);
+}
+
+static void test_multiple_rules_and_order(void **state)
+{
+    struct ids_match_hit hits[IDS_MAX_ALERTS];
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_packet pkt = pkt_of("alpha beta");
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs, "alert tcp any any -> any any "
+                                         "(msg:\"a\"; content:\"alpha\"; "
+                                         "sid:120;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert tcp any any -> any any "
+                                         "(msg:\"b\"; content:\"beta\"; "
+                                         "sid:121;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert tcp any any -> any any "
+                                         "(msg:\"c\"; content:\"gamma\"; "
+                                         "sid:122;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 2);
+    /* An alert is reported once per rule; the two hits are the two rules */
+    assert_true((hits[0].sid == 120 && hits[1].sid == 121) ||
+                (hits[0].sid == 121 && hits[1].sid == 120));
+
+    /* max limits the report (matches are still counted... here capped) */
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, 1), 1);
+    ids_ruleset_free(rs);
+}
+
+static void test_rules_without_content(void **state)
+{
+    struct ids_match_hit hit;
+    struct ids_packet pkt = pkt_of("anything");
+
+    (void)state;
+
+    /* Header-only rule: evaluated without an anchor */
+    assert_int_equal(match_one("alert tcp any any -> any 80 "
+                               "(msg:\"h\"; sid:130;)", pkt, &hit), 1);
+    pkt.dst_port = 443;
+    assert_int_equal(match_one("alert tcp any any -> any 80 "
+                               "(msg:\"h\"; sid:131;)", pkt, &hit), 0);
+}
+
+/* ============================================================================
+ * Loader
+ * ============================================================================ */
+
+static void test_load_file(void **state)
+{
+    char path[256];
+    char dir[192];
+    FILE *fp;
+    struct ids_ruleset *rs;
+    struct ids_load_stats stats;
+    struct ids_match_hit hit;
+    struct ids_packet pkt = pkt_of("GET /evil.php HTTP/1.1");
+
+    (void)state;
+
+    snprintf(dir, sizeof(dir), "/tmp/test_ids_rule_%ld", (long)getpid());
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        fail_msg("cannot create %s", dir);
+    }
+    snprintf(path, sizeof(path), "%s/rules.rules", dir);
+
+    fp = fopen(path, "w");
+    assert_non_null(fp);
+    fprintf(fp, "# comment line\n");
+    fprintf(fp, "\n");
+    fprintf(fp, "alert tcp any any -> any any (msg:\"file\"; "
+                "content:\"/evil.php\"; sid:200; rev:2;)\n");
+    /* One rule split across two lines with a trailing backslash */
+    fprintf(fp, "alert tcp any any -> any any (msg:\"split\"; \\\n");
+    fprintf(fp, "content:\"HTTP/1.1\"; sid:201;)\n");
+    /* Unsupported rule must be counted, not fatal */
+    fprintf(fp, "alert tcp any any -> any any (msg:\"pcre\"; "
+                "pcre:\"/x/\"; sid:202;)\n");
+    fclose(fp);
+
+    memset(&stats, 0, sizeof(stats));
+    rs = ids_ruleset_load(path, &stats);
+    assert_non_null(rs);
+    assert_int_equal(stats.rules_loaded, 2);
+    assert_int_equal(stats.rules_skipped, 1);
+    assert_int_equal(stats.comments, 2);
+    assert_int_equal(ids_ruleset_count(rs), 2);
+    assert_int_equal(ids_ruleset_match(rs, &pkt, &hit, 1), 1);
+    ids_ruleset_free(rs);
+
+    /* Unreadable path: NULL, not a crash */
+    assert_null(ids_ruleset_load("/tmp/definitely-not-a-rule-file", NULL));
+    assert_null(ids_ruleset_load(NULL, NULL));
+
+    {
+        char cmd[320];
+
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+        if (system(cmd) != 0) {
+            /* best effort */
+        }
+    }
+}
+
+static void test_api_guards(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_match_hit hit;
+    struct ids_packet pkt = pkt_of("x");
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(NULL, "alert ip any any -> any any "
+                                          "(msg:\"x\"; content:\"x\"; sid:1;)",
+                                     &stats), -DPI_EINVAL);
+    assert_int_equal(ids_ruleset_add(rs, NULL, &stats), -DPI_EINVAL);
+    assert_int_equal(ids_ruleset_match(NULL, &pkt, &hit, 1), -DPI_EINVAL);
+    assert_int_equal(ids_ruleset_match(rs, NULL, &hit, 1), -DPI_EINVAL);
+    assert_int_equal(ids_ruleset_match(rs, &pkt, NULL, 1), -DPI_EINVAL);
+    assert_int_equal(ids_ruleset_match(rs, &pkt, &hit, 0), -DPI_EINVAL);
+    /* Empty payload / unbuilt set: no matches, no crash */
+    assert_int_equal(ids_ruleset_match(rs, &pkt, &hit, 1), 0);
+    assert_int_equal(ids_ruleset_count(NULL), 0);
+    ids_ruleset_free(NULL);
+    ids_ruleset_free(rs);
+}
+
+static void test_content_limit(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    char rule[2048];
+    size_t off = 0;
+    int i;
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    off += (size_t)snprintf(rule + off, sizeof(rule) - off,
+                            "alert tcp any any -> any any (msg:\"many\"; ");
+    for (i = 0; i < IDS_MAX_CONTENTS + 1; i++) {
+        off += (size_t)snprintf(rule + off, sizeof(rule) - off,
+                                "content:\"c%d\"; ", i);
+    }
+    snprintf(rule + off, sizeof(rule) - off, "sid:300;)");
+    assert_int_equal(ids_ruleset_add(rs, rule, &stats), DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 0);    /* one content too many */
+    assert_int_equal(stats.rules_skipped, 1);
+    ids_ruleset_free(rs);
+}
+
+/* ============================================================================
+ * Test Group
+ * ============================================================================ */
+
+int main(void)
+{
+    const struct CMUnitTest tests[] = {
+        /* parsing */
+        cmocka_unit_test(test_parse_basic_fields),
+        cmocka_unit_test(test_parse_hex_content_and_nocase),
+        cmocka_unit_test(test_parse_unsupported_rules_are_skipped),
+        cmocka_unit_test(test_parse_ignorable_options_counted),
+        cmocka_unit_test(test_parse_comments_and_blank),
+        /* header */
+        cmocka_unit_test(test_header_ports_and_proto),
+        cmocka_unit_test(test_header_addresses),
+        cmocka_unit_test(test_flow_and_direction),
+        cmocka_unit_test(test_dsize),
+        /* content */
+        cmocka_unit_test(test_case_sensitivity),
+        cmocka_unit_test(test_offset_depth),
+        cmocka_unit_test(test_sequential_contents),
+        cmocka_unit_test(test_negated_content),
+        cmocka_unit_test(test_one_alert_per_rule_per_payload),
+        cmocka_unit_test(test_multiple_rules_and_order),
+        cmocka_unit_test(test_rules_without_content),
+        /* loader and limits */
+        cmocka_unit_test(test_load_file),
+        cmocka_unit_test(test_api_guards),
+        cmocka_unit_test(test_content_limit),
+    };
+
+    return cmocka_run_group_tests(tests, NULL, NULL);
+}

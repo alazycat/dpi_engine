@@ -53,12 +53,14 @@ struct scan_ac {
     uint32_t node_count;
     uint32_t edge_count;
     uint32_t count;                 /**< patterns */
+    bool ignore_case;               /**< fold A-Z at build and scan time */
 };
 
 static uint8_t fold(uint8_t c)
 {
     return (c >= 'A' && c <= 'Z') ? (uint8_t)(c - 'A' + 'a') : c;
 }
+
 
 /** Transition by symbol; AC_NO_NODE when the node has no such edge */
 static uint32_t ac_child(const struct scan_ac *ac, uint32_t node, uint16_t sym)
@@ -134,7 +136,8 @@ static uint32_t ac_add_child(struct scan_ac *ac, uint32_t parent, uint16_t sym)
     return node;
 }
 
-struct scan_ac *scan_ac_build(const char *const *patterns, size_t count)
+struct scan_ac *scan_ac_build_ex(const char *const *patterns,
+                                 size_t count, bool ignore_case)
 {
     struct scan_ac *ac = NULL;
     uint16_t rank[256];
@@ -164,7 +167,9 @@ struct scan_ac *scan_ac_build(const char *const *patterns, size_t count)
         }
         total += len;
         for (k = 0; k < len; k++) {
-            used[fold((uint8_t)patterns[i][k])] = true;
+            uint8_t c = (uint8_t)patterns[i][k];
+
+            used[ignore_case ? fold(c) : c] = true;
         }
     }
     if (total == 0 || total >= SCAN_AC_MAX_PATTERN_BYTES) {
@@ -182,11 +187,12 @@ struct scan_ac *scan_ac_build(const char *const *patterns, size_t count)
         return NULL;
     }
     ac->count = (uint32_t)count;
+    ac->ignore_case = ignore_case;
     ac->other = next_rank;      /* next_rank <= 256, uint16_t holds it */
 
     /* map: byte -> symbol; bytes not in any pattern land on "other" */
     for (b = 0; b < 256; b++) {
-        uint8_t f = fold((uint8_t)b);
+        uint8_t f = ignore_case ? fold((uint8_t)b) : (uint8_t)b;
 
         ac->map[b] = used[f] ? rank[f] : ac->other;
     }
@@ -301,6 +307,11 @@ fail:
     free(queue);
     scan_ac_free(ac);
     return NULL;
+}
+
+struct scan_ac *scan_ac_build(const char *const *patterns, size_t count)
+{
+    return scan_ac_build_ex(patterns, count, true);
 }
 
 void scan_ac_free(struct scan_ac *ac)

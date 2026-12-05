@@ -26,6 +26,7 @@
 #include "common/utils.h"
 #include "metadata/metadata_handler.h"
 #include "metadata/metadata_output.h"
+#include "rules/ids_engine.h"
 
 /* ============================================================================
  * Flow Table Creation and Destruction
@@ -266,6 +267,51 @@ static bool redis_heuristic_match(uint16_t src_port, uint16_t dst_port,
     }
 }
 
+/* IPv4 address in host byte order; 0 for "unknown" (IPv6 is not covered
+ * by the current rule set, which only parses IPv4 CIDRs). */
+static uint32_t flow_key_v4(const struct dpi_ip_addr *addr)
+{
+    uint32_t v4;
+
+    if (addr->family != DPI_IP_FAMILY_IPV4) {
+        return 0;
+    }
+    memcpy(&v4, &addr->v4, sizeof(v4));
+    return ntohl(v4);
+}
+
+/* IDS rules inspect the same L4 payload the metadata stage sees: the flow
+ * key and direction are already known here, so the rules' header (proto,
+ * ports, addresses, flow:to_server) can be evaluated for real. */
+static void flow_entry_inspect_ids(struct dpi_flow_entry *entry,
+                                    const uint8_t *payload,
+                                    uint32_t payload_len,
+                                    uint32_t worker_id,
+                                    const struct flow_key *key,
+                                    bool is_from_client,
+                                    dpi_engine_ctx_t *dpi_ctx)
+{
+    char app_name[64];
+
+    if (!ids_engine_enabled() || payload == NULL || payload_len == 0) {
+        return;
+    }
+    app_name[0] = '\0';
+    if (dpi_ctx != NULL && entry->protocol_detected) {
+        const char *name = dpi_get_protocol_name(dpi_ctx, entry->protocol_id);
+
+        if (name != NULL) {
+            dpi_strlcpy(app_name, name, sizeof(app_name));
+        }
+    }
+    (void)ids_engine_inspect(worker_id, entry->flow_id,
+                             flow_key_v4(&key->src_ip),
+                             flow_key_v4(&key->dst_ip),
+                             ntohs(key->src_port), ntohs(key->dst_port),
+                             key->protocol, is_from_client, app_name,
+                             payload, payload_len);
+}
+
 /* Phase-1 minimal metadata wiring: incremental handler state is fed per
  * packet, final metadata is extracted once and logged. Structured output
  * channels come in phase 3. */
@@ -500,6 +546,12 @@ int flow_table_process_packet_ex(flow_table_t *table,
                                                 is_from_initiator);
             }
 
+            if (entry->protocol_detected) {
+                flow_entry_inspect_ids(entry, l4_payload, l4_len, shard_id,
+                                       &key, is_from_initiator,
+                                       table->dpi_ctx);
+            }
+
             /* One assembled datagram counts as one packet carrying the
              * full datagram length (no L2 overhead; design 4.4) */
             if (is_from_initiator) {
@@ -584,6 +636,17 @@ int flow_table_process_packet_ex(flow_table_t *table,
         !entry->meta_complete) {
         flow_entry_extract_metadata(entry, mbuf, shard_id, &key,
                                      is_from_initiator);
+    }
+
+    if (entry->protocol_detected) {
+        struct dpi_pkt_info info;
+
+        if (dpi_mbuf_parse(mbuf, &info) == DPI_SUCCESS &&
+            info.payload != NULL && info.payload_len > 0) {
+            flow_entry_inspect_ids(entry, info.payload, info.payload_len,
+                                   shard_id, &key, is_from_initiator,
+                                   table->dpi_ctx);
+        }
     }
 
     /* Update statistics */

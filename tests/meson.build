@@ -37,6 +37,8 @@ simple_test_sources = [
   'unit/test_parser.c',
   'unit/test_ftp_parser.c',
   'unit/test_tls_cert.c',
+  'unit/test_ids_rule.c',
+  'unit/test_ids_engine.c',
 ]
 
 # Unit test sources that use DPDK (avoid UNIT_TESTING macro conflict)

@@ -69,6 +69,18 @@ struct scan_ac_hooks {
  */
 struct scan_ac *scan_ac_build(const char *const *patterns, size_t count);
 
+/**
+ * @brief Build an automaton with explicit case handling
+ *
+ * The DLP stage wants ASCII case-insensitive matching (its previous
+ * behaviour); IDS rules are case-sensitive unless the rule says
+ * `nocase`, so both live in one engine.
+ *
+ * @param ignore_case Fold A-Z when building and scanning
+ */
+struct scan_ac *scan_ac_build_ex(const char *const *patterns, size_t count,
+                                 bool ignore_case);
+
 /** @brief Release an automaton (NULL is a no-op) */
 void scan_ac_free(struct scan_ac *ac);
 

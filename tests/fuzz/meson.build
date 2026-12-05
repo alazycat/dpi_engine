@@ -15,6 +15,7 @@ fuzz_targets = {
   'fuzz_scan_dlp': 'fuzz_scan_dlp.c',
   'fuzz_scan_ac': 'fuzz_scan_ac.c',
   'fuzz_tls_cert': 'fuzz_tls_cert.c',
+  'fuzz_ids_rule': 'fuzz_ids_rule.c',
   'fuzz_meta': 'fuzz_meta.c',
   'fuzz_file_magic': 'fuzz_file_magic.c',
 }
