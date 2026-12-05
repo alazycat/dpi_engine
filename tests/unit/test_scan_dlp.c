@@ -389,6 +389,44 @@ static void test_jwt(void **state)
     assert_int_equal(result.dlp_hits, 0);
 }
 
+/* The 'J' prefilter must not skip a candidate that starts one byte after
+ * another 'e', and must not accept a lowercase 'j' header. */
+static void test_jwt_prefilter_edges(void **state)
+{
+    static const char jwt[] =
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+        "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    struct scan_dlp_config cfg;
+    struct scan_file_result result;
+    char buf[512];
+
+    (void)state;
+
+    base_config(&cfg);
+    assert_int_equal(scan_dlp_init(&cfg), DPI_SUCCESS);
+
+    /* Candidate starts at offset 1: memchr('J') must find it */
+    snprintf(buf, sizeof(buf), "e%s", jwt);
+    run_text(buf, &result);
+    assert_int_equal(result.dlp_hits, 1);
+
+    /* Two tokens back to back, with junk between */
+    snprintf(buf, sizeof(buf), "%s zzz %s", jwt, jwt);
+    run_text(buf, &result);
+    assert_int_equal(result.dlp_hits, 2);
+
+    /* Lowercase header is not a JWT ("eyj" != "eyJ") */
+    snprintf(buf, sizeof(buf), "%s", jwt);
+    buf[2] = 'j';
+    run_text(buf, &result);
+    assert_int_equal(result.dlp_hits, 0);
+
+    /* Truncated token at the very end of the buffer */
+    snprintf(buf, sizeof(buf), "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIx");
+    run_text(buf, &result);
+    assert_int_equal(result.dlp_hits, 0);
+}
+
 static void test_private_key_pem(void **state)
 {
     struct scan_dlp_config cfg;
@@ -749,6 +787,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_aws_key, setup, teardown),
         cmocka_unit_test_setup_teardown(test_gcp_service_account, setup, teardown),
         cmocka_unit_test_setup_teardown(test_jwt, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_jwt_prefilter_edges, setup, teardown),
         cmocka_unit_test_setup_teardown(test_private_key_pem, setup, teardown),
         cmocka_unit_test_setup_teardown(test_password_literal, setup, teardown),
         cmocka_unit_test_setup_teardown(test_keywords_case_insensitive, setup, teardown),

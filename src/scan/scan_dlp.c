@@ -635,18 +635,45 @@ static void dlp_shape_pass(const uint8_t *buf, size_t len,
     }
 }
 
+/**
+ * JWT: three base64url segments whose header starts with "eyJ".
+ *
+ * A candidate start i must satisfy i < len - 16 (the old loop compared
+ * three bytes per position up to there) and needs buf[i+2] == 'J'.
+ * Prefiltering on 'J' instead of 'e' or "ey" is what makes this cheap:
+ * prose is ~12% 'e' (so memchr('e') finds a candidate every few bytes and
+ * costs the same as the byte loop) but uppercase 'J' is rare enough that
+ * memchr() usually walks the buffer once with a single comparison, and
+ * the two remaining bytes are then plain compares instead of a libc
+ * memcmp per position.
+ */
 static size_t scan_jwt(const uint8_t *buf, size_t len, uint32_t limit)
 {
     size_t hits = 0;
     size_t i = 0;
+    size_t end;
 
-    while (i + 16 < len && hits < limit) {
+    if (len <= 16) {
+        return 0;
+    }
+    end = len - 16;
+
+    while (i < end && hits < limit) {
         size_t seg1, seg2, seg3;
+        const uint8_t *j_at = memchr(buf + i + 2, 'J', (end + 2) - (i + 2));
+        size_t start;
 
-        if (memcmp(buf + i, "eyJ", 3) != 0) {
-            i++;
+        if (j_at == NULL) {
+            break;
+        }
+        start = (size_t)(j_at - buf) - 2;
+        if (buf[start] != 'e' || buf[start + 1] != 'y') {
+            /* Next candidate is one byte on; its 'J' is the next byte we
+             * have not looked at yet, so nothing is skipped. */
+            i = start + 1;
             continue;
         }
+        i = start;
 
         seg1 = i + 3;
         while (seg1 < len && is_base64url(buf[seg1])) {

@@ -43,6 +43,7 @@ dpdk_test_sources = [
   'unit/test_dpi_flow.c',
   'unit/test_dpdk_mbuf.c',
   'unit/test_dpdk_reasm.c',
+  'unit/test_dpdk_port.c',
   'unit/test_meta_http.c',
   'unit/test_meta_tls.c',
   'unit/test_meta_dns.c',
