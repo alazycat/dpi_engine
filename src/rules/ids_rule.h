@@ -103,9 +103,13 @@ enum ids_buffer {
     IDS_BUF_HTTP_HEADER_NAMES, /**< Header names, each followed by CRLF */
     IDS_BUF_HTTP_ACCEPT,    /**< Accept header value */
     IDS_BUF_HTTP_ACCEPT_LANG, /**< Accept-Language value */
+    IDS_BUF_HTTP_ACCEPT_ENC, /**< Accept-Encoding value */
     IDS_BUF_HTTP_REFERER,   /**< Referer value */
     IDS_BUF_HTTP_CONNECTION, /**< Connection value */
     IDS_BUF_HTTP_CONTENT_LEN, /**< Content-Length value (text) */
+    IDS_BUF_HTTP_REQUEST_BODY,  /**< Decoded request body */
+    IDS_BUF_HTTP_RESPONSE_BODY, /**< Decoded response body */
+    IDS_BUF_FILE_DATA,      /**< file.data alias of the message body */
     IDS_BUF_DNS_QUERY,      /**< DNS QNAME, dots as separators (dns.query) */
     IDS_BUF_TLS_SNI,        /**< ClientHello server name (tls_sni) */
     IDS_BUF_TLS_CERT_SUBJECT, /**< Leaf certificate subject */

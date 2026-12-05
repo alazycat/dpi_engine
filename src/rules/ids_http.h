@@ -49,6 +49,15 @@ extern const struct ids_app_provider ids_http_provider;
 #define IDS_HTTP_METHOD_MAX     16
 #define IDS_HTTP_VALUE_MAX      512
 #define IDS_HTTP_NAMES_MAX      2048     /**< Header-name list buffer */
+/**
+ * Body bytes kept for rule matching (`http.request_body`,
+ * `http.response_body`, `file.data`).
+ *
+ * Bounded on purpose: the buffer lives in the per-slot state, so its size is
+ * paid per stream slot and direction. A body longer than this is matched up
+ * to the limit and the truncation is reported, never silent.
+ */
+#define IDS_HTTP_BODY_MAX       4096
 
 /** One parsed message, valid only during the callback */
 struct ids_http_msg {
@@ -69,6 +78,8 @@ struct ids_http_msg {
     size_t accept_len;
     const uint8_t *accept_lang;     /**< Accept-Language header value */
     size_t accept_lang_len;
+    const uint8_t *accept_enc;      /**< Accept-Encoding header value */
+    size_t accept_enc_len;
     const uint8_t *referer;         /**< Referer header value */
     size_t referer_len;
     const uint8_t *connection;      /**< Connection header value */
@@ -82,18 +93,49 @@ struct ids_http_msg {
     size_t header_names_len;
     const uint8_t *header;          /**< Whole header block, CRLF separated */
     size_t header_len;
+    const uint8_t *body;            /**< Decoded body (chunking removed) */
+    size_t body_len;
+    bool body_truncated;            /**< The body did not fit the buffer */
 };
 
 /** Per-direction parser state (zeroed before the first feed) */
+/** Where the parser is: header, body, or dropping a body it cannot keep */
+enum ids_http_phase {
+    IDS_HTTP_HDR = 0,
+    IDS_HTTP_BODY,
+    IDS_HTTP_SKIP,
+};
+
+/** Chunked-transfer decoding state */
+enum ids_http_chunk {
+    IDS_CHUNK_SIZE = 0,     /**< Reading the hex size */
+    IDS_CHUNK_SIZE_CRLF,    /**< The CRLF that follows the size */
+    IDS_CHUNK_DATA,         /**< Copying chunk bytes */
+    IDS_CHUNK_CRLF,         /**< The CRLF that follows the data */
+    IDS_CHUNK_TRAILER,      /**< Waiting for the blank line */
+};
+
 struct ids_http_stream {
     uint8_t hdr[IDS_HTTP_HEADER_MAX];
     uint8_t names[IDS_HTTP_NAMES_MAX];  /**< Scratch for the names buffer */
     uint32_t len;
-    /* Bytes still to skip before the next message can start (body) */
+    /* Bytes still to skip before the next message can start */
     uint64_t skip;
     bool in_message;
     uint64_t messages;
     uint64_t truncated;
+
+    /* Message body retention */
+    struct ids_http_msg pending;        /**< Message the body belongs to */
+    uint8_t body[IDS_HTTP_BODY_MAX];
+    uint32_t body_len;
+    uint32_t body_left;                 /**< Content-Length bytes still due */
+    uint32_t chunk_left;                /**< Bytes left in the current chunk */
+    uint8_t phase;                      /**< enum ids_http_phase */
+    uint8_t chunk_state;                /**< enum ids_http_chunk */
+    bool pending_chunked;
+    bool body_overflow;                 /**< Body did not fit: reported once */
+    uint64_t bodies;                    /**< Bodies offered to the matcher */
 };
 
 /**

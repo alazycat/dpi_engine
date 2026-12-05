@@ -147,8 +147,9 @@ static void test_parse_unsupported_rules_are_skipped(void **state)
         /* Rewrite action: IPS-only, out of scope for a bypass sensor */
         "alert tcp any any -> any any (msg:\"replace\"; content:\"a\"; "
         "replace:\"a\",\"b\"; sid:10;)",
-        /* Protocol buffer we do not implement (bodies are not kept) */
-        "alert tcp any any -> any any (msg:\"body\"; http_client_body; "
+        /* Bodies are kept *decoded*; a rule asking for the raw body cannot
+         * be answered, so it is refused instead of matching the wrong bytes */
+        "alert tcp any any -> any any (msg:\"rawbody\"; http_raw_body; "
         "content:\"/admin\"; sid:11;)",
         /* Unknown option: refusing beats guessing */
         "alert tcp any any -> any any (msg:\"unk\"; content:\"a\"; "
@@ -1323,6 +1324,68 @@ static void test_http_header_buffers(void **state)
     ids_ruleset_free(rs);
 }
 
+/* Body buffers: the message body is offered under three names (request,
+ * response, file.data) and each rule only sees the one it named. */
+static void test_body_buffers(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_packet pkt;
+    struct ids_buffer_set bufs;
+    struct ids_match_hit hit[3];
+    static const uint8_t body[] = "cmd=whoami&x=1";
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"rb\"; http.request_body; "
+                                         "content:\"whoami\"; sid:310;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"sb\"; http.response_body; "
+                                         "content:\"whoami\"; sid:311;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"fd\"; file_data; "
+                                         "content:\"whoami\"; sid:312;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 3);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    memset(&pkt, 0, sizeof(pkt));
+    memset(&bufs, 0, sizeof(bufs));
+    put(&bufs, IDS_BUF_HTTP_REQUEST_BODY, body, sizeof(body) - 1);
+    put(&bufs, IDS_BUF_FILE_DATA, body, sizeof(body) - 1);
+    pkt.buffers = &bufs;
+    pkt.app_proto = IDS_RULE_APP_HTTP;
+
+    /* request body pass: 310 and 312, never 311 (that is the response) */
+    {
+        int n = ids_ruleset_match(rs, &pkt, hit, 3);
+        bool saw_req = false;
+        bool saw_file = false;
+        bool saw_resp = false;
+        int k;
+
+        assert_int_equal(n, 2);
+        for (k = 0; k < n; k++) {
+            if (hit[k].sid == 310) {
+                saw_req = true;
+            } else if (hit[k].sid == 312) {
+                saw_file = true;
+            } else if (hit[k].sid == 311) {
+                saw_resp = true;
+            }
+        }
+        assert_true(saw_req);
+        assert_true(saw_file);
+        assert_false(saw_resp);
+    }
+
+    ids_ruleset_free(rs);
+}
+
 /* tls.certs: the leaf certificate bytes are a buffer of their own, so a
  * rule can match the DER header or an OID inside it. */
 static void test_tls_certs_buffer(void **state)
@@ -1691,6 +1754,7 @@ int main(void)
         cmocka_unit_test(test_negated_list_entries),
         cmocka_unit_test(test_threshold_option),
         cmocka_unit_test(test_http_header_buffers),
+        cmocka_unit_test(test_body_buffers),
         cmocka_unit_test(test_byte_jump),
         cmocka_unit_test(test_tls_certs_buffer),
         cmocka_unit_test(test_isdataat),

@@ -225,6 +225,10 @@ static void parse_message(const uint8_t *hdr, size_t hdr_len,
                 msg->accept_lang = hdr + vstart;
                 msg->accept_lang_len = vlen;
             } else if (name_is(hdr + line_start, colon - line_start,
+                               "accept-encoding")) {
+                msg->accept_enc = hdr + vstart;
+                msg->accept_enc_len = vlen;
+            } else if (name_is(hdr + line_start, colon - line_start,
                                "referer")) {
                 msg->referer = hdr + vstart;
                 msg->referer_len = vlen;
@@ -264,6 +268,52 @@ static void parse_message(const uint8_t *hdr, size_t hdr_len,
     (void)content_length(hdr, hdr_len, body_len);
 }
 
+/**
+ * Does header @p name exist with @p token somewhere in its value?
+ *
+ * Used for `Transfer-Encoding: chunked`, where the value may also list other
+ * codings and may differ in case.
+ */
+static bool header_value_has(const uint8_t *hdr, size_t hdr_len,
+                             const char *name, const char *token)
+{
+    size_t pos = 0;
+    size_t token_len = strlen(token);
+
+    while (pos + 1 < hdr_len && !(hdr[pos] == '\r' && hdr[pos + 1] == '\n')) {
+        pos++;
+    }
+    pos += 2;
+    while (pos < hdr_len) {
+        size_t line_start = pos;
+        size_t colon;
+
+        while (pos + 1 < hdr_len && !(hdr[pos] == '\r' && hdr[pos + 1] == '\n')) {
+            pos++;
+        }
+        colon = line_start;
+        while (colon < pos && hdr[colon] != ':') {
+            colon++;
+        }
+        if (colon < pos && name_is(hdr + line_start, colon - line_start, name)) {
+            size_t vstart = colon + 1;
+            size_t vlen = pos - vstart;
+            size_t i;
+
+            trim_span(hdr, &vstart, &vlen);
+            for (i = 0; i + token_len <= vlen; i++) {
+                if (strncasecmp((const char *)hdr + vstart + i, token,
+                                token_len) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        pos += 2;
+    }
+    return false;
+}
+
 /* ============================================================================
  * Interface
  * ============================================================================ */
@@ -273,9 +323,189 @@ void ids_http_reset(struct ids_http_stream *st)
     if (st == NULL) {
         return;
     }
+    /* Body state is part of the message in flight: dropping it here is what
+     * keeps a recycled slot from inheriting another flow's body. */
+    st->body_len = 0;
+    st->body_left = 0;
+    st->chunk_left = 0;
+    st->chunk_state = IDS_CHUNK_SIZE;
+    st->phase = IDS_HTTP_HDR;
+    st->pending_chunked = false;
+    st->body_overflow = false;
+    memset(&st->pending, 0, sizeof(st->pending));
     st->len = 0;
     st->skip = 0;
     st->in_message = false;
+}
+
+/** Emit the message held in @p st (header fields plus whatever body we have) */
+static int emit_pending(struct ids_http_stream *st, ids_http_msg_fn fn,
+                        void *user)
+{
+    struct ids_http_msg msg = st->pending;
+
+    if (st->body_len > 0) {
+        msg.body = st->body;
+        msg.body_len = st->body_len;
+        msg.body_truncated = st->body_overflow;
+        st->bodies++;
+    }
+    st->pending.body = NULL;
+    st->pending.body_len = 0;
+    st->body_len = 0;
+    st->body_left = 0;
+    st->body_overflow = false;
+    st->phase = IDS_HTTP_HDR;
+    st->len = 0;
+    return fn(user, &msg);
+}
+
+/**
+ * Consume body bytes.
+ *
+ * Handles both framings: Content-Length (count down) and chunked (decode the
+ * size lines, drop the framing, keep the data). The decoded bytes land in
+ * st->body; when it fills up the rest of the message is dropped but still
+ * *parsed*, so the next message starts at the right place - an unattended
+ * body would desynchronise the stream.
+ *
+ * @param consumed bytes taken from @p buf
+ * @return true when the message is complete
+ */
+static bool body_feed(struct ids_http_stream *st, const uint8_t *buf, size_t len,
+                      size_t *consumed)
+{
+    size_t off = 0;
+
+    *consumed = 0;
+    while (off < len) {
+        if (st->pending_chunked) {
+            switch (st->chunk_state) {
+            case IDS_CHUNK_SIZE: {
+                uint8_t c = buf[off];
+
+                if (c == ';') {             /* chunk extension: ignore */
+                    off++;
+                    while (off < len && buf[off] != '\r') {
+                        off++;
+                    }
+                    continue;
+                }
+                if (c == '\r') {
+                    st->chunk_state = IDS_CHUNK_SIZE_CRLF;
+                    break;                  /* consume it there */
+                }
+                if (c >= '0' && c <= '9') {
+                    st->chunk_left = st->chunk_left * 16u + (uint32_t)(c - '0');
+                } else if (c >= 'a' && c <= 'f') {
+                    st->chunk_left = st->chunk_left * 16u +
+                                     (uint32_t)(c - 'a' + 10);
+                } else if (c >= 'A' && c <= 'F') {
+                    st->chunk_left = st->chunk_left * 16u +
+                                     (uint32_t)(c - 'A' + 10);
+                } else {
+                    *consumed = len;    /* framing gone: give up on it */
+                    return true;
+                }
+                off++;
+                break;
+            }
+            case IDS_CHUNK_SIZE_CRLF: {
+                uint8_t c = buf[off++];
+
+                if (c == '\r') {
+                    break;                  /* tolerate a bare CR */
+                }
+                if (c == '\n') {
+                    st->chunk_state = (st->chunk_left == 0)
+                                          ? IDS_CHUNK_TRAILER
+                                          : IDS_CHUNK_DATA;
+                    break;
+                }
+                st->chunk_state = IDS_CHUNK_SIZE;   /* junk: resynchronise */
+                break;
+            }
+            case IDS_CHUNK_DATA: {
+                size_t take = len - off;
+                size_t room;
+
+                if (take > st->chunk_left) {
+                    take = st->chunk_left;
+                }
+                room = IDS_HTTP_BODY_MAX - st->body_len;
+                if (take > room) {
+                    take = room;
+                    st->body_overflow = true;
+                } else if (st->chunk_left > take) {
+                    st->body_overflow = true;
+                }
+                memcpy(st->body + st->body_len, buf + off, take);
+                st->body_len += (uint32_t)take;
+                off += take;
+                st->chunk_left -= (uint32_t)take;
+                if (st->chunk_left == 0) {
+                    st->chunk_state = IDS_CHUNK_CRLF;
+                }
+                break;
+            }
+            case IDS_CHUNK_CRLF: {
+                uint8_t c = buf[off++];
+
+                if (c == '\n') {
+                    st->chunk_state = IDS_CHUNK_SIZE;
+                    st->chunk_left = 0;
+                } else if (c != '\r') {
+                    st->chunk_state = IDS_CHUNK_SIZE;   /* tolerate junk */
+                    st->chunk_left = 0;
+                }
+                break;
+            }
+            case IDS_CHUNK_TRAILER:
+            default: {
+                /* After the 0-sized chunk the message ends at the blank
+                 * line; track the previous byte so a split "\r\n" still
+                 * terminates. */
+                uint8_t c = buf[off++];
+
+                if (st->chunk_left == '\r' && c == '\n') {
+                    *consumed = off;
+                    return true;
+                }
+                st->chunk_left = c;
+                break;
+            }
+            }
+            continue;
+        }
+
+        /* Content-Length framing */
+        {
+            size_t take = len - off;
+
+            if (take > st->body_left) {
+                take = st->body_left;
+            }
+            if (st->body_len + take <= IDS_HTTP_BODY_MAX) {
+                memcpy(st->body + st->body_len, buf + off, take);
+                st->body_len += (uint32_t)take;
+            } else {
+                size_t room = IDS_HTTP_BODY_MAX - st->body_len;
+                size_t copy = (take > room) ? room : take;
+
+                memcpy(st->body + st->body_len, buf + off, copy);
+                st->body_len += (uint32_t)copy;
+                st->body_overflow = true;
+            }
+            off += take;
+            st->body_left -= (uint32_t)take;
+            if (st->body_left == 0) {
+                *consumed = off;
+                return true;
+            }
+        }
+    }
+    *consumed = off;
+    return false;
 }
 
 int ids_http_feed(struct ids_http_stream *st, const uint8_t *buf, size_t len,
@@ -288,13 +518,30 @@ int ids_http_feed(struct ids_http_stream *st, const uint8_t *buf, size_t len,
     }
 
     while (len > 0) {
-        if (st->skip > 0) {
-            /* Skipping a body: drop as much as we have, carry on */
+        if (st->phase == IDS_HTTP_SKIP) {
             size_t take = (len > st->skip) ? (size_t)st->skip : len;
 
             st->skip -= take;
             buf += take;
             len -= take;
+            if (st->skip == 0) {
+                st->phase = IDS_HTTP_HDR;
+                st->len = 0;
+            }
+            continue;
+        }
+        if (st->phase == IDS_HTTP_BODY) {
+            size_t used = 0;
+
+            if (!body_feed(st, buf, len, &used)) {
+                return messages;        /* need more bytes */
+            }
+            buf += used;
+            len -= used;
+            messages++;
+            if (emit_pending(st, fn, user) < 0) {
+                return messages;
+            }
             continue;
         }
 
@@ -308,17 +555,33 @@ int ids_http_feed(struct ids_http_stream *st, const uint8_t *buf, size_t len,
                 memcmp(st->hdr + st->len - 4, "\r\n\r\n", 4) == 0) {
                 struct ids_http_msg msg;
                 uint64_t body_len = 0;
+                bool chunked;
 
+                memset(&msg, 0, sizeof(msg));
                 parse_message(st->hdr, st->len, &msg, &body_len, st->names,
                               sizeof(st->names));
+                chunked = header_value_has(st->hdr, st->len,
+                                           "transfer-encoding", "chunked");
                 st->messages++;
-                st->len = 0;
-                st->skip = body_len;
-                messages++;
-                if (fn(user, &msg) < 0) {
-                    return messages;
+                if (body_len == 0 && !chunked) {
+                    st->len = 0;
+                    messages++;
+                    if (fn(user, &msg) < 0) {
+                        return messages;
+                    }
+                    break;
                 }
-                break;              /* next message (or body skip) */
+                /* The body follows: keep the header fields (they point into
+                 * st->hdr) and collect it before matching */
+                st->pending = msg;
+                st->body_len = 0;
+                st->body_left = (uint32_t)body_len;
+                st->body_overflow = false;
+                st->pending_chunked = chunked;
+                st->chunk_state = IDS_CHUNK_SIZE;
+                st->chunk_left = 0;
+                st->phase = IDS_HTTP_BODY;
+                break;
             }
             if (st->len == sizeof(st->hdr)) {
                 /* Header block never ended: drop it rather than buffer
@@ -360,12 +623,25 @@ static int http_buffer_cb(void *user, const struct ids_http_msg *msg)
     ids_buffer_put(&set, IDS_BUF_HTTP_ACCEPT, msg->accept, msg->accept_len);
     ids_buffer_put(&set, IDS_BUF_HTTP_ACCEPT_LANG, msg->accept_lang,
                    msg->accept_lang_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_ACCEPT_ENC, msg->accept_enc,
+                   msg->accept_enc_len);
     ids_buffer_put(&set, IDS_BUF_HTTP_REFERER, msg->referer,
                    msg->referer_len);
     ids_buffer_put(&set, IDS_BUF_HTTP_CONNECTION, msg->connection,
                    msg->connection_len);
     ids_buffer_put(&set, IDS_BUF_HTTP_CONTENT_LEN, msg->content_len,
                    msg->content_len_len);
+    if (msg->body != NULL && msg->body_len > 0) {
+        if (msg->is_request) {
+            ids_buffer_put(&set, IDS_BUF_HTTP_REQUEST_BODY, msg->body,
+                           msg->body_len);
+        } else {
+            ids_buffer_put(&set, IDS_BUF_HTTP_RESPONSE_BODY, msg->body,
+                           msg->body_len);
+        }
+        /* file.data is the same bytes under the file-transfer name */
+        ids_buffer_put(&set, IDS_BUF_FILE_DATA, msg->body, msg->body_len);
+    }
     ids_buffer_put(&set, IDS_BUF_HTTP_REQUEST_LINE, msg->start_line,
                    msg->start_line_len);
     ids_buffer_put(&set, IDS_BUF_HTTP_HEADER_NAMES, msg->header_names,
@@ -429,8 +705,12 @@ const struct ids_app_provider ids_http_provider = {
     .name = "http",
     .proto = IDS_RULE_APP_HTTP,
     .owns_mask = (1u << IDS_BUF_HTTP_URI) | (1u << IDS_BUF_HTTP_HOST) |
+                 (1u << IDS_BUF_HTTP_REQUEST_BODY) |
+                 (1u << IDS_BUF_HTTP_RESPONSE_BODY) |
+                 (1u << IDS_BUF_FILE_DATA) |
                  (1u << IDS_BUF_HTTP_ACCEPT) |
                  (1u << IDS_BUF_HTTP_ACCEPT_LANG) |
+                 (1u << IDS_BUF_HTTP_ACCEPT_ENC) |
                  (1u << IDS_BUF_HTTP_REFERER) |
                  (1u << IDS_BUF_HTTP_CONNECTION) |
                  (1u << IDS_BUF_HTTP_CONTENT_LEN) |

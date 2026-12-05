@@ -846,6 +846,59 @@ NULL 当成内存不足 —— **整个规则集加载失败**。这正是"支�
 **66 MiB**，而绝大多数规则只用 1–2 个端口范围。把它们改成和 `content`
 一样的按需分配，可以省下大部分；这是独立的一轮工作。
 
+## 20. 消息体：保留、chunked 解码（实测 97.6%）
+
+这是唯一的大工程：`http.request_body` 4,319 + `file.data`/`file_data` 2,473 +
+`http.response_body` 571 = **7,363 条**。
+
+### 20.1 做法
+
+| 内容 | 说明 |
+|------|------|
+| 保留 | `struct ids_http_stream` 新增 `body[IDS_HTTP_BODY_MAX=4096]`；解析器在头块结束后把 body 收进来，消息**完整后**才 emit（头 + body 一次进匹配） |
+| 两种分帧 | Content-Length（按剩余字节计数）与 `Transfer-Encoding: chunked`（读十六进制长度、去掉分帧、数据进缓冲） |
+| 截断 | body 超限 → 只保留前 4 KiB 并置 `body_truncated`，**其余字节照旧解析**（不丢弃分帧，否则后续消息会错位）——`ids_match_hit` 与 provider 都显式报告 |
+| 三个名字 | 同一份字节按方向暴露为 `IDS_BUF_HTTP_REQUEST_BODY` 或 `RESPONSE_BODY`，同时以 `IDS_BUF_FILE_DATA` 暴露给 `file_data`/`file.data` |
+| 零体消息 | GET/HEAD 等没有 body 的消息不提供 body 缓冲（规则不会误匹配空体） |
+
+**分帧必须能耐受任意切分**：`chunked` 的 `size
+
+` 里那个 `
+` 若在 `
+` 到达前就被消费，
+整条流会错位一字节 —— 逐字节喂入的测试抓到了这个 bug，现在 `IDS_CHUNK_SIZE` 只吃十六进制，
+`
+
+` 由独立的 `IDS_CHUNK_SIZE_CRLF` 状态消费。
+
+### 20.2 实测
+
+| 项目 | 前 | 后 |
+|------|----|----|
+| 可用规则 | 43,318（83.6%） | **50,605（97.6%）** |
+| `http.request_body` | 4,319 | 0 |
+| `file.data`+`file_data` | 2,473 | 0 |
+| `http.response_body` | 571 | 0 |
+
+本轮 **+7,287**（含 `http.start` 108、`http.accept_enc` 80 两个零头）。
+
+剩余 1,236：`byte_test` 164 / `byte_jump` 136（冷门 flag 组合）、`sid` 107、
+`pcre` 100（与其它未支持项叠加）、`ja3_hash` 83、`distance` 81、
+`tls.cert_serial` 68。
+
+### 20.3 代价（必须说清）
+
+`struct ids_http_stream` 从 10,280 B 涨到 **14,680 B**（body 缓冲 4 KiB）：
+
+```
+4096 槽位 × 2 方向 × 14,680 B ≈ 114.7 MiB   （含 body 的 HTTP 槽位池）
+```
+
+而"按需分配"目前只到**提供者粒度**：只要有任意 `http.*` 规则，body 缓冲就一起分配，
+即使规则只看 `http_uri`。要做细就得让 `slot_size` 依赖规则集用到的缓冲
+（provider 声明 `slot_size_for(used_mask)`），这是下一步该做的优化，和
+`struct ids_rule` 的定长端口/地址数组（≈66 MiB）一起处理。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

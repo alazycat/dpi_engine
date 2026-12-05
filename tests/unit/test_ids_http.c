@@ -239,6 +239,143 @@ static int capture_http(void *user, const struct ids_buffer_set *set)
     return 0;
 }
 
+/* Bodies: Content-Length framing is kept, chunked framing is decoded (the
+ * rule must see "hello world", not "5\r\nhello\r\n6\r\n world\r\n0"), and a
+ * body that does not fit is reported rather than silently dropped. */
+struct body_capture {
+    size_t len;
+    bool truncated;
+    int count;
+    uint8_t body[IDS_HTTP_BODY_MAX];
+};
+
+static int capture_body(void *user, const struct ids_http_msg *msg)
+{
+    struct body_capture *c = user;
+
+    c->count++;
+    if (msg->body != NULL) {
+        c->len = msg->body_len;
+        memcpy(c->body, msg->body, msg->body_len);
+        c->truncated = msg->body_truncated;
+    }
+    return 0;
+}
+
+static void test_body_content_length(void **state)
+{
+    struct ids_http_stream *st;
+    struct body_capture cap;
+    static const uint8_t req[] =
+        "POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n"
+        "hello";
+
+    (void)state;
+
+    st = calloc(1, sizeof(*st));
+    assert_non_null(st);
+    memset(&cap, 0, sizeof(cap));
+
+    /* Header first, body second: nothing is emitted until the body is in */
+    assert_int_equal(ids_http_feed(st, req, sizeof(req) - 1 - 3,
+                                   capture_body, &cap), 0);
+    assert_int_equal(cap.count, 0);
+    assert_int_equal(ids_http_feed(st, req + sizeof(req) - 1 - 3, 3,
+                                   capture_body, &cap), 1);
+    assert_int_equal(cap.count, 1);
+    assert_int_equal(cap.len, 5);
+    assert_memory_equal(cap.body, "hello", 5);
+    assert_false(cap.truncated);
+    free(st);
+}
+
+static void test_body_chunked_decoded(void **state)
+{
+    struct ids_http_stream *st;
+    struct body_capture cap;
+    static const uint8_t resp[] =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n"
+        "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+
+    (void)state;
+
+    st = calloc(1, sizeof(*st));
+    assert_non_null(st);
+    memset(&cap, 0, sizeof(cap));
+    assert_int_equal(ids_http_feed(st, resp, sizeof(resp) - 1, capture_body,
+                                   &cap), 1);
+    assert_int_equal(cap.len, 11);
+    assert_memory_equal(cap.body, "hello world", 11);
+    assert_false(cap.truncated);
+
+    /* Byte-at-a-time must give the same result (framing split anywhere) */
+    ids_http_reset(st);
+    memset(&cap, 0, sizeof(cap));
+    {
+        size_t i;
+
+        for (i = 0; i < sizeof(resp) - 1; i++) {
+            (void)ids_http_feed(st, resp + i, 1, capture_body, &cap);
+        }
+    }
+    assert_int_equal(cap.count, 1);
+    assert_int_equal(cap.len, 11);
+    assert_memory_equal(cap.body, "hello world", 11);
+
+    free(st);
+}
+
+static void test_body_truncated_is_reported(void **state)
+{
+    struct ids_http_stream *st;
+    struct body_capture cap;
+    uint8_t *req;
+    size_t hdr_len;
+    static const char *hdr =
+        "POST /x HTTP/1.1\r\nContent-Length: 6000\r\n\r\n";
+
+    (void)state;
+
+    hdr_len = strlen(hdr);
+    req = malloc(hdr_len + 6000);
+    assert_non_null(req);
+    memcpy(req, hdr, hdr_len);
+    memset(req + hdr_len, 'A', 6000);
+    req[hdr_len + 10] = 'Z';            /* marker inside the kept prefix */
+
+    st = calloc(1, sizeof(*st));
+    assert_non_null(st);
+    memset(&cap, 0, sizeof(cap));
+    /* fed in one go: the message completes, the body is capped */
+    (void)ids_http_feed(st, req, hdr_len + 6000, capture_body, &cap);
+    assert_int_equal(cap.count, 1);
+    assert_int_equal(cap.len, IDS_HTTP_BODY_MAX);
+    assert_true(cap.truncated);
+    assert_int_equal(cap.body[hdr_len + 10 - hdr_len], 'Z');
+
+    free(req);
+    free(st);
+}
+
+static void test_no_body_no_buffer(void **state)
+{
+    struct ids_http_stream *st;
+    struct body_capture cap;
+    static const uint8_t req[] = "GET /x HTTP/1.1\r\nHost: h\r\n\r\n";
+
+    (void)state;
+
+    st = calloc(1, sizeof(*st));
+    assert_non_null(st);
+    memset(&cap, 0, sizeof(cap));
+    assert_int_equal(ids_http_feed(st, req, sizeof(req) - 1, capture_body,
+                                   &cap), 1);
+    assert_int_equal(cap.count, 1);
+    assert_int_equal(cap.len, 0);       /* no body: nothing offered */
+    free(st);
+}
+
 /* The extra header value buffers are extracted from the same header block */
 static void test_extra_header_values(void **state)
 {
@@ -251,7 +388,7 @@ static void test_extra_header_values(void **state)
         "Accept-Language: en-US\r\n"
         "Referer: http://evil.example/\r\n"
         "Connection: keep-alive\r\n"
-        "Content-Length: 4321\r\n\r\n";
+        "Content-Length: 0\r\n\r\n";
 
     (void)state;
 
@@ -269,7 +406,7 @@ static void test_extra_header_values(void **state)
     assert_memory_equal(cap.set.buf[IDS_BUF_HTTP_REFERER],
                         "http://evil.example/", strlen("http://evil.example/"));
     assert_memory_equal(cap.set.buf[IDS_BUF_HTTP_CONNECTION], "keep-alive", 10);
-    assert_memory_equal(cap.set.buf[IDS_BUF_HTTP_CONTENT_LEN], "4321", 4);
+    assert_memory_equal(cap.set.buf[IDS_BUF_HTTP_CONTENT_LEN], "0", 1);
 
     free(st);
 }
@@ -338,6 +475,10 @@ int main(void)
         cmocka_unit_test(test_body_is_skipped),
         cmocka_unit_test(test_unterminated_header_is_dropped),
         cmocka_unit_test(test_guards),
+        cmocka_unit_test(test_body_content_length),
+        cmocka_unit_test(test_body_chunked_decoded),
+        cmocka_unit_test(test_body_truncated_is_reported),
+        cmocka_unit_test(test_no_body_no_buffer),
         cmocka_unit_test(test_extra_header_values),
         cmocka_unit_test(test_provider_emits_buffers),
     };

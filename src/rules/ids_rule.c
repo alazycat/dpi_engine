@@ -761,10 +761,9 @@ static uint8_t classtype_severity(const char *name)
 static bool option_unsupported(const char *key)
 {
     static const char *const names[] = {
-        "uricontent", "http_client_body", "http_server_body",
-        "http_cookie", "http_raw_body", "http_stat_code", "http_stat_msg",
-        "file_data", "fileext",
-        "filename", "filemagic", "filesize", "base64", "base64_data",
+        "uricontent", "http_raw_body", "http_stat_msg",
+        "fileext", "filename", "filemagic", "filesize",
+        "base64", "base64_data",
         "base64_decode", "tls_sni", "tls_cert_subject", "tls_cert_issuer",
         "tls_cert_serial", "tls_cert_fingerprint", "tls_version",
         "tls_store", "ja3_hash", "ja3_string", "ja4_hash", "dns_query",
@@ -1781,6 +1780,11 @@ static int apply_option(struct ids_rule *rule, const char *key,
         rule->sticky = IDS_BUF_HTTP_CONTENT_TYPE;
         return 1;
     }
+    if (strcmp(key, "http.start") == 0 || strcmp(key, "http_start") == 0) {
+        /* Suricata's http.start is the request/response line we already keep */
+        rule->sticky = IDS_BUF_HTTP_REQUEST_LINE;
+        return 1;
+    }
     if (strcmp(key, "http_request_line") == 0 ||
         strcmp(key, "http.request_line") == 0) {
         rule->sticky = IDS_BUF_HTTP_REQUEST_LINE;
@@ -1813,6 +1817,12 @@ static int apply_option(struct ids_rule *rule, const char *key,
         rule->sticky = IDS_BUF_HTTP_ACCEPT;
         return 1;
     }
+    if (strcmp(key, "http_accept_enc") == 0 ||
+        strcmp(key, "http.accept_enc") == 0 ||
+        strcmp(key, "http_accept_encoding") == 0) {
+        rule->sticky = IDS_BUF_HTTP_ACCEPT_ENC;
+        return 1;
+    }
     if (strcmp(key, "http_accept_lang") == 0 ||
         strcmp(key, "http.accept_lang") == 0) {
         rule->sticky = IDS_BUF_HTTP_ACCEPT_LANG;
@@ -1830,6 +1840,24 @@ static int apply_option(struct ids_rule *rule, const char *key,
     if (strcmp(key, "http_content_len") == 0 ||
         strcmp(key, "http.content_len") == 0) {
         rule->sticky = IDS_BUF_HTTP_CONTENT_LEN;
+        return 1;
+    }
+    if (strcmp(key, "http_request_body") == 0 ||
+        strcmp(key, "http.request_body") == 0 ||
+        strcmp(key, "http_client_body") == 0 ||
+        strcmp(key, "http.client_body") == 0) {
+        rule->sticky = IDS_BUF_HTTP_REQUEST_BODY;
+        return 1;
+    }
+    if (strcmp(key, "http_response_body") == 0 ||
+        strcmp(key, "http.response_body") == 0 ||
+        strcmp(key, "http_server_body") == 0 ||
+        strcmp(key, "http.server_body") == 0) {
+        rule->sticky = IDS_BUF_HTTP_RESPONSE_BODY;
+        return 1;
+    }
+    if (strcmp(key, "file_data") == 0 || strcmp(key, "file.data") == 0) {
+        rule->sticky = IDS_BUF_FILE_DATA;
         return 1;
     }
     if (strcmp(key, "bsize") == 0) {
