@@ -26,6 +26,7 @@
 #include "ids_stream.h"
 #include "ids_http.h"
 #include "ids_dns.h"
+#include "ids_tls.h"
 #include "common/log.h"
 #include "common/utils.h"
 #include "dpi_errno.h"
@@ -47,6 +48,9 @@ static struct ids_stream_table *g_stream;
  * reassembly is on: the buffers must come from contiguous stream bytes) */
 static struct ids_http_stream *g_http;
 static uint32_t g_http_slots;
+/* TLS parsers per stream slot and direction */
+static struct ids_tls_stream *g_tls;
+static uint32_t g_tls_slots;
 static struct output_sink *g_sink;
 static struct ids_engine_stats g_stats;
 static uint32_t g_workers;
@@ -225,6 +229,12 @@ int ids_engine_init(const struct ids_engine_config *cfg)
                 LOG_WARN("IDS rules: no memory for HTTP buffers, sticky "
                          "buffers disabled");
             }
+            g_tls_slots = g_http_slots;
+            g_tls = calloc((size_t)g_tls_slots * 2, sizeof(*g_tls));
+            if (g_tls == NULL) {
+                LOG_WARN("IDS rules: no memory for TLS buffers, tls.* "
+                         "buffers disabled");
+            }
             LOG_INFO("IDS rules: stream reassembly on (%u slots x %u KiB "
                      "per direction ~= %u MiB)",
                      ids_stream_slot_count(g_stream),
@@ -276,6 +286,9 @@ void ids_engine_cleanup(void)
     free(g_http);
     g_http = NULL;
     g_http_slots = 0;
+    free(g_tls);
+    g_tls = NULL;
+    g_tls_slots = 0;
     output_sink_destroy(g_sink);
     g_sink = NULL;
     free(g_dedup);
@@ -424,6 +437,49 @@ static int match_dns_message(struct match_job *job, const uint8_t *buf,
     return run_match_buffers(job, NULL, 0, 0, &buffers);
 }
 
+/** Match one TLS buffer set; returns alerts */
+static int match_tls_message(struct match_job *job,
+                             const struct ids_tls_msg *msg,
+                             bool from_client)
+{
+    struct ids_buffers buffers;
+    struct match_job dir_job = *job;
+
+    memset(&buffers, 0, sizeof(buffers));
+    buffers.tls_sni = msg->sni;
+    buffers.tls_sni_len = msg->sni_len;
+    buffers.tls_cert_subject = msg->cert_subject;
+    buffers.tls_cert_subject_len = msg->cert_subject_len;
+    buffers.tls_cert_issuer = msg->cert_issuer;
+    buffers.tls_cert_issuer_len = msg->cert_issuer_len;
+
+    if (!from_client) {
+        /* Server direction: present the flow in its own orientation */
+        dir_job.src_ip = job->dst_ip;
+        dir_job.dst_ip = job->src_ip;
+        dir_job.src_port = job->dst_port;
+        dir_job.dst_port = job->src_port;
+        dir_job.to_server = false;
+    }
+    dir_job.alerts = 0;
+    return run_match_buffers(&dir_job, NULL, 0, 0, &buffers);
+}
+
+struct tls_ctx {
+    struct match_job *job;
+    bool from_client;
+};
+
+static int tls_message_cb(void *user, bool from_client,
+                          const struct ids_tls_msg *msg)
+{
+    struct tls_ctx *ctx = user;
+
+    g_stats.tls_messages++;
+    ctx->job->alerts += match_tls_message(ctx->job, msg, from_client);
+    return 0;
+}
+
 /** Stream callback: contiguous stream bytes, with their absolute offset */
 static int stream_emit(void *user, bool from_client, const uint8_t *buf,
                        size_t len, size_t stream_offset, size_t new_len);
@@ -452,6 +508,23 @@ static int stream_emit(void *user, bool from_client, const uint8_t *buf,
 
     /* HTTP sticky buffers come from the same contiguous bytes: parse the
      * message here (per direction), then match its buffers. */
+    if (job->app_proto == IDS_APP_TLS && g_tls != NULL) {
+        uint32_t slot = job->http_slot;
+
+        if (slot < g_tls_slots) {
+            struct ids_tls_stream *ts = &g_tls[(size_t)slot * 2 +
+                                               (from_client ? 0 : 1)];
+            struct tls_ctx ctx;
+
+            ctx.job = job;
+            ctx.from_client = from_client;
+            if (ids_tls_feed(ts, from_client, buf + (len - new_len), new_len,
+                             tls_message_cb, &ctx) < 0) {
+                return 0;
+            }
+        }
+    }
+
     if (job->app_proto == IDS_APP_HTTP && g_http != NULL) {
         uint32_t slot = job->http_slot;
 

@@ -46,6 +46,8 @@ static int setup(void **state)
                 "content:\"/evil.php\"; sid:2000;)\n");
     fprintf(fp, "alert http any any -> any any (msg:\"host\"; http_host; "
                 "content:\"evil.example\"; sid:2001;)\n");
+    fprintf(fp, "alert tls any any -> any any (msg:\"sni\"; tls.sni; "
+                "content:\"bad.example\"; sid:3000;)\n");
     fprintf(fp, "alert tcp any any -> any 80 (msg:\"hit two\"; "
                 "content:\"GET /x\"; content:\"Host: evil\"; sid:1001;)\n");
     fclose(fp);
@@ -150,7 +152,7 @@ static void test_alerts_and_dedup(void **state)
     ids_engine_get_stats(&stats);
     assert_int_equal(stats.alerts, 4);
     assert_int_equal(stats.alerts_suppressed, 2);
-    assert_int_equal(stats.rules_loaded, 4);
+    assert_int_equal(stats.rules_loaded, 5);
 
     ids_engine_cleanup();
     alerts = read_alerts();
@@ -338,6 +340,107 @@ static void test_http_sticky_buffers(void **state)
     free(alerts);
 }
 
+/* tls.sni: the ClientHello is reassembled across segments and the SNI is
+ * decoded before matching (the buffer never exists in the raw bytes). */
+static size_t build_hello(uint8_t *out, const char *host)
+{
+    uint8_t body[256];
+    size_t pos = 0;
+    size_t host_len = strlen(host);
+    size_t sni_ext_len = 2 + 3 + host_len;
+    uint8_t *o = out;
+    size_t hs_len;
+    size_t i;
+
+    body[pos++] = 0x03;
+    body[pos++] = 0x03;
+    for (i = 0; i < 32; i++) {
+        body[pos++] = (uint8_t)i;
+    }
+    body[pos++] = 0;
+    body[pos++] = 0x00;
+    body[pos++] = 0x02;
+    body[pos++] = 0x13;
+    body[pos++] = 0x01;
+    body[pos++] = 1;
+    body[pos++] = 0;
+    body[pos++] = (uint8_t)((sni_ext_len + 4) >> 8);
+    body[pos++] = (uint8_t)((sni_ext_len + 4) & 0xFF);
+    body[pos++] = 0;
+    body[pos++] = 0;
+    body[pos++] = (uint8_t)(sni_ext_len >> 8);
+    body[pos++] = (uint8_t)(sni_ext_len & 0xFF);
+    body[pos++] = (uint8_t)((host_len + 3) >> 8);
+    body[pos++] = (uint8_t)((host_len + 3) & 0xFF);
+    body[pos++] = 0;
+    body[pos++] = (uint8_t)(host_len >> 8);
+    body[pos++] = (uint8_t)(host_len & 0xFF);
+    memcpy(body + pos, host, host_len);
+    pos += host_len;
+
+    hs_len = pos + 4;
+    o[0] = 0x16;
+    o[1] = 0x03;
+    o[2] = 0x01;
+    o[3] = (uint8_t)(hs_len >> 8);
+    o[4] = (uint8_t)(hs_len & 0xFF);
+    o[5] = 0x01;
+    o[6] = (uint8_t)(pos >> 16);
+    o[7] = (uint8_t)(pos >> 8);
+    o[8] = (uint8_t)(pos & 0xFF);
+    memcpy(o + 9, body, pos);
+    return 9 + pos;
+}
+
+static void test_tls_sni_across_segments(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+    struct ids_engine_stats stats;
+    struct flow_key key;
+    uint8_t rec[512];
+    size_t len;
+
+    (void)state;
+
+    memset(&key, 0, sizeof(key));
+    key.src_ip.family = DPI_IP_FAMILY_IPV4;
+    key.dst_ip.family = DPI_IP_FAMILY_IPV4;
+    key.src_ip.v4 = 0x0100000Au;
+    key.dst_ip.v4 = 0x0201A8C0u;
+    key.src_port = 0x9C40u;
+    key.dst_port = 0x01BBu;
+    key.protocol = 6;
+
+    len = build_hello(rec, "bad.example");
+
+    cfg.stream_enabled = true;
+    cfg.stream_slots = 16;
+    cfg.stream_window_kb = 4;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+
+    /* Split inside the record: only reassembly produces a complete hello */
+    assert_int_equal(ids_engine_inspect(0, 11, &key, 5000, true, 0x0A000001u,
+                                        0xC0A80102u, 40000, 443, 6, true,
+                                        "TLS", IDS_APP_TLS, rec, 20), 0);
+    assert_int_equal(ids_engine_inspect(0, 11, &key, 5020, true, 0x0A000001u,
+                                        0xC0A80102u, 40000, 443, 6, true,
+                                        "TLS", IDS_APP_TLS, rec + 20,
+                                        len - 20), 1);
+
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.alerts, 1);
+    assert_int_equal(stats.tls_messages, 1);
+    ids_engine_cleanup();
+
+    {
+        char *alerts = read_alerts();
+
+        assert_non_null(alerts);
+        assert_non_null(strstr(alerts, "\"sid\":3000"));
+        free(alerts);
+    }
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -346,6 +449,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_null_sink_still_counts, setup, teardown),
         cmocka_unit_test_setup_teardown(test_cross_segment_match, setup, teardown),
         cmocka_unit_test_setup_teardown(test_http_sticky_buffers, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_tls_sni_across_segments, setup, teardown),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

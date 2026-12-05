@@ -99,6 +99,9 @@ enum ids_buffer {
     IDS_BUF_HTTP_REQUEST_LINE, /**< Start line without CRLF */
     IDS_BUF_HTTP_HEADER_NAMES, /**< Header names, each followed by CRLF */
     IDS_BUF_DNS_QUERY,      /**< DNS QNAME, dots as separators (dns.query) */
+    IDS_BUF_TLS_SNI,        /**< ClientHello server name (tls_sni) */
+    IDS_BUF_TLS_CERT_SUBJECT, /**< Leaf certificate subject */
+    IDS_BUF_TLS_CERT_ISSUER,  /**< Leaf certificate issuer */
     IDS_BUF_COUNT,
 };
 
@@ -298,6 +301,12 @@ struct ids_buffers {
     size_t http_header_names_len;
     const uint8_t *dns_query;
     size_t dns_query_len;
+    const uint8_t *tls_sni;
+    size_t tls_sni_len;
+    const uint8_t *tls_cert_subject;
+    size_t tls_cert_subject_len;
+    const uint8_t *tls_cert_issuer;
+    size_t tls_cert_issuer_len;
 };
 
 /** Packet/flow facts a rule is evaluated against */

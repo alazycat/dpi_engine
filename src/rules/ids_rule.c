@@ -1052,6 +1052,20 @@ static int apply_option(struct ids_rule *rule, const char *key,
         rule->sticky = IDS_BUF_HTTP_COOKIE;
         return 1;
     }
+    if (strcmp(key, "tls_sni") == 0 || strcmp(key, "tls.sni") == 0) {
+        rule->sticky = IDS_BUF_TLS_SNI;
+        return 1;
+    }
+    if (strcmp(key, "tls_cert_subject") == 0 ||
+        strcmp(key, "tls.cert_subject") == 0) {
+        rule->sticky = IDS_BUF_TLS_CERT_SUBJECT;
+        return 1;
+    }
+    if (strcmp(key, "tls_cert_issuer") == 0 ||
+        strcmp(key, "tls.cert_issuer") == 0) {
+        rule->sticky = IDS_BUF_TLS_CERT_ISSUER;
+        return 1;
+    }
     if (strcmp(key, "dns_query") == 0 || strcmp(key, "dns.query") == 0) {
         rule->sticky = IDS_BUF_DNS_QUERY;
         return 1;
@@ -1804,6 +1818,15 @@ static const uint8_t *buffer_bytes(const struct ids_packet *pkt, uint8_t which,
     case IDS_BUF_DNS_QUERY:
         *len = b->dns_query_len;
         return b->dns_query;
+    case IDS_BUF_TLS_SNI:
+        *len = b->tls_sni_len;
+        return b->tls_sni;
+    case IDS_BUF_TLS_CERT_SUBJECT:
+        *len = b->tls_cert_subject_len;
+        return b->tls_cert_subject;
+    case IDS_BUF_TLS_CERT_ISSUER:
+        *len = b->tls_cert_issuer_len;
+        return b->tls_cert_issuer;
     default:
         *len = 0;
         return NULL;

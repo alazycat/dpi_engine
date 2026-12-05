@@ -86,6 +86,7 @@ struct ids_engine_stats {
     uint64_t http_messages;         /**< HTTP messages parsed into buffers */
     uint64_t http_truncated;        /**< Header blocks dropped (too long) */
     uint64_t dns_messages;          /**< DNS questions parsed into buffers */
+    uint64_t tls_messages;          /**< TLS buffer sets produced (SNI/cert) */
     uint64_t alerts;
     uint64_t alerts_suppressed;     /**< Same rule already alerted this flow */
     uint32_t rules_loaded;

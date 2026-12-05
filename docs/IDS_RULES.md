@@ -352,6 +352,9 @@ sticky buffer，content 继承它。**每种缓冲一组自动机**（大小写�
 | `http_header_names` / `http.header_names` | 头部名列表（每项后跟 CRLF，不含冒号与值） |
 
 | `dns_query` / `dns.query` | DNS 问题名（解码后，点分隔） |
+| `tls_sni` / `tls.sni` | ClientHello 的 server_name |
+| `tls_cert_subject` / `tls.cert_subject` | 叶证书 subject（DN 字符串） |
+| `tls_cert_issuer` / `tls.cert_issuer` | 叶证书 issuer |
 
 另外两个"作用于当前缓冲"的检查项：`urilen`（URI 长度）与 `bsize`（锚所在
 缓冲的长度），操作符与 `dsize` 相同（`N`/`>N`/`<N`/`N<>M`）。
@@ -388,6 +391,7 @@ sticky buffer，content 继承它。**每种缓冲一组自动机**（大小写�
 
 | 组 | 覆盖 |
 |---|---|
+| `test_ids_tls`（5 例） | SNI 单次喂入/逐字节分片、证书链（复用 fixture）、非 TLS 与截断、守卫 |
 | `test_ids_dns`（3 例） | 问题名解码（多点/单标签）、QDCOUNT=0、问题内压缩指针、标签越界、缺 QTYPE/QCLASS、名字缓冲过小 |
 | `test_ids_http`（6 例） | 请求/响应字段（含 Content-Type / 起始行 / 头部名列表）、逐字节分片、消息体跳过（体内含 CRLFCRLF 不会误判）、超长头部丢弃后可恢复、参数守卫 |
 | `test_ids_rule`（25 → 26 例） | `test_sticky_buffers`：raw pass 只命中 raw 规则、message pass 只命中 5 条缓冲规则；`alert http` 只在应用层 pass 评估 |
@@ -491,6 +495,50 @@ P2 闭环（§11）落地后重测，并顺带修了报告本身的可用性（�
 2. `pcre`（4,926）：应用层规则通了之后它一直是第二大项，需要 PCRE2/Hyperscan。
 3. 消息体（4k）：request/response body、`file_data`，需要 chunked 解码。
 4. `syntax` 1,139：抓样例定位（下一轮第一件事）。
+
+## 14. P2c：TLS 缓冲（实测 68.7%）
+
+上一轮实测里 `tls.sni` 8,417 条是最大单项，因此本轮补 ClientHello 与证书
+缓冲。
+
+| 内容 | 说明 |
+|------|------|
+| `src/rules/ids_tls.{c,h}` | 客户端方向：累积一条 TLS 记录、若是 ClientHello 就遍历扩展取 `server_name`（扩展 0），边界全检查（ClientHello 是攻击者可控输入）；每流只处理一次 |
+| 证书方向 | **直接复用 `parser/tls_cert.h` 的增量链解析**（记录框架、跨记录握手、DER 前缀都已实现），只把叶证书的 subject/issuer 拷进稳定缓冲 |
+| TLS 1.3 | 证书是加密的，`tls_cert_subject/issuer` 自然不可用（链解析在 ChangeCipherSpec 处报 ABSENT）；SNI 仍在 ClientHello 里可见 |
+| 接线 | 引擎为每个流槽位×方向分配 `struct ids_tls_stream`（与 HTTP 解析器同一套槽位），流回调只喂**新增字节**；命中后按该方向的取向构造匹配上下文 |
+| 统计 | 新增 `tls_messages` |
+
+**实测（ET Open，51,841 条）**：
+
+| | P1 | P2 | P3a | P2b | **P2c** |
+|---|---:|---:|---:|---:|---:|
+| 可用规则 | 2,254 | 2,559 | 12,822 | 26,618 | **35,618（68.7%）** |
+
+本轮 **+9,000**。
+
+剩余分布：
+
+| 拦截原因 | 条数 |
+|---|---:|
+| pcre | 5,011 |
+| http.request_body | 3,541 |
+| file_data / file.data | 2,433 |
+| syntax | 1,139 |
+| threshold | 899 |
+| http.response_body | 510 |
+| tls.certs | 441 |
+| isdataat | 437 |
+| byte_test | 306 |
+
+### 14.1 下一步
+
+1. **`pcre`（5,011）**：已是第一大项，需要 PCRE2 或 Hyperscan（新增依赖，
+   建议 PCRE2：更易打包、JIT 可选）。
+2. 消息体（request/response body、`file_data`，约 4k）：需要保留 body +
+   chunked 解码，且与文件传输链路的解码器有重叠，宜复用而不是重写。
+3. `syntax` 1,139：抓样例。
+4. `threshold`/`isdataat`/`byte_test` 等零头（约 1.6k）。
 
 ## 8. 后续
 
