@@ -206,9 +206,11 @@ static uint64_t read_pass(const char *path, uint8_t *buf, size_t size)
  * warmup pass, then iterate until the time target is met.
  */
 static uint64_t bench_read(const char *path, uint8_t *buf, size_t size,
-                           uint64_t *out_ns, uint64_t *out_iters)
+                           uint64_t *out_ns, uint64_t *out_min_ns,
+                           uint64_t *out_iters)
 {
     uint64_t total_ns = 0;
+    uint64_t best_ns = 0;
     uint64_t iters = 0;
 
     (void)read_pass(path, buf, size);          /* warmup */
@@ -220,6 +222,9 @@ static uint64_t bench_read(const char *path, uint8_t *buf, size_t size,
             break;
         }
         total_ns += one;
+        if (best_ns == 0 || one < best_ns) {
+            best_ns = one;
+        }
         iters++;
         if (iters >= s_min_iters && total_ns >= s_target_ns) {
             break;
@@ -228,24 +233,27 @@ static uint64_t bench_read(const char *path, uint8_t *buf, size_t size,
 
     if (iters == 0) {
         *out_ns = 0;
+        *out_min_ns = 0;
         *out_iters = 0;
         return 0;
     }
 
     *out_ns = total_ns / iters;
+    *out_min_ns = best_ns;
     *out_iters = iters;
     return *out_ns;
 }
 
 static void bench_case(const char *label, const char *rules,
                        const char *keywords_path, const char *path, size_t size,
-                       uint64_t read_ns, uint64_t *out_stage_ns,
-                       uint64_t *out_iters)
+                       uint64_t read_min_ns, uint64_t *out_stage_min_ns,
+                       uint64_t *out_stage_mean_ns, uint64_t *out_iters)
 {
     struct scan_dlp_config cfg;
     struct scan_file_result result;
     struct scan_file_ctx ctx;
     uint64_t total_ns = 0;
+    uint64_t best_ns = 0;
     unsigned iters = 0;
 
     memset(&cfg, 0, sizeof(cfg));
@@ -258,7 +266,8 @@ static void bench_case(const char *label, const char *rules,
 
     if (scan_dlp_init(&cfg) != DPI_SUCCESS) {
         fprintf(stderr, "  %-28s init failed\n", label);
-        *out_stage_ns = 0;
+        *out_stage_min_ns = 0;
+        *out_stage_mean_ns = 0;
         *out_iters = 0;
         return;
     }
@@ -273,11 +282,16 @@ static void bench_case(const char *label, const char *rules,
 
     while (iters < MAX_ITERS) {
         uint64_t t0;
+        uint64_t one;
 
         memset(&result, 0, sizeof(result));
         t0 = now_ns();
         (void)scan_dlp_run(&ctx, &result);
-        total_ns += now_ns() - t0;
+        one = now_ns() - t0;
+        total_ns += one;
+        if (best_ns == 0 || one < best_ns) {
+            best_ns = one;
+        }
         iters++;
 
         if (iters >= s_min_iters && total_ns >= s_target_ns) {
@@ -287,19 +301,21 @@ static void bench_case(const char *label, const char *rules,
 
     scan_dlp_cleanup();
 
-    *out_stage_ns = total_ns / iters;
+    *out_stage_min_ns = best_ns;
+    *out_stage_mean_ns = total_ns / iters;
     *out_iters = iters;
 
     {
         double mb = (double)size / (1024.0 * 1024.0);
-        double stage_ms = (double)*out_stage_ns / 1e6;
-        double read_ms = (double)read_ns / 1e6;
-        double scan_ms = stage_ms - read_ms;
-        double stage_mbs = (stage_ms > 0.0) ? mb / (stage_ms / 1000.0) : 0.0;
+        double stage_min_ms = (double)best_ns / 1e6;
+        double stage_mean_ms = (double)(total_ns / iters) / 1e6;
+        double read_ms = (double)read_min_ns / 1e6;
+        double scan_ms = stage_min_ms - read_ms;
         double scan_mbs = (scan_ms > 0.0) ? mb / (scan_ms / 1000.0) : 0.0;
 
-        printf("  %-30s %6u %9.3f %9.3f %9.3f %9.1f %9.1f\n",
-               label, iters, read_ms, stage_ms, scan_ms, stage_mbs, scan_mbs);
+        printf("  %-30s %6u %9.3f %9.3f %9.3f %9.3f %9.1f\n",
+               label, iters, read_ms, stage_min_ms, stage_mean_ms, scan_ms,
+               scan_mbs);
     }
 }
 
@@ -445,24 +461,23 @@ int main(int argc, char **argv)
         /* Warm the page cache, then measure the I/O floor */
         {
             uint64_t read_ns = 0;
+            uint64_t read_min_ns = 0;
             uint64_t read_iters = 0;
 
-            (void)bench_read(text_path, text, size, &read_ns, &read_iters);
+            (void)bench_read(text_path, text, size, &read_ns, &read_min_ns,
+                             &read_iters);
 
             printf("--- %zu bytes (%.2f MiB) ---\n", size, sizes[s]);
             printf("  %-30s %6s %9s %9s %9s %9s %9s\n",
-                   "case", "iters", "read_ms", "stage_ms", "scan_ms",
-                   "stage/MBs", "scan/MBs");
-            printf("  %-30s %6" PRIu64 " %9.3f %9s %9s %9.1f %9s\n",
+                   "case", "iters", "read_min", "stage_min", "stage_mean",
+                   "scan_min", "scan/MBs");
+            printf("  %-30s %6" PRIu64 " %9.3f %9s %9s %9s %9s\n",
                    "read-only (I/O floor)", read_iters,
-                   (double)read_ns / 1e6, "-", "-",
-                   (read_ns > 0)
-                       ? (sizes[s] / ((double)read_ns / 1e9))
-                       : 0.0,
-                   "-");
+                   (double)read_min_ns / 1e6, "-", "-", "-", "-");
 
             for (i = 0; i < CASE_COUNT; i++) {
-                uint64_t stage_ns = 0;
+                uint64_t stage_min_ns = 0;
+                uint64_t stage_mean_ns = 0;
                 uint64_t iters = 0;
 
                 kw = s_cases[i].keywords;
@@ -474,7 +489,8 @@ int main(int argc, char **argv)
                 }
                 bench_case(s_cases[i].label, s_cases[i].rules,
                            (kw > 0) ? kw_path : NULL, text_path, size,
-                           read_ns, &stage_ns, &iters);
+                           read_min_ns, &stage_min_ns, &stage_mean_ns,
+                           &iters);
             }
             printf("\n");
         }
