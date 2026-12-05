@@ -711,6 +711,38 @@ UDP/53 规则属于这一类）。现在 DNS 走同一条"提供者 → 应用�
 `test_raw_rules_on_dns_flow` 钉住它（raw 规则与 `dns_query` 规则各命中一次，
 不重复）。
 
+## 17. 二进制算子与证书缓冲（实测 78.8%）
+
+P3c 之后的第二大零头：`byte_test` 453、`isdataat` 443、`tls.certs` 441。
+
+| 选项 | 语义 | 实现要点 |
+|------|------|----------|
+| `isdataat:<N>[,relative][,rawbytes]` | 还剩至少 N 字节（`!N` = 少于 N） | `relative` 以**上一个 content 匹配的末尾**为基准；`rawbytes` 需要"原始报文坐标"，应用层 pass 里没有，因此**整条拒绝**而不是按错字节评估 |
+| `byte_test:<bytes>,<op>,<value>,<offset>[,…]` | 在偏移处读 1–4 字节并比较 | 支持 `= ! < > <= >= & ^`（`!` 前缀取反）、十进制/`0x`/`hex` 值、`big`/`little`、负偏移、`string` 字面比较；`oct`/`dce` 未实现 → 整条拒绝 |
+| `tls.certs` | 证书字节（DER）作为缓冲 | `tls_cert_stream` 新增 `leaf_der[TLS_CERT_LEAF_MAX=2048]`，只保留**叶证书前 2048 字节**；超出置 `leaf_truncated`（显式标记，不静默） |
+
+三者都在 content 链之后评估（`relative` 需要 `prev_end`），与 `pcre` 同一位置；
+`isdataat` 在没有任何 content 的规则里从缓冲区起点计算。
+
+**实测（ET Open，51,841 条）**：
+
+| | P3c | 接缝 | **本轮** |
+|---|---:|---:|---:|
+| 可用规则 | 39,947（77.1%） | 39,947（77.1%） | **40,866（78.8%）** |
+
+本轮 **+919**：`tls.certs` 从跳过列表消失，`byte_test`/`isdataat` 降到 0。
+
+新增/暴露的跳过项（原先被上面三项挡住，现在可见）：`byte_jump` 419、
+`stream_size` 193、`content` 181（content 本身解析失败，待查）、
+`http.content_len` 124。
+
+### 17.1 已知边界
+
+- `tls.certs` 只有叶证书**头部 2 KiB**：ASN.1 头、OID、CN 等在前部的内容可匹配，
+  靠后的扩展不行。完整证书缓冲会让每个 TLS 槽位再涨 2 KiB（默认 4096 槽位 ×
+  2 方向 ≈ +16 MiB），按需分配只在有 `tls.certs` 规则时才付。
+- TLS 1.3 证书加密，`tls.certs` 同样不可用（与 `tls_cert_subject` 一致）。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

@@ -637,6 +637,19 @@ static size_t msg_feed(struct tls_cert_stream *st, const uint8_t *buf,
                 memcpy(st->prefix + st->prefix_len, buf + off, copy);
                 st->prefix_len = (uint16_t)(st->prefix_len + copy);
             }
+            /* Rule buffer: only the leaf (the first certificate) is kept */
+            if (st->chain.count == 0) {
+                size_t room = TLS_CERT_LEAF_MAX - st->leaf_len;
+                size_t copy = (take > room) ? room : take;
+
+                if (copy > 0) {
+                    memcpy(st->leaf_der + st->leaf_len, buf + off, copy);
+                    st->leaf_len = (uint16_t)(st->leaf_len + copy);
+                }
+                if (take > copy) {
+                    st->leaf_truncated = true;  /* reported, never silent */
+                }
+            }
             st->cert_left -= (uint32_t)take;
             st->list_left -= (uint32_t)take;
             off += take;

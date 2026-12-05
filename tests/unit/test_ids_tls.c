@@ -29,6 +29,8 @@ struct captured {
     char issuer[256];
     unsigned client_calls;
     unsigned server_calls;
+    uint8_t cert_head[64];      /**< First bytes of tls.certs */
+    size_t cert_head_len;
 };
 
 static int on_msg(void *user, bool from_client, const struct ids_tls_msg *msg)
@@ -36,6 +38,12 @@ static int on_msg(void *user, bool from_client, const struct ids_tls_msg *msg)
     struct captured *c = user;
 
     c->messages++;
+    if (msg->certs != NULL && msg->certs_len > 0) {
+        c->cert_head_len = (msg->certs_len < sizeof(c->cert_head))
+                               ? msg->certs_len
+                               : sizeof(c->cert_head);
+        memcpy(c->cert_head, msg->certs, c->cert_head_len);
+    }
     if (from_client) {
         c->client_calls++;
         if (msg->sni != NULL && msg->sni_len < sizeof(c->sni)) {
@@ -189,6 +197,13 @@ static void test_certificate_chain(void **state)
     /* The fixture's leaf: CN=example.test, issued by the intermediate */
     assert_non_null(strstr(cap.subject, "example.test"));
     assert_non_null(strstr(cap.issuer, "DPI Test Intermediate CA"));
+
+    /* tls.certs carries the head of the leaf certificate, which is the
+     * DER sequence header a rule would match on */
+    assert_true(cap.cert_head_len > 0);
+    assert_int_equal(cap.cert_head[0], 0x30);   /* SEQUENCE */
+    assert_true(st.certs.leaf_len >= cap.cert_head_len);
+    assert_false(st.certs.leaf_truncated);
 
     /* Further server bytes are ignored once the chain is resolved */
     assert_int_equal(ids_tls_feed(&st, false, rec, len, on_msg, &cap), 0);

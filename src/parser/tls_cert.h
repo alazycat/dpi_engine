@@ -106,8 +106,21 @@ int tls_cert_parse_message(const uint8_t *body, size_t len, uint32_t now,
  * ============================================================================ */
 
 /** Opaque-ish stream state (allocate one per flow, zeroed) */
+/**
+ * Head of the leaf certificate kept for rule matching (tls.certs).
+ *
+ * Suricata matches the certificate bytes; rules that look at the ASN.1
+ * header, OIDs or the subject strings need only the beginning, so the
+ * buffer is bounded instead of unbounded (there is no allocation on the
+ * data path). Truncation is flagged, never silent.
+ */
+#define TLS_CERT_LEAF_MAX       2048
+
 struct tls_cert_stream {
     struct tls_cert_chain chain;
+    uint8_t leaf_der[TLS_CERT_LEAF_MAX]; /**< Head of the leaf certificate */
+    uint16_t leaf_len;
+    bool leaf_truncated;
     uint8_t prefix[TLS_CERT_PREFIX_MAX];
     uint16_t prefix_len;
     uint32_t cert_left;     /**< Bytes left in the current certificate */

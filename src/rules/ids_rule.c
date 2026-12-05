@@ -82,6 +82,14 @@ struct ids_rule {
     bool has_urilen;
     uint32_t urilen_min;
     uint32_t urilen_max;
+    /* isdataat: how many bytes must remain (relative to the last content) */
+    bool has_isdataat;
+    bool isdataat_negated;
+    bool isdataat_relative;
+    uint32_t isdataat_at;
+    /* byte_test: read bytes at an offset and compare */
+    uint8_t byte_test_count;
+    struct ids_byte_test byte_test[IDS_MAX_BYTE_TEST];
     /* sticky buffer selected by http_* options (applies to contents) */
     uint8_t sticky;
     /* dotprefix written before its content (applies to the next one) */
@@ -704,7 +712,7 @@ static bool option_unsupported(const char *key)
         "tls_cert_serial", "tls_cert_fingerprint", "tls_version",
         "tls_store", "ja3_hash", "ja3_string", "ja4_hash", "dns_query",
         "ssh_proto", "ssh_banner", "ip_proto", "sameip", "stream_size",
-        "byte_test", "byte_jump", "byte_extract", "pkt_data", "rawbytes",
+        "byte_jump", "byte_extract", "pkt_data",
         "replace", "resp_", "tag", "detection_filter", "threshold",
     };
     size_t i;
@@ -839,6 +847,222 @@ static int parse_pcre(struct ids_rule *rule, const char *val, size_t val_len)
         return -1;
     }
     rule->pcre_buffer = rule->sticky;
+    return 1;
+}
+
+/**
+ * Parse `isdataat:<N>[,relative][,rawbytes]` (optionally `!<N>`).
+ *
+ * "At least N bytes remain": from the end of the last content match with
+ * `relative` (the common form), or from the start of the buffer otherwise.
+ * `rawbytes` means "relative to the raw packet", which this engine does not
+ * have inside an app-layer pass, so the rule is rejected instead of being
+ * evaluated against the wrong bytes.
+ */
+static int parse_isdataat(struct ids_rule *rule, const char *val, size_t len)
+{
+    char buf[64];
+    char *save = NULL;
+    char *tok;
+    size_t n = 0;
+
+    while (len > 0 && (val[0] == ' ' || val[0] == '\t')) {
+        val++;
+        len--;
+    }
+    while (len > 0 && (val[len - 1] == ' ' || val[len - 1] == '\t' ||
+                       val[len - 1] == '"')) {
+        len--;
+    }
+    if (len == 0 || len >= sizeof(buf)) {
+        return -1;
+    }
+    memcpy(buf, val, len);
+    buf[len] = '\0';
+
+    tok = strtok_r(buf, ",", &save);
+    if (tok == NULL) {
+        return -1;
+    }
+    while (*tok == ' ') {
+        tok++;
+    }
+    if (*tok == '!') {
+        rule->isdataat_negated = true;
+        tok++;
+    }
+    {
+        uint32_t at;
+
+        if (!parse_u32(tok, &at)) {
+            return -1;
+        }
+        rule->isdataat_at = at;
+    }
+    while ((tok = strtok_r(NULL, ",", &save)) != NULL) {
+        while (*tok == ' ') {
+            tok++;
+        }
+        if (strcmp(tok, "relative") == 0) {
+            rule->isdataat_relative = true;
+        } else if (strcmp(tok, "rawbytes") == 0) {
+            return -1;              /* not evaluable in an app-layer pass */
+        } else if (*tok != '\0') {
+            return -1;
+        }
+        n++;
+    }
+    (void)n;
+    rule->has_isdataat = true;
+    return 1;
+}
+
+/**
+ * Parse `byte_test:<bytes>,<op>,<value>,<offset>[,relative][,big|little]
+ * [,string|hex][,dec|oct][,dce]`.
+ *
+ * Flags decide how the value is read, and Suricata lets them appear after
+ * it, so the fields are tokenised first and interpreted second. Supported:
+ * 1-4 bytes, the numeric operators (optional `!` prefix means "not"),
+ * decimal or hex values, big/little endian, negative offsets and the string
+ * form of `=`/`!`. Anything else rejects the rule instead of being silently
+ * approximated.
+ */
+static int parse_byte_test(struct ids_rule *rule, const char *val, size_t len)
+{
+    char buf[128];
+    char *save = NULL;
+    char *tok;
+    char *fields[12];
+    int nfields = 0;
+    struct ids_byte_test *bt;
+    uint32_t bytes;
+    bool hex_value = false;
+    bool string_value = false;
+    int i;
+
+    while (len > 0 && (val[0] == ' ' || val[0] == '\t')) {
+        val++;
+        len--;
+    }
+    while (len > 0 && (val[len - 1] == ' ' || val[len - 1] == '\t' ||
+                       val[len - 1] == '"')) {
+        len--;
+    }
+    if (len == 0 || len >= sizeof(buf)) {
+        return -1;
+    }
+    if (rule->byte_test_count >= IDS_MAX_BYTE_TEST) {
+        return -1;
+    }
+    memcpy(buf, val, len);
+    buf[len] = '\0';
+
+    for (tok = strtok_r(buf, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        while (*tok == ' ') {
+            tok++;
+        }
+        if (nfields >= (int)(sizeof(fields) / sizeof(fields[0]))) {
+            return -1;
+        }
+        fields[nfields++] = tok;
+    }
+    if (nfields < 4) {
+        return -1;              /* bytes, op, value, offset are required */
+    }
+
+    bt = &rule->byte_test[rule->byte_test_count];
+    memset(bt, 0, sizeof(*bt));
+    bt->op = IDS_BT_EQ;
+
+    /* Flags first: they change how the value field is parsed */
+    for (i = 4; i < nfields; i++) {
+        const char *f = fields[i];
+
+        if (strcmp(f, "relative") == 0) {
+            bt->relative = true;
+        } else if (strcmp(f, "little") == 0) {
+            bt->little = true;
+        } else if (strcmp(f, "big") == 0) {
+            bt->little = false;
+        } else if (strcmp(f, "string") == 0) {
+            string_value = true;
+        } else if (strcmp(f, "hex") == 0) {
+            hex_value = true;
+        } else if (strcmp(f, "dec") == 0) {
+            hex_value = false;
+        } else {
+            return -1;          /* oct, dce, unknown: skip the rule */
+        }
+    }
+
+    if (!parse_u32(fields[0], &bytes) || bytes < 1 || bytes > 4) {
+        return -1;
+    }
+    bt->bytes = (uint8_t)bytes;
+
+    {
+        const char *op = fields[1];
+
+        if (*op == '!') {
+            bt->negate = true;
+            op++;
+        }
+        if (strcmp(op, "=") == 0) {
+            bt->op = IDS_BT_EQ;
+        } else if (strcmp(op, "!") == 0) {
+            bt->negate = true;
+            bt->op = IDS_BT_EQ;
+        } else if (strcmp(op, "<") == 0) {
+            bt->op = IDS_BT_LT;
+        } else if (strcmp(op, ">") == 0) {
+            bt->op = IDS_BT_GT;
+        } else if (strcmp(op, "<=") == 0) {
+            bt->op = IDS_BT_LE;
+        } else if (strcmp(op, ">=") == 0) {
+            bt->op = IDS_BT_GE;
+        } else if (strcmp(op, "&") == 0) {
+            bt->op = IDS_BT_AND;
+        } else if (strcmp(op, "^") == 0) {
+            bt->op = IDS_BT_XOR;
+        } else {
+            return -1;
+        }
+    }
+
+    if (string_value) {
+        size_t n = strlen(fields[2]);
+
+        if (n != bt->bytes || n > sizeof(bt->str)) {
+            return -1;
+        }
+        memcpy(bt->str, fields[2], n);
+        bt->str_len = (uint8_t)n;
+        bt->is_string = true;
+    } else if (hex_value) {
+        char *endp = NULL;
+        unsigned long v = strtoul(fields[2], &endp, 16);
+
+        if (endp == fields[2] || *endp != '\0') {
+            return -1;
+        }
+        bt->value = (uint32_t)v;
+    } else if (fields[2][0] == '0' &&
+               (fields[2][1] == 'x' || fields[2][1] == 'X')) {
+        bt->value = (uint32_t)strtoul(fields[2] + 2, NULL, 16);
+    } else {
+        char *endp = NULL;
+        unsigned long v = strtoul(fields[2], &endp, 10);
+
+        if (endp == fields[2] || *endp != '\0') {
+            return -1;
+        }
+        bt->value = (uint32_t)v;
+    }
+
+    bt->offset = (int32_t)strtol(fields[3], NULL, 10);
+    rule->byte_test_count++;
     return 1;
 }
 
@@ -1146,6 +1370,10 @@ static int apply_option(struct ids_rule *rule, const char *key,
         rule->sticky = IDS_BUF_TLS_CERT_SUBJECT;
         return 1;
     }
+    if (strcmp(key, "tls_certs") == 0 || strcmp(key, "tls.certs") == 0) {
+        rule->sticky = IDS_BUF_TLS_CERTS;
+        return 1;
+    }
     if (strcmp(key, "tls_cert_issuer") == 0 ||
         strcmp(key, "tls.cert_issuer") == 0) {
         rule->sticky = IDS_BUF_TLS_CERT_ISSUER;
@@ -1169,6 +1397,12 @@ static int apply_option(struct ids_rule *rule, const char *key,
         strcmp(key, "http.header_names") == 0) {
         rule->sticky = IDS_BUF_HTTP_HEADER_NAMES;
         return 1;
+    }
+    if (strcmp(key, "isdataat") == 0) {
+        return parse_isdataat(rule, val, val_len);
+    }
+    if (strcmp(key, "byte_test") == 0) {
+        return parse_byte_test(rule, val, val_len);
     }
     if (strcmp(key, "bsize") == 0) {
         /* Same operator set as dsize, applied to the anchor buffer */
@@ -1909,6 +2143,84 @@ static const uint8_t *buffer_bytes(const struct ids_packet *pkt, uint8_t which,
     return ids_buffer_at(pkt->buffers, which, len);
 }
 
+/**
+ * isdataat: are there at least N bytes left?
+ *
+ * "Left" means from the end of the last content match when the option says
+ * `relative`, otherwise from the start of the buffer. The negated form
+ * matches when fewer remain, which is how rules say "content is at the end".
+ */
+static bool isdataat_ok(const struct ids_rule *rule, size_t buf_len,
+                        size_t prev_end)
+{
+    size_t available;
+    bool ok;
+
+    if (!rule->has_isdataat) {
+        return true;
+    }
+    if (rule->isdataat_relative) {
+        if (prev_end > buf_len) {
+            return false;
+        }
+        available = buf_len - prev_end;
+    } else {
+        available = buf_len;
+    }
+    ok = available >= (size_t)rule->isdataat_at;
+    return rule->isdataat_negated ? !ok : ok;
+}
+
+/** Read `bt->bytes` bytes at @p pos, honouring endianness */
+static uint32_t byte_test_read(const struct ids_byte_test *bt,
+                               const uint8_t *buf, size_t pos)
+{
+    uint32_t v = 0;
+    uint8_t i;
+
+    if (bt->little) {
+        for (i = 0; i < bt->bytes; i++) {
+            v |= (uint32_t)buf[pos + i] << (8 * i);
+        }
+    } else {
+        for (i = 0; i < bt->bytes; i++) {
+            v = (v << 8) | buf[pos + i];
+        }
+    }
+    return v;
+}
+
+/** byte_test: read bytes at (relative) offset and compare */
+static bool byte_test_ok(const struct ids_byte_test *bt, const uint8_t *buf,
+                         size_t buf_len, size_t prev_end)
+{
+    int64_t base = bt->relative ? (int64_t)prev_end : 0;
+    int64_t pos = base + bt->offset;
+    uint32_t v;
+    bool ok;
+
+    if (pos < 0 || (uint64_t)pos + bt->bytes > (uint64_t)buf_len) {
+        return false;               /* cannot read: cannot match */
+    }
+    if (bt->is_string) {
+        ok = memcmp(buf + pos, bt->str, bt->bytes) == 0;
+        return bt->negate ? !ok : ok;
+    }
+
+    v = byte_test_read(bt, buf, (size_t)pos);
+    switch (bt->op) {
+    case IDS_BT_EQ:  ok = (v == bt->value); break;
+    case IDS_BT_LT:  ok = (v < bt->value); break;
+    case IDS_BT_GT:  ok = (v > bt->value); break;
+    case IDS_BT_LE:  ok = (v <= bt->value); break;
+    case IDS_BT_GE:  ok = (v >= bt->value); break;
+    case IDS_BT_AND: ok = ((v & bt->value) == bt->value); break;
+    case IDS_BT_XOR: ok = ((v ^ bt->value) != 0); break;
+    default:         return false;
+    }
+    return bt->negate ? !ok : ok;
+}
+
 /** Case-independent byte compare honouring the nocase flag */
 static bool bytes_equal(const uint8_t *a, const uint8_t *b, size_t len,
                         bool nocase)
@@ -2029,14 +2341,11 @@ static bool rule_matches(const struct ids_rule *rule,
         }
     }
 
-    /* Rules with no positive content (header/dsize only, or pcre-only) are
-     * decided by the checks above plus the regex below. */
+    /* Rules with no positive content (header/dsize only, or pcre-only) have
+     * nothing to be relative to. */
     if (rule->anchor >= rule->content_count) {
-        if (rule->pcre == NULL) {
-            return true;
-        }
-        prev_end = 0;                   /* nothing to be relative to */
-        goto evaluate_pcre;
+        prev_end = 0;
+        goto evaluate_conditions;
     }
 
     prev_end = anchor_end;
@@ -2106,7 +2415,18 @@ static bool rule_matches(const struct ids_rule *rule,
         prev_end = (size_t)pos + c->len;
     }
 
-evaluate_pcre:
+evaluate_conditions:
+    /* isdataat/byte_test read relative to the end of the last content match,
+     * so they are evaluated after the chain, like pcre. */
+    if (!isdataat_ok(rule, buf_len, prev_end)) {
+        return false;
+    }
+    for (idx = 0; idx < rule->byte_test_count; idx++) {
+        if (!byte_test_ok(&rule->byte_test[idx], buf, buf_len, prev_end)) {
+            return false;
+        }
+    }
+
     /* The regex applies to the buffer selected when it was written. With
      * /R it starts where the last content match ended. */
     if (rule->pcre != NULL) {

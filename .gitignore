@@ -74,3 +74,5 @@ fuzz-findings/
 build-fuzz/
 # scratch files used while writing a commit message
 .commit_msg.txt
+# scratch scripts used while measuring rule coverage
+.samples.sh

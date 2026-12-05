@@ -146,7 +146,7 @@ static void test_parse_unsupported_rules_are_skipped(void **state)
     const char *const bad[] = {
         /* Binary matcher we do not implement */
         "alert tcp any any -> any any (msg:\"byte\"; content:\"a\"; "
-        "byte_test:1,=,0,0; sid:10;)",
+        "byte_jump:1,0; sid:10;)",
         /* Protocol buffer we do not implement (bodies are not kept) */
         "alert tcp any any -> any any (msg:\"body\"; http_client_body; "
         "content:\"/admin\"; sid:11;)",
@@ -222,13 +222,13 @@ static void test_reject_reasons(void **state)
     uint32_t i;
     bool saw_variable = false;
     bool saw_app_proto = false;
-    bool saw_byte_test = false;
+    bool saw_byte_jump = false;
     bool saw_sid = false;
     static const char *const rules[] = {
         "alert tcp $HOME_NET any -> $EXTERNAL_NET any (msg:\"v\"; "
         "content:\"a\"; sid:1;)",
         "alert ntp any any -> any any (msg:\"h\"; content:\"a\"; sid:2;)",
-        "alert tcp any any -> any any (msg:\"b\"; byte_test:1,=,0,0; "
+        "alert tcp any any -> any any (msg:\"b\"; byte_jump:1,0; "
         "sid:3;)",
         "alert tcp any any -> any any (msg:\"nodid\"; content:\"a\";)",
         "not a rule at all",
@@ -248,12 +248,12 @@ static void test_reject_reasons(void **state)
     for (i = 0; i < st.rejected_count; i++) {
         if (strcmp(st.rejected[i].name, "variable") == 0) saw_variable = true;
         if (strcmp(st.rejected[i].name, "app-proto") == 0) saw_app_proto = true;
-        if (strcmp(st.rejected[i].name, "byte_test") == 0) saw_byte_test = true;
+        if (strcmp(st.rejected[i].name, "byte_jump") == 0) saw_byte_jump = true;
         if (strcmp(st.rejected[i].name, "sid") == 0) saw_sid = true;
     }
     assert_true(saw_variable);
     assert_true(saw_app_proto);
-    assert_true(saw_byte_test);
+    assert_true(saw_byte_jump);
     assert_true(saw_sid);
     /* Sorted by descending count: at least one bucket has two entries is
      * not guaranteed here, but the sort must keep the sum intact */
@@ -964,7 +964,170 @@ static void test_dns_query_and_dotprefix(void **state)
     ids_ruleset_free(rs);
 }
 
-/* Which buffers the ruleset needs drives allocation: a rule that reads a
+/* isdataat: "at least N bytes remain" after the last content match, with the
+ * negated form meaning "fewer than N" (the way rules say "content is last"). */
+static void test_isdataat(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_match_hit hit[2];
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"rel\"; content:\"MMcS\"; "
+        "isdataat:4,relative; sid:240;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"neg\"; content:\"END\"; "
+        "isdataat:!1,relative; sid:241;)", &stats), DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 2);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    /* relative: 4 bytes after "MMcS" */
+    {
+        struct ids_packet p = pkt_of("MMcSABCD");
+
+        assert_int_equal(ids_ruleset_match(rs, &p, hit, 2), 1);
+        assert_int_equal(hit[0].sid, 240);
+        p = pkt_of("MMcSAB");           /* only 2 left */
+        assert_int_equal(ids_ruleset_match(rs, &p, hit, 2), 0);
+    }
+    /* negated relative: nothing left after "END" */
+    {
+        struct ids_packet p = pkt_of("the END");
+
+        assert_int_equal(ids_ruleset_match(rs, &p, hit, 2), 1);
+        assert_int_equal(hit[0].sid, 241);
+        p = pkt_of("the ENDx");         /* one byte left: negated form fails */
+        assert_int_equal(ids_ruleset_match(rs, &p, hit, 2), 0);
+    }
+    ids_ruleset_free(rs);
+}
+
+/* byte_test: read 1-4 bytes at an offset (relative to the last content
+ * match or absolute) and compare, honouring endianness and negation. */
+static void test_byte_test(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_match_hit hit[5];
+    static const uint8_t big[] = "HDR\x01\x02";
+    static const uint8_t lit[] = "HDRabc";
+    static const uint8_t guard[] = "MMcS\x00\x00";
+    static const uint8_t skipl[] = "HDRabA";
+    struct ids_packet p;
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"eq\"; content:\"HDR\"; "
+        "byte_test:2,=,0x0102,0,relative; sid:250;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"le\"; content:\"HDR\"; "
+        "byte_test:2,=,0x0201,0,relative,little; sid:251;)", &stats),
+        DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"str\"; content:\"HDR\"; "
+        "byte_test:3,=,abc,0,relative,string; sid:252;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"and\"; content:\"MMcS\"; "
+        "byte_test:2,!&,0xFFFF,0,relative; sid:253;)", &stats), DPI_SUCCESS);
+    /* Non-zero relative offset: the byte 2 after the match must be 'A' */
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"off\"; content:\"HDR\"; "
+        "byte_test:1,=,0x41,2,relative; sid:254;)", &stats), DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 5);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    memset(&p, 0, sizeof(p));
+    p.payload = big;
+    p.len = sizeof(big) - 1;
+    /* 250 reads 0x0102 big endian, 251 the same bytes little endian */
+    {
+        int n = ids_ruleset_match(rs, &p, hit, 5);
+        bool saw_big = false;
+        bool saw_little = false;
+        int k;
+
+        assert_int_equal(n, 2);
+        for (k = 0; k < n; k++) {
+            if (hit[k].sid == 250) {
+                saw_big = true;
+            } else if (hit[k].sid == 251) {
+                saw_little = true;
+            }
+        }
+        assert_true(saw_big);
+        assert_true(saw_little);
+    }
+
+    p.payload = lit;
+    p.len = sizeof(lit) - 1;
+    assert_int_equal(ids_ruleset_match(rs, &p, hit, 5), 1); /* 252 */
+    assert_int_equal(hit[0].sid, 252);
+
+    /* "!&" : the two bytes AND 0xFFFF are zero, so the negated test holds */
+    p.payload = guard;
+    p.len = sizeof(guard) - 1;
+    assert_int_equal(ids_ruleset_match(rs, &p, hit, 5), 1);
+    assert_int_equal(hit[0].sid, 253);
+
+    /* Offset arithmetic: 2 bytes past the match */
+    p.payload = skipl;
+    p.len = sizeof(skipl) - 1;
+    assert_int_equal(ids_ruleset_match(rs, &p, hit, 5), 1);
+    assert_int_equal(hit[0].sid, 254);
+
+    /* Reading past the end must not match (and must not read memory) */
+    p.payload = (const uint8_t *)"HDR";
+    p.len = 3;
+    assert_int_equal(ids_ruleset_match(rs, &p, hit, 5), 0);
+
+    ids_ruleset_free(rs);
+}
+
+/* tls.certs: the leaf certificate bytes are a buffer of their own, so a
+ * rule can match the DER header or an OID inside it. */
+static void test_tls_certs_buffer(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_packet pkt;
+    struct ids_buffer_set bufs;
+    struct ids_match_hit hit[2];
+    static const uint8_t der[] = { 0x30, 0x82, 0x01, 0x23, 0x30, 0x81, 0xEB };
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs, "alert tls any any -> any any "
+                                         "(msg:\"der\"; tls.certs; "
+                                         "content:\"|30 82|\"; sid:260;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 1);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    memset(&pkt, 0, sizeof(pkt));
+    memset(&bufs, 0, sizeof(bufs));
+    put(&bufs, IDS_BUF_TLS_CERTS, der, sizeof(der));
+    pkt.buffers = &bufs;
+    pkt.app_proto = IDS_RULE_APP_TLS;
+
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hit, 2), 1);
+    assert_int_equal(hit[0].sid, 260);
+
+    /* The same bytes offered as SNI must not match: a rule sees only the
+     * buffer it names */
+    memset(&bufs, 0, sizeof(bufs));
+    put(&bufs, IDS_BUF_TLS_SNI, der, sizeof(der));
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hit, 2), 0);
+
+    ids_ruleset_free(rs);
+}
+
+/* The `pcre` option: a rule that reads a
  * buffer without anchoring a content on it (urilen) still needs it, or the
  * module would allocate nothing and the rule could never fire. */
 static void test_used_buffers(void **state)
@@ -1189,7 +1352,7 @@ static void test_load_file(void **state)
     fprintf(fp, "content:\"HTTP/1.1\"; sid:201;)\n");
     /* Unsupported rule must be counted, not fatal */
     fprintf(fp, "alert tcp any any -> any any (msg:\"byte\"; "
-                "byte_test:1,=,0,0; sid:202;)\n");
+                "byte_jump:1,0; sid:202;)\n");
     fclose(fp);
 
     memset(&stats, 0, sizeof(stats));
@@ -1290,6 +1453,9 @@ int main(void)
         cmocka_unit_test(test_dotted_buffers_and_urilen),
         cmocka_unit_test(test_bsize_and_extra_buffers),
         cmocka_unit_test(test_dns_query_and_dotprefix),
+        cmocka_unit_test(test_tls_certs_buffer),
+        cmocka_unit_test(test_isdataat),
+        cmocka_unit_test(test_byte_test),
         cmocka_unit_test(test_used_buffers),
         cmocka_unit_test(test_content_keeps_quoted_spaces),
         cmocka_unit_test(test_pcre_option),

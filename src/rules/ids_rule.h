@@ -102,7 +102,36 @@ enum ids_buffer {
     IDS_BUF_TLS_SNI,        /**< ClientHello server name (tls_sni) */
     IDS_BUF_TLS_CERT_SUBJECT, /**< Leaf certificate subject */
     IDS_BUF_TLS_CERT_ISSUER,  /**< Leaf certificate issuer */
+    IDS_BUF_TLS_CERTS,      /**< Head of the leaf certificate (DER) */
     IDS_BUF_COUNT,
+};
+
+/** byte_test comparison operators */
+enum ids_byte_test_op {
+    IDS_BT_EQ = 0,
+    IDS_BT_LT,
+    IDS_BT_GT,
+    IDS_BT_LE,
+    IDS_BT_GE,
+    IDS_BT_AND,
+    IDS_BT_XOR,
+};
+
+#define IDS_MAX_BYTE_TEST       4   /**< per rule */
+#define IDS_BYTE_TEST_STR_MAX   4   /**< comparison value, string form */
+
+/** One `byte_test` option */
+struct ids_byte_test {
+    uint8_t bytes;              /**< 1..4 bytes read at the offset */
+    uint8_t op;                 /**< enum ids_byte_test_op */
+    bool negate;                /**< `!` before the operator */
+    bool relative;              /**< offset from the last content match */
+    bool little;                /**< little endian (default: big) */
+    bool is_string;             /**< value is a literal, not a number */
+    int32_t offset;
+    uint32_t value;             /**< numeric comparison value */
+    uint8_t str[IDS_BYTE_TEST_STR_MAX];
+    uint8_t str_len;
 };
 
 /** One `content` option with its sticky modifiers */

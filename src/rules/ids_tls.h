@@ -55,6 +55,9 @@ struct ids_tls_msg {
     size_t cert_subject_len;
     const uint8_t *cert_issuer;
     size_t cert_issuer_len;
+    /** Head of the leaf certificate (tls.certs); bounded, may be truncated */
+    const uint8_t *certs;
+    size_t certs_len;
 };
 
 /** Per-direction parser state (zeroed before the first feed) */

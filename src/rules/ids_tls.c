@@ -232,6 +232,10 @@ int ids_tls_feed(struct ids_tls_stream *st, bool from_client,
                     msg.cert_issuer = st->issuer;
                     msg.cert_issuer_len = strlen((const char *)st->issuer);
                 }
+                if (st->certs.leaf_len > 0) {
+                    msg.certs = st->certs.leaf_der;
+                    msg.certs_len = st->certs.leaf_len;
+                }
                 st->messages++;
                 emitted++;
                 if (fn(user, from_client, &msg) < 0) {
@@ -269,6 +273,7 @@ static int tls_buffer_cb(void *user, bool from_client,
                    msg->cert_subject_len);
     ids_buffer_put(&set, IDS_BUF_TLS_CERT_ISSUER, msg->cert_issuer,
                    msg->cert_issuer_len);
+    ids_buffer_put(&set, IDS_BUF_TLS_CERTS, msg->certs, msg->certs_len);
     return ctx->emit(ctx->user, &set);
 }
 
@@ -313,7 +318,7 @@ const struct ids_app_provider ids_tls_provider = {
     .name = "tls",
     .proto = IDS_RULE_APP_TLS,
     .owns_mask = (1u << IDS_BUF_TLS_SNI) | (1u << IDS_BUF_TLS_CERT_SUBJECT) |
-                 (1u << IDS_BUF_TLS_CERT_ISSUER),
+                 (1u << IDS_BUF_TLS_CERT_ISSUER) | (1u << IDS_BUF_TLS_CERTS),
     .slot_size = sizeof(struct ids_tls_stream),
     .feed = tls_provider_feed,
     .reset = tls_provider_reset,
