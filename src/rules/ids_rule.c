@@ -1723,6 +1723,32 @@ struct ids_ruleset *ids_ruleset_load_vars(const char *path,
     return load_file(path, vars, stats);
 }
 
+uint32_t ids_ruleset_used_buffers(const struct ids_ruleset *rs)
+{
+    uint32_t mask = 0;
+    uint32_t i;
+    uint32_t j;
+
+    if (rs == NULL) {
+        return 0;
+    }
+    for (i = 0; i < rs->rule_count; i++) {
+        const struct ids_rule *rule = &rs->rules[i];
+
+        for (j = 0; j < rule->content_count; j++) {
+            uint8_t b = rule->content[j].buffer;
+
+            if (b < IDS_BUF_COUNT) {
+                mask |= 1u << b;
+            }
+        }
+        if (rule->pcre != NULL && rule->pcre_buffer < IDS_BUF_COUNT) {
+            mask |= 1u << rule->pcre_buffer;
+        }
+    }
+    return mask;
+}
+
 uint32_t ids_ruleset_count(const struct ids_ruleset *rs)
 {
     return (rs == NULL) ? 0 : rs->rule_count;

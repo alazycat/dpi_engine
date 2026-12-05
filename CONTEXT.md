@@ -35,6 +35,11 @@ itself). Buffers are identified by `IDS_BUF_*`, not by struct field names.
 the buffers present. Not to be confused with the buffers themselves; a set can
 be empty.
 
+**Slot pool** — the preallocated block a provider's per-slot state lives in:
+`slots × 2 directions × slot_size`, allocated only when the loaded rules
+reference one of the provider's buffers. Recycled slot indices are reset, never
+inherited.
+
 **App-layer buffer provider** — the adapter that turns bytes of one protocol
 into buffer sets (`http`, `tls`, `dns`). One per protocol, found by app
 protocol through a closed table (`ids_app_provider_for()`). A protocol with no

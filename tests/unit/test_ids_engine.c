@@ -441,6 +441,103 @@ static void test_raw_rules_on_dns_flow(void **state)
     free(alerts);
 }
 
+/* A recycled stream slot must not hand its parser state to the next flow:
+ * without the reset, a flow that reuses the slot completes the previous
+ * flow's half-read ClientHello and alerts on bytes it never sent. */
+static void test_slot_reuse_drops_provider_state(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+    struct ids_engine_stats stats;
+    struct flow_key a;
+    struct flow_key b;
+    struct flow_key c;
+    uint8_t rec[512];
+    size_t len;
+
+    (void)state;
+
+    memset(&a, 0, sizeof(a));
+    a.src_ip.family = DPI_IP_FAMILY_IPV4;
+    a.dst_ip.family = DPI_IP_FAMILY_IPV4;
+    a.src_ip.v4 = 0x0100000Au;
+    a.dst_ip.v4 = 0x0201A8C0u;
+    a.src_port = 0x9C40u;
+    a.dst_port = 0x01BBu;
+    a.protocol = 6;
+    b = a;
+    b.src_port = 0x9C41u;
+    c = a;
+    c.src_port = 0x9C42u;
+
+    len = build_hello(rec, "bad.example");
+
+    cfg.stream_enabled = true;
+    cfg.stream_slots = 2;           /* force eviction on the third flow */
+    cfg.stream_window_kb = 4;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+
+    /* Flow A: half a ClientHello. No alert, nothing complete yet. */
+    assert_int_equal(ids_engine_inspect(0, 51, &a, 7000, true, 0x0A000001u,
+                                        0xC0A80102u, 40000, 443, 6, true,
+                                        "TLS", IDS_APP_TLS, rec, 20), 0);
+    /* Flow B takes the second slot (no provider work: unknown protocol) */
+    assert_int_equal(ids_engine_inspect(0, 52, &b, 9000, true, 0x0A000001u,
+                                        0xC0A80102u, 40001, 443, 6, true,
+                                        "", IDS_APP_UNKNOWN,
+                                        (const uint8_t *)"zz", 2), 0);
+    /* Flow C recycles the least recently used slot (A's) and sends the
+     * rest of A's ClientHello bytes: they must not complete A's record. */
+    assert_int_equal(ids_engine_inspect(0, 53, &c, 7020, true, 0x0A000001u,
+                                        0xC0A80102u, 40002, 443, 6, true,
+                                        "TLS", IDS_APP_TLS, rec + 20,
+                                        len - 20), 0);
+
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.alerts, 0);
+    assert_int_equal(stats.app_sets, 0);
+    assert_int_equal(stats.stream_evictions, 1);
+    ids_engine_cleanup();
+}
+
+/* Slot state is allocated only for the providers the ruleset needs: a raw
+ * ruleset pays nothing, a tls.* ruleset pays for TLS. */
+static void test_need_driven_allocation(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+    struct ids_engine_stats stats;
+    char path[320];
+    FILE *fp;
+
+    (void)state;
+
+    snprintf(path, sizeof(path), "%s/raw.rules", s_dir);
+    fp = fopen(path, "w");
+    assert_non_null(fp);
+    fprintf(fp, "alert tcp any any -> any any (msg:\"raw only\"; "
+                "content:\"GET \"; sid:4000;)\n");
+    fclose(fp);
+
+    cfg.rules_file = path;
+    cfg.stream_enabled = true;
+    cfg.stream_slots = 32;
+    cfg.stream_window_kb = 4;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.rules_loaded, 1);
+    assert_int_equal(stats.app_pool_bytes, 0);   /* no app-layer state */
+
+    ids_engine_cleanup();
+
+    /* Same config, TLS rule present: the TLS slot state appears */
+    cfg.rules_file = s_rules;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+    ids_engine_get_stats(&stats);
+    assert_true(stats.app_pool_bytes > 0);
+    assert_true(stats.app_pool_bytes <= 32u * 2u * 8192u);  /* bounded */
+    ids_engine_cleanup();
+}
+
 static void test_tls_sni_across_segments(void **state)
 {
     struct ids_engine_config cfg = base_config();
@@ -478,7 +575,8 @@ static void test_tls_sni_across_segments(void **state)
 
     ids_engine_get_stats(&stats);
     assert_int_equal(stats.alerts, 1);
-    assert_int_equal(stats.tls_messages, 1);
+    assert_int_equal(stats.app_sets, 1);    /* one ClientHello -> one set */
+    assert_true(stats.app_pool_bytes > 0);  /* tls.* rules need the pool */
     ids_engine_cleanup();
 
     {
@@ -499,6 +597,10 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_cross_segment_match, setup, teardown),
         cmocka_unit_test_setup_teardown(test_http_sticky_buffers, setup, teardown),
         cmocka_unit_test_setup_teardown(test_raw_rules_on_dns_flow, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_slot_reuse_drops_provider_state,
+                                        setup, teardown),
+        cmocka_unit_test_setup_teardown(test_need_driven_allocation, setup,
+                                        teardown),
         cmocka_unit_test_setup_teardown(test_tls_sni_across_segments, setup, teardown),
     };
 

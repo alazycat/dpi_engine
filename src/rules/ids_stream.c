@@ -51,6 +51,9 @@ struct ids_stream_table {
     uint32_t mask;          /**< slot_count - 1 (power of two) */
     uint64_t tick;
     struct ids_stream_stats stats;
+    /* Slot reuse observer (app-layer state keyed by slot index) */
+    void (*slot_listener)(void *user, uint32_t slot);
+    void *slot_listener_user;
 };
 
 /* ============================================================================
@@ -126,6 +129,9 @@ static struct stream_slot *slot_get(struct ids_stream_table *table,
             slot->used = true;
             slot->last_used = ++table->tick;
             *is_new = true;
+            if (table->slot_listener != NULL) {
+                table->slot_listener(table->slot_listener_user, idx);
+            }
             return slot;
         }
         if (slot->last_used < oldest) {
@@ -144,6 +150,9 @@ static struct stream_slot *slot_get(struct ids_stream_table *table,
     slot->last_used = ++table->tick;
     table->stats.evictions++;
     *is_new = true;
+    if (table->slot_listener != NULL) {
+        table->slot_listener(table->slot_listener_user, oldest_idx);
+    }
     return slot;
 }
 
@@ -244,6 +253,17 @@ void ids_stream_destroy(struct ids_stream_table *table)
     }
     free(table->slots);
     free(table);
+}
+
+void ids_stream_set_slot_listener(struct ids_stream_table *table,
+                                  void (*fn)(void *user, uint32_t slot),
+                                  void *user)
+{
+    if (table == NULL) {
+        return;
+    }
+    table->slot_listener = fn;
+    table->slot_listener_user = user;
 }
 
 uint32_t ids_stream_slot_count(const struct ids_stream_table *table)

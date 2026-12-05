@@ -255,6 +255,14 @@ void ids_ruleset_free(struct ids_ruleset *rs);
 uint32_t ids_ruleset_count(const struct ids_ruleset *rs);
 
 /**
+ * @brief Mask of IDS_BUF_* the loaded rules can match on
+ *
+ * Lets the engine allocate app-layer state only for the providers the
+ * ruleset actually needs: no `tls.*` option means no TLS parser slots.
+ */
+uint32_t ids_ruleset_used_buffers(const struct ids_ruleset *rs);
+
+/**
  * @brief Longest content anchor in the rule set
  *
  * A streamed matcher must re-offer at least this many already-seen bytes

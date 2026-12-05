@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ids_app.h"
 #include "ids_tls.h"
 #include "parser/tls_cert.h"
 
@@ -243,3 +244,77 @@ int ids_tls_feed(struct ids_tls_stream *st, bool from_client,
     }
     return emitted;
 }
+
+/* ============================================================================
+ * App-Layer Buffer Provider
+ * ============================================================================ */
+
+struct tls_emit_ctx {
+    ids_buffer_emit_fn emit;
+    void *user;
+};
+
+/** Translate one TLS message into the buffer set the matcher understands */
+static int tls_buffer_cb(void *user, bool from_client,
+                         const struct ids_tls_msg *msg)
+{
+    struct tls_emit_ctx *ctx = user;
+    struct ids_buffer_set set;
+
+    (void)from_client;          /* orientation belongs to the engine */
+
+    memset(&set, 0, sizeof(set));
+    ids_buffer_put(&set, IDS_BUF_TLS_SNI, msg->sni, msg->sni_len);
+    ids_buffer_put(&set, IDS_BUF_TLS_CERT_SUBJECT, msg->cert_subject,
+                   msg->cert_subject_len);
+    ids_buffer_put(&set, IDS_BUF_TLS_CERT_ISSUER, msg->cert_issuer,
+                   msg->cert_issuer_len);
+    return ctx->emit(ctx->user, &set);
+}
+
+/**
+ * Feed stream bytes.
+ *
+ * The parser accumulates the ClientHello itself, so it is offered only the
+ * bytes not seen before (`new_len`) even though the seam hands it the whole
+ * contiguous slice - re-feeding the overlap would duplicate record bytes.
+ */
+static int tls_provider_feed(void *slot, bool from_client, const uint8_t *buf,
+                            size_t len, size_t new_len,
+                            ids_buffer_emit_fn emit, void *user)
+{
+    struct ids_tls_stream *st = slot;
+    struct tls_emit_ctx ctx;
+
+    if (st == NULL) {
+        return -DPI_EINVAL;     /* declared slot_size > 0 */
+    }
+    if (new_len > len) {
+        new_len = len;
+    }
+    if (new_len == 0 || emit == NULL) {
+        return 0;
+    }
+    ctx.emit = emit;
+    ctx.user = user;
+    (void)ids_tls_feed(st, from_client, buf + (len - new_len), new_len,
+                       tls_buffer_cb, &ctx);
+    return 0;
+}
+
+static void tls_provider_reset(void *slot)
+{
+    if (slot != NULL) {
+        ids_tls_reset((struct ids_tls_stream *)slot);
+    }
+}
+
+const struct ids_app_provider ids_tls_provider = {
+    .name = "tls",
+    .proto = IDS_RULE_APP_TLS,
+    .owns_mask = (1u << IDS_BUF_TLS_SNI) | (1u << IDS_BUF_TLS_CERT_SUBJECT) |
+                 (1u << IDS_BUF_TLS_CERT_ISSUER),
+    .slot_size = sizeof(struct ids_tls_stream),
+    .feed = tls_provider_feed,
+    .reset = tls_provider_reset,
+};

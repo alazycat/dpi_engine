@@ -117,6 +117,14 @@ const struct ids_app_provider *ids_app_provider_for(uint8_t proto);
 /** @brief Number of registered providers (for logs / tests) */
 uint32_t ids_app_provider_count(void);
 
+/**
+ * @brief Provider at @p index (0..count-1), NULL past the end
+ *
+ * The engine walks the table to allocate slot state for the providers the
+ * ruleset needs and to reset them when a stream slot is recycled.
+ */
+const struct ids_app_provider *ids_app_provider_at(uint32_t index);
+
 #ifdef __cplusplus
 }
 #endif

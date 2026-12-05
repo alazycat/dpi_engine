@@ -111,6 +111,21 @@ int ids_stream_feed(struct ids_stream_table *table, const struct flow_key *key,
                     size_t len, ids_stream_emit_fn emit, void *user,
                     uint32_t *out_slot);
 
+/**
+ * @brief Observe slot creation and recycling
+ *
+ * @param fn  Called with the slot index *before* any byte of a new flow is
+ *            offered through it. Anything keyed to the slot index (app-layer
+ *            parsers) must be dropped here, otherwise the next flow inherits
+ *            the previous one's half-parsed state.
+ * @param user Opaque context
+ *
+ * Optional: without a listener the table only resets its own state.
+ */
+void ids_stream_set_slot_listener(struct ids_stream_table *table,
+                                  void (*fn)(void *user, uint32_t slot),
+                                  void *user);
+
 /** @brief Snapshot the counters */
 void ids_stream_get_stats(const struct ids_stream_table *table,
                           struct ids_stream_stats *out);

@@ -291,6 +291,68 @@ static void test_guards(void **state)
     ids_stream_destroy(t);
 }
 
+/* Per-slot state (app-layer parsers) is keyed to the slot index, so the
+ * table must announce both creation and recycling, or the next flow reads
+ * the previous flow's half-parsed bytes. */
+struct slot_log {
+    unsigned calls;
+    uint32_t last;
+};
+
+static void on_slot(void *user, uint32_t slot)
+{
+    struct slot_log *log = user;
+
+    log->calls++;
+    log->last = slot;
+}
+
+static void test_slot_listener(void **state)
+{
+    struct ids_stream_config cfg;
+    struct ids_stream_table *t;
+    struct slot_log log = { 0, UINT32_MAX };
+    struct captured cap;
+    struct flow_key a = key_of(1, 80);
+    struct flow_key b = key_of(2, 80);
+    struct flow_key c = key_of(3, 80);
+    static const uint8_t data[] = "hello";
+    uint32_t slot = UINT32_MAX;
+
+    (void)state;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.slots = 2;
+    cfg.window = 4096;
+    memset(&cap, 0, sizeof(cap));
+    t = ids_stream_create(&cfg);
+    assert_non_null(t);
+    ids_stream_set_slot_listener(t, on_slot, &log);
+
+    assert_int_equal(ids_stream_feed(t, &a, true, 1, data, sizeof(data) - 1,
+                                     on_emit, &cap, &slot), 5);
+    assert_int_equal(log.calls, 1);
+    assert_int_equal(log.last, slot);
+    uint32_t slot_a = slot;
+
+    /* Second flow takes the other slot: another announcement */
+    assert_int_equal(ids_stream_feed(t, &b, true, 1, data, sizeof(data) - 1,
+                                     on_emit, &cap, &slot), 5);
+    assert_int_equal(log.calls, 2);
+    uint32_t slot_b = slot;
+
+    /* Third flow recycles the least recently used slot: that index is
+     * announced again so its per-slot state can be dropped */
+    assert_int_equal(ids_stream_feed(t, &c, true, 1, data, sizeof(data) - 1,
+                                     on_emit, &cap, &slot), 5);
+    assert_int_equal(log.calls, 3);
+    assert_int_equal(log.last, slot);
+    assert_int_equal(slot, slot_a);     /* A's slot was the oldest */
+    assert_true(slot != slot_b);        /* ... and it is not B's */
+
+    ids_stream_destroy(t);
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -300,6 +362,7 @@ int main(void)
         cmocka_unit_test(test_per_direction_state),
         cmocka_unit_test(test_window_rolls),
         cmocka_unit_test(test_slot_recycling_is_bounded),
+        cmocka_unit_test(test_slot_listener),
         cmocka_unit_test(test_guards),
     };
 

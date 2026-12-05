@@ -46,12 +46,25 @@ static struct ids_ruleset *g_rules;
 static struct ids_vars *g_vars;
 static struct ids_stream_table *g_stream;
 /* HTTP parsers per stream slot and direction (only used when stream
- * reassembly is on: the buffers must come from contiguous stream bytes) */
+ * reassembly is on: the buffers must come from contiguous stream bytes).
+ * Moves behind the provider seam in stage 3. */
 static struct ids_http_stream *g_http;
 static uint32_t g_http_slots;
-/* TLS parsers per stream slot and direction */
-static struct ids_tls_stream *g_tls;
-static uint32_t g_tls_slots;
+
+/**
+ * Slot state for stateless-by-design providers, one block per provider:
+ * slots x 2 directions x provider->slot_size. Only providers whose buffers
+ * the loaded ruleset uses get a block, so a ruleset without `tls.*` options
+ * allocates nothing for TLS.
+ */
+struct ids_app_pool {
+    const struct ids_app_provider *prov;
+    void *mem;
+    size_t slot_size;
+    uint32_t slots;
+};
+static struct ids_app_pool *g_pools;
+static uint32_t g_pool_count;
 /* PCRE2 match data cannot be shared between threads: one per worker */
 static void **g_pcre_scratch;
 static struct output_sink *g_sink;
@@ -143,6 +156,38 @@ static void alert_json(char *buf, size_t size, uint64_t flow_id,
  * Lifecycle
  * ============================================================================ */
 
+/**
+ * Stream slot created or recycled: drop provider state for that slot.
+ *
+ * Without this a flow that reuses an evicted slot inherits whatever the
+ * previous flow had half-parsed (a ClientHello, an HTTP request line),
+ * which silently attaches one flow's bytes to another's alert.
+ */
+static void slot_reused(void *user, uint32_t slot)
+{
+    uint32_t i;
+
+    (void)user;
+
+    for (i = 0; i < g_pool_count; i++) {
+        struct ids_app_pool *pool = &g_pools[i];
+        uint32_t d;
+
+        if (pool->prov->reset == NULL) {
+            continue;
+        }
+        for (d = 0; d < 2; d++) {
+            pool->prov->reset((uint8_t *)pool->mem +
+                              ((size_t)slot * 2 + d) * pool->slot_size);
+        }
+    }
+    /* HTTP keeps its own table until stage 3 */
+    if (g_http != NULL && g_http_slots > 0 && slot < g_http_slots) {
+        ids_http_reset(&g_http[(size_t)slot * 2 + 0]);
+        ids_http_reset(&g_http[(size_t)slot * 2 + 1]);
+    }
+}
+
 static bool engine_open_sink(const struct ids_engine_config *cfg)
 {
     struct output_sink_config sink_cfg;
@@ -232,11 +277,51 @@ int ids_engine_init(const struct ids_engine_config *cfg)
                 LOG_WARN("IDS rules: no memory for HTTP buffers, sticky "
                          "buffers disabled");
             }
-            g_tls_slots = g_http_slots;
-            g_tls = calloc((size_t)g_tls_slots * 2, sizeof(*g_tls));
-            if (g_tls == NULL) {
-                LOG_WARN("IDS rules: no memory for TLS buffers, tls.* "
-                         "buffers disabled");
+
+            /* Provider slot state, allocated only for what the ruleset
+             * can actually match on. */
+            {
+                uint32_t used = ids_ruleset_used_buffers(g_rules);
+                uint32_t n = ids_app_provider_count();
+                uint32_t i;
+
+                g_pools = calloc(n > 0 ? n : 1, sizeof(*g_pools));
+                for (i = 0; g_pools != NULL && i < n; i++) {
+                    const struct ids_app_provider *prov =
+                        ids_app_provider_at(i);
+                    struct ids_app_pool *pool;
+
+                    if (prov == NULL || prov->slot_size == 0 ||
+                        (prov->owns_mask & used) == 0) {
+                        continue;   /* not needed by this ruleset */
+                    }
+                    pool = &g_pools[g_pool_count];
+                    pool->slot_size = prov->slot_size;
+                    pool->slots = ids_stream_slot_count(g_stream);
+                    pool->mem = calloc((size_t)pool->slots * 2,
+                                       prov->slot_size);
+                    if (pool->mem == NULL) {
+                        LOG_WARN("IDS rules: no memory for %s slot state, "
+                                 "its buffers are disabled", prov->name);
+                        memset(pool, 0, sizeof(*pool));
+                        continue;
+                    }
+                    pool->prov = prov;
+                    g_pool_count++;
+                    g_stats.app_pool_bytes +=
+                        (uint64_t)pool->slots * 2u * (uint64_t)prov->slot_size;
+                    LOG_INFO("IDS rules: %s slot state %u slots x 2 x %zu B",
+                             prov->name, pool->slots, prov->slot_size);
+                }
+                if (ids_app_provider_count() > 0) {
+                    LOG_INFO("IDS rules: app-layer slot state %.1f MiB "
+                             "(%u provider(s) in use)",
+                             (double)g_stats.app_pool_bytes / (1024.0 * 1024.0),
+                             g_pool_count);
+                }
+                /* A recycled slot must not hand its parser state to the
+                 * next flow: drop every provider's state for that index. */
+                ids_stream_set_slot_listener(g_stream, slot_reused, NULL);
             }
             LOG_INFO("IDS rules: stream reassembly on (%u slots x %u KiB "
                      "per direction ~= %u MiB)",
@@ -302,9 +387,16 @@ void ids_engine_cleanup(void)
     free(g_http);
     g_http = NULL;
     g_http_slots = 0;
-    free(g_tls);
-    g_tls = NULL;
-    g_tls_slots = 0;
+    if (g_pools != NULL) {
+        uint32_t i;
+
+        for (i = 0; i < g_pool_count; i++) {
+            free(g_pools[i].mem);
+        }
+        free(g_pools);
+        g_pools = NULL;
+        g_pool_count = 0;
+    }
     output_sink_destroy(g_sink);
     g_sink = NULL;
     if (g_pcre_scratch != NULL) {
@@ -456,52 +548,15 @@ static int match_http_message(struct match_job *job,
 }
 
 /** Match one TLS buffer set; returns alerts */
-static int match_tls_message(struct match_job *job,
-                             const struct ids_tls_msg *msg,
-                             bool from_client)
+/** Offers one provider's buffers to the matcher, already oriented */
+static int emit_from_provider(void *user, const struct ids_buffer_set *set)
 {
-    struct ids_buffer_set set;
-    struct match_job dir_job = *job;
-
-    memset(&set, 0, sizeof(set));
-    ids_buffer_put(&set, IDS_BUF_TLS_SNI, msg->sni, msg->sni_len);
-    ids_buffer_put(&set, IDS_BUF_TLS_CERT_SUBJECT, msg->cert_subject,
-                   msg->cert_subject_len);
-    ids_buffer_put(&set, IDS_BUF_TLS_CERT_ISSUER, msg->cert_issuer,
-                   msg->cert_issuer_len);
-
-    if (!from_client) {
-        /* Server direction: present the flow in its own orientation */
-        dir_job.src_ip = job->dst_ip;
-        dir_job.dst_ip = job->src_ip;
-        dir_job.src_port = job->dst_port;
-        dir_job.dst_port = job->src_port;
-        dir_job.to_server = false;
-    }
-    dir_job.alerts = 0;
-    return run_match_buffers(&dir_job, NULL, 0, 0, &set);
-}
-
-struct tls_ctx {
-    struct match_job *job;
-    bool from_client;
-};
-
-static int tls_message_cb(void *user, bool from_client,
-                          const struct ids_tls_msg *msg)
-{
-    struct tls_ctx *ctx = user;
-
-    g_stats.tls_messages++;
-    ctx->job->alerts += match_tls_message(ctx->job, msg, from_client);
+    struct match_job *job = user;
+    g_stats.app_sets++;
+    job->alerts += run_match_buffers(job, NULL, 0, 0, set);
     return 0;
 }
 
-/** Stream callback: contiguous stream bytes, with their absolute offset */
-static int stream_emit(void *user, bool from_client, const uint8_t *buf,
-                       size_t len, size_t stream_offset, size_t new_len);
-
-/** HTTP callback used by stream_emit; forwards to the match pass */
 struct http_ctx {
     struct match_job *job;
 };
@@ -515,68 +570,68 @@ static int http_message_cb(void *user, const struct ids_http_msg *msg)
     return 0;
 }
 
+/**
+ * Stream callback: contiguous stream bytes, with their absolute offset.
+ *
+ * Orientation is decided once here (packet identity belongs to the emitter,
+ * not to the provider), and one raw pass follows the provider passes over
+ * exactly the same bytes.
+ */
 static int stream_emit(void *user, bool from_client, const uint8_t *buf,
                        size_t len, size_t stream_offset, size_t new_len)
 {
     struct match_job *job = user;
+    struct match_job oriented = *job;
+    uint32_t i;
     int alerts;
 
     g_stats.stream_emits++;
-
-    /* HTTP sticky buffers come from the same contiguous bytes: parse the
-     * message here (per direction), then match its buffers. */
-    if (job->app_proto == IDS_APP_TLS && g_tls != NULL) {
-        uint32_t slot = job->http_slot;
-
-        if (slot < g_tls_slots) {
-            struct ids_tls_stream *ts = &g_tls[(size_t)slot * 2 +
-                                               (from_client ? 0 : 1)];
-            struct tls_ctx ctx;
-
-            ctx.job = job;
-            ctx.from_client = from_client;
-            if (ids_tls_feed(ts, from_client, buf + (len - new_len), new_len,
-                             tls_message_cb, &ctx) < 0) {
-                return 0;
-            }
-        }
-    }
-
-    if (job->app_proto == IDS_APP_HTTP && g_http != NULL) {
-        uint32_t slot = job->http_slot;
-
-        if (slot < g_http_slots) {
-            struct ids_http_stream *hs = &g_http[(size_t)slot * 2 +
-                                                 (from_client ? 0 : 1)];
-            struct http_ctx ctx;
-
-            ctx.job = job;
-            /* Only the new tail: the overlap is for the matcher */
-            if (ids_http_feed(hs, buf + (len - new_len), new_len,
-                              http_message_cb, &ctx) < 0) {
-                return 0;
-            }
-            g_stats.http_truncated +=
-                (hs->truncated > 0) ? 1u : 0u;
-            hs->truncated = 0;
-        }
-    }
+    oriented.alerts = 0;
     if (!from_client) {
-        struct match_job reversed = *job;
-
-        /* The server direction of the same flow: swap the identity so the
-         * rule header (ports/addresses/direction) stays truthful. */
-        reversed.src_ip = job->dst_ip;
-        reversed.dst_ip = job->src_ip;
-        reversed.src_port = job->dst_port;
-        reversed.dst_port = job->src_port;
-        reversed.to_server = false;
-        alerts = run_match(&reversed, buf, len, stream_offset);
-        job->alerts += alerts;
-        return alerts;
+        oriented.src_ip = job->dst_ip;
+        oriented.dst_ip = job->src_ip;
+        oriented.src_port = job->dst_port;
+        oriented.dst_port = job->src_port;
+        oriented.to_server = false;
     }
-    alerts = run_match(job, buf, len, stream_offset);
-    job->alerts += alerts;
+
+    /* Stateful providers: this flow's slot, this direction */
+    for (i = 0; i < g_pool_count; i++) {
+        struct ids_app_pool *pool = &g_pools[i];
+        void *slot;
+
+        if (pool->prov->proto != job->app_proto || pool->prov->feed == NULL ||
+            job->http_slot >= pool->slots) {
+            continue;
+        }
+        slot = (uint8_t *)pool->mem +
+               ((size_t)job->http_slot * 2 + (from_client ? 0 : 1)) *
+                   pool->slot_size;
+        if (pool->prov->feed(slot, from_client, buf, len, new_len,
+                             emit_from_provider, &oriented) < 0) {
+            break;
+        }
+    }
+
+    /* HTTP keeps its own table until stage 3 */
+    if (job->app_proto == IDS_APP_HTTP && g_http != NULL &&
+        g_http_slots > 0 && job->http_slot < g_http_slots) {
+        struct ids_http_stream *hs =
+            &g_http[(size_t)job->http_slot * 2 + (from_client ? 0 : 1)];
+        struct http_ctx ctx;
+
+        ctx.job = &oriented;
+        /* Only the new tail: the overlap is for the matcher */
+        if (ids_http_feed(hs, buf + (len - new_len), new_len, http_message_cb,
+                          &ctx) < 0) {
+            return 0;
+        }
+        g_stats.http_truncated += (hs->truncated > 0) ? 1u : 0u;
+        hs->truncated = 0;
+    }
+
+    alerts = run_match(&oriented, buf, len, stream_offset);
+    job->alerts += oriented.alerts + alerts;
     return alerts;
 }
 

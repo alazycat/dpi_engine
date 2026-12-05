@@ -625,12 +625,43 @@ P2 闭环（§11）落地后重测，并顺带修了报告本身的可用性（�
 | 阶段 | 内容 | 状态 |
 |------|------|------|
 | 1 | 接缝骨架 + DNS 提供者（无状态）+ raw pass 统一 | ✅ |
-| 2 | TLS 提供者（`slot_size`/`owns_mask`/回收重置）+ 按需分配 | 待做 |
+| 2 | TLS 提供者（`slot_size`/`owns_mask`/回收重置）+ 按需分配 | ✅ |
 | 3 | HTTP 提供者 | 待做 |
 | 4 | 删除 `struct ids_buffers`、三个翻译函数、`g_http`/`g_tls` | 待做 |
 
 每阶段结束时 ET Open 覆盖率必须保持不变（**39,947 / 51,841 = 77.1%**）——
 接缝重构不改变"规则集能评估什么"。
+
+### 16.3.1 阶段 2：槽位所有权（TLS）
+
+TLS 是第一个**有状态**的提供者，这一阶段把"谁分配、谁重置、谁受限"定下来。
+
+**按需分配。** `ids_ruleset_used_buffers()` 报告已加载规则实际会用到的缓冲位，
+引擎对每个提供者求交集：`(prov->owns_mask & used) != 0` 才分配
+`slots × 2 × slot_size`。因此：
+
+| 规则集 | 应用层槽位内存 |
+|--------|----------------|
+| 仅 raw（无应用层选项） | **0** |
+| 含 `tls.*` | `slots × 2 × sizeof(ids_tls_stream)` |
+
+旧代码无条件分配 `4096 × 2 × 10,280 B`（HTTP）+ `4096 × 2 × 5,928 B`（TLS）
+≈ **127 MiB**，且启动日志只报 ≈32 MiB（少报 4 倍）。现在真实占用通过
+`ids_engine_get_stats()->app_pool_bytes` 可测，并写进启动日志。
+
+**重置归引擎。** `ids_stream` 新增槽位观察者：槽位被创建或回收时回调，
+引擎据此丢弃该槽位索引上所有提供者的状态（`reset`），HTTP 自己的表也在同一处
+清理（阶段 3 合并）。没有这一步，复用槽位的新流会继承上一条流半解析的
+ClientHello —— 实测会**产生一条不存在的告警**（`test_slot_reuse_drops_provider_state`
+在去掉监听器时从 0 变 1，钉住该缺陷）。
+
+**方向只算一次。** `stream_emit` 在入口按 `from_client` 交换一次身份
+（src/dst/port/`to_server`），提供者回调与随后的 raw pass 共用同一个
+"已定向"的 job；提供者只拿 `from_client` 做协议语义（请求/响应、
+ClientHello/Certificate），不再各自交换。
+
+**统计收敛。** `tls_messages` 随解析从引擎移走而消失，改用通用 `app_sets`；
+`app_pool_bytes` 新增（`dns_messages` 在阶段 1 已替换）。
 
 ### 16.4 阶段 1 顺带修掉的缺陷
 

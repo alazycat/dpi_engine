@@ -37,6 +37,13 @@
 extern "C" {
 #endif
 
+/**
+ * App-layer buffer provider for TLS: ClientHello SNI and the leaf
+ * certificate's subject/issuer, one slot per stream slot and direction.
+ */
+struct ids_app_provider;
+extern const struct ids_app_provider ids_tls_provider;
+
 #define IDS_TLS_RECORD_MAX   4096   /**< ClientHello record cap */
 #define IDS_TLS_NAME_MAX     256    /**< DN / SNI buffer */
 
