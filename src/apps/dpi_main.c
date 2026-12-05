@@ -39,6 +39,7 @@
 #include "ipc/ipc_msg.h"
 #include "metadata/metadata_handler.h"
 #include "metadata/metadata_output.h"
+#include "common/output_sink.h"
 #include "audit/audit_output.h"
 
 /* Global state */
@@ -394,19 +395,33 @@ int main(int argc, char **argv)
     /* Structured metadata output (optional): one JSONL file per worker */
     {
         const char *meta_out_dir = config_get_string("metadata", "output_dir", "");
+        const char *meta_backend = config_get_string("metadata",
+                                                     "output_backend", "");
         uint64_t rotate_bytes =
             (uint64_t)config_get_uint("metadata", "output_rotate_mb", 0) *
             1024ULL * 1024ULL;
+        enum output_backend backend = output_sink_backend_parse(meta_backend);
 
-        ret = metadata_output_init(meta_out_dir, g_app_config.num_workers,
-                                   rotate_bytes);
-        if (ret != DPI_SUCCESS) {
-            LOG_WARN("Metadata output disabled: cannot open files in %s",
-                     meta_out_dir);
-        } else if (config_get_bool("metadata", "output_compress", false)) {
-            /* Rotation happens in the workers: compression is backgrounded */
-            metadata_output_set_compress(true);
-            LOG_INFO("Metadata output: rotated files are gzip-compressed");
+        /* Backend and compression are read at init: configure first */
+        metadata_output_set_compress(
+            config_get_bool("metadata", "output_compress", false));
+        metadata_output_set_backend(
+            backend, config_get_string("metadata", "syslog_target", ""),
+            config_get_string("metadata", "syslog_tag", ""),
+            (int)config_get_uint("metadata", "syslog_facility", 16));
+
+        if ((meta_out_dir == NULL || meta_out_dir[0] == '\0') &&
+            backend != OUTPUT_BACKEND_SYSLOG) {
+            /* Not configured: stay disabled */
+        } else {
+            ret = metadata_output_init(meta_out_dir, g_app_config.num_workers,
+                                       rotate_bytes);
+            if (ret != DPI_SUCCESS) {
+                LOG_WARN("Metadata output disabled: cannot open %s",
+                         (meta_out_dir != NULL && meta_out_dir[0] != '\0')
+                             ? meta_out_dir
+                             : "syslog");
+            }
         }
     }
 
@@ -415,7 +430,12 @@ int main(int argc, char **argv)
         struct audit_config audit_cfg;
 
         memset(&audit_cfg, 0, sizeof(audit_cfg));
+        audit_cfg.backend = config_get_string("audit", "backend", "");
         audit_cfg.dir = config_get_string("audit", "output_dir", "");
+        audit_cfg.syslog_target = config_get_string("audit", "syslog_target", "");
+        audit_cfg.syslog_tag = config_get_string("audit", "syslog_tag", "");
+        audit_cfg.syslog_facility = (int)config_get_uint("audit",
+                                                         "syslog_facility", 16);
         audit_cfg.rotate_mb = config_get_uint("audit", "rotate_mb", 100);
         audit_cfg.compress = config_get_bool("audit", "compress", false);
         audit_cfg.compress_min_age_s =
@@ -423,7 +443,9 @@ int main(int argc, char **argv)
         audit_cfg.num_workers = g_app_config.num_workers;
 
         if (config_get_bool("audit", "enabled", true) &&
-            audit_cfg.dir != NULL && audit_cfg.dir[0] != '\0') {
+            ((audit_cfg.dir != NULL && audit_cfg.dir[0] != '\0') ||
+             (audit_cfg.syslog_target != NULL &&
+              audit_cfg.syslog_target[0] != '\0'))) {
             ret = audit_output_init(&audit_cfg);
             if (ret != DPI_SUCCESS) {
                 LOG_WARN("Flow audit disabled: %s", dpi_strerror(ret));

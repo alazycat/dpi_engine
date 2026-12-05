@@ -4,9 +4,9 @@
 
 | 项目 | 内容 |
 |------|------|
-| 版本 | 1.16 |
+| 版本 | 1.17 |
 | 日期 | 2026-12-04 |
-| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节）；阶段 15「L4 外置沙箱」✅（1.17 节）；阶段 16「零警告门禁修复」✅（1.18 节）；阶段 17「元数据可测化 + fuzz 全覆盖」✅（1.19 节）；阶段 18「pcap 离线回放 + 文件检测断链修复」✅（1.20 节）；阶段 19「魔数表 fuzz + 表一致性回归」✅（1.21 节）；阶段 20「性能基线脚本化」✅（1.22 节）；阶段 21「输出轮转与压缩」✅（1.23 节）；阶段 22「流审计」✅（1.24 节）；阶段 23「架构 smell 整改 + DLP 匹配引擎」✅（1.25 节）；阶段 24「DLP 形状类扫描器合并」✅（1.26 节）；阶段 25「smell W5 + JWT 预筛」✅（1.27 节）；阶段 26「TLS JA3/JA4 + 证书事实」✅（1.28 节）；阶段 27「TLS 证书链解析」✅（1.29 节） |
+| 状态 | 阶段 1「主数据面打通」✅（1.3 节）；阶段 2「IPv6 全面支持」✅（1.4 节）；阶段 3「输出扩展」✅（1.5 节）；阶段 4「IP 分片重组」✅（1.6 节）；阶段 5「质量文档」✅（1.7 节）；阶段 6「Modbus/MQTT + 元数据基础设施修复」✅（1.8 节）；阶段 7「Redis/MySQL/PostgreSQL 断链修复」✅（1.9 节）；阶段 8「1.9 节遗留候选」✅（1.10 节）；阶段 9「共享解析层扩展与 FTP 文件传输检测」✅（1.11 节）；阶段 10「还原后检测流水线」✅（1.12 节）；阶段 11「L1 YARA 规则引擎」✅（1.13 节）；阶段 12「L2 递归解包」✅（1.14 节）；阶段 13「fuzz harness（解包/HTTP/L0 三目标）」✅（1.15 节）；阶段 14「L3 敏感数据检测（DLP）」✅（1.16 节）；阶段 15「L4 外置沙箱」✅（1.17 节）；阶段 16「零警告门禁修复」✅（1.18 节）；阶段 17「元数据可测化 + fuzz 全覆盖」✅（1.19 节）；阶段 18「pcap 离线回放 + 文件检测断链修复」✅（1.20 节）；阶段 19「魔数表 fuzz + 表一致性回归」✅（1.21 节）；阶段 20「性能基线脚本化」✅（1.22 节）；阶段 21「输出轮转与压缩」✅（1.23 节）；阶段 22「流审计」✅（1.24 节）；阶段 23「架构 smell 整改 + DLP 匹配引擎」✅（1.25 节）；阶段 24「DLP 形状类扫描器合并」✅（1.26 节）；阶段 25「smell W5 + JWT 预筛」✅（1.27 节）；阶段 26「TLS JA3/JA4 + 证书事实」✅（1.28 节）；阶段 27「TLS 证书链解析」✅（1.29 节）；阶段 28「输出后端可插拔（file/syslog）」✅（1.30 节） |
 
 ---
 
@@ -792,6 +792,43 @@ Certificate 消息（handshake type 11）+ 最小 DER/X.509 walker（约 250–3
 
 验证：普通构建 **50/50** 测试组（新增 test_tls_cert）、零警告；
 ASan+UBSan 下 `test_tls_cert` 15/15、`test_meta_tls` 17/17。
+
+---
+
+### 1.30 阶段 28「输出后端可插拔（file/syslog）」完成记录（2026-12-05）
+
+三条事件通道（metadata/audit/scan）此前各自实现"写 JSONL 文件"，其中
+audit 与 metadata 两份逐行重复（per-worker 文件、64 KiB 缓冲、按大小轮转、
+可选 gzip）。要接 Syslog/Kafka 就得改三处写三遍。
+
+新增 `src/common/output_sink.{c,h}`：通道只负责生成 JSON 行，传输由后端
+决定；`docs/OUTPUT_BACKENDS.md` 记录设计与契约。
+
+| 内容 | 说明 |
+|------|------|
+| 抽象 | `output_sink_create/write/flush/flush_worker/destroy/get_stats`；每 worker 一个槽位（独立 FILE\* 与独立 socket），写路径无锁无分配 |
+| file 后端 | 行为与迁移前一致：`<dir>/<prefix>_w<i>_<ts>.jsonl`、写前判断轮转、gzip 走后台线程、打开失败禁用通道 |
+| syslog 后端 | RFC 5424（PRI/毫秒时间戳/host/APP-NAME/PID/MSGID/`-`/JSON）；transport 支持 unix datagram（默认 /dev/log）、`unix:<path>`、`udp:host:port`、`tcp:host:port`（octet-counting + 重连） |
+| 不阻塞 | `EAGAIN`/`ENOBUFS`/连接失败/部分发送一律"丢弃 + 计数"，调用方永远拿 DPI_SUCCESS（事件丢了也不能拖慢或中断数据面） |
+| 迁移 | `audit_output`、`metadata_output` 内部改为使用 sink（对外 API 与语义不变，`test_audit_output`/`test_metadata_output` 全绿） |
+| 行为变化（已记录） | 轮转序号统一为**零填充** `.r0001.jsonl`（此前 metadata 是 `.r1.jsonl`），保证按名字排序即时间序；`metadata_output_set_compress`/新增的 `set_backend` 必须在 `init` 之前调用（`dpi_main` 里原本是 init 之后调用，压缩其实从未生效，顺带修正） |
+| 范围外（明确记录） | `scan_output` 未迁移（接口已就绪，约 60 行改动）；`file_restore` 的结构化输出是给 scan 消费的 IPC 通道，不是运维出口，不迁移 |
+
+**Kafka 为什么不在本轮**：参考构建环境没有 `librdkafka`（`pkg-config` 不存在），
+既无法编译也无法用真实 broker 验证，不做"没跑过"的代码。`OUTPUT_BACKENDS.md`
+§4 写明了接入契约（有界队列 + 生产者线程、投递语义、key 用 flow_id、构建期
+optional dependency 与"配了但构建不支持必须 WARN"）。
+
+测试：新增 `test_output_sink`（9 例）——后端名解析、非法参数、per-worker
+文件与行终止、按大小轮转（含"单条超大记录整条落新文件"）、超长行丢弃计数、
+**真实 unix datagram 收集器**验证 RFC 5424 字段、收集器不在线只计丢弃、
+**真实 TCP 监听器**验证 octet-counting 分帧。新增集成测试
+`integration_output_syslog`（8 项）：真跑 `pcap_replay`，`[audit] backend=syslog`
+→ 本地 unix 收集器收到 3 条流事件，断言 PRI、APP-NAME、MSGID、JSON、`app":"HTTP"`、
+`bytes_c2s=129`，并确认没有生成文件通道。
+
+验证：普通构建 **51/51** 测试组、零警告；`integration_output_syslog` 8/8
+（`-Denable_integration_tests=true` 时随套件运行）；ASan 复核见下轮。
 
 ---
 

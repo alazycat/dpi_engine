@@ -394,15 +394,22 @@ int main(int argc, char **argv)
         struct audit_config audit_cfg;
 
         memset(&audit_cfg, 0, sizeof(audit_cfg));
+        audit_cfg.backend = config_get_string("audit", "backend", "");
         audit_cfg.dir = config_get_string("audit", "output_dir", "");
         audit_cfg.rotate_mb = config_get_uint("audit", "rotate_mb", 0);
         audit_cfg.compress = config_get_bool("audit", "compress", false);
         audit_cfg.compress_min_age_s =
             config_get_uint("audit", "compress_min_age_s", 300);
+        audit_cfg.syslog_target = config_get_string("audit", "syslog_target", "");
+        audit_cfg.syslog_tag = config_get_string("audit", "syslog_tag", "");
+        audit_cfg.syslog_facility =
+            (int)config_get_uint("audit", "syslog_facility", 16);
         audit_cfg.num_workers = 1;
 
-        if (config_get_bool("audit", "enabled", true) && audit_cfg.dir != NULL &&
-            audit_cfg.dir[0] != '\0') {
+        if (config_get_bool("audit", "enabled", true) &&
+            ((audit_cfg.dir != NULL && audit_cfg.dir[0] != '\0') ||
+             (audit_cfg.syslog_target != NULL &&
+              audit_cfg.syslog_target[0] != '\0'))) {
             if (audit_output_init(&audit_cfg) != DPI_SUCCESS) {
                 LOG_WARN("Flow audit disabled");
             }

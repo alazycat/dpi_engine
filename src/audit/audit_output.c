@@ -8,22 +8,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
 
 #include "audit_output.h"
-#include "common/file_compress.h"
 #include "common/log.h"
+#include "common/output_sink.h"
 #include "common/utils.h"
 
 /* ============================================================================
  * Constants
  * ============================================================================ */
 
-/* base path is AUDIT_PATH_LEN; the rotation/extension suffix is added on top */
-#define AUDIT_BASE_LEN    512
-#define AUDIT_PATH_LEN    (AUDIT_BASE_LEN + 32)
-#define AUDIT_BUF_SIZE    (64 * 1024)
 #define AUDIT_LINE_LEN    1024
 #define AUDIT_IP_LEN      64
 
@@ -31,75 +26,12 @@
  * State
  * ============================================================================ */
 
-struct audit_channel {
-    FILE *fp;
-    char path[AUDIT_PATH_LEN];
-    char base[AUDIT_BASE_LEN];   /**< path without ".r<seq>.jsonl" */
-    uint64_t bytes_written;
-    uint64_t rotate_bytes;
-    uint32_t rotate_seq;
-    bool warned;
-};
-
-static struct audit_channel *g_channels;
-static uint32_t g_channel_count;
-static bool g_enabled;
-static bool g_compress;
+static struct output_sink *g_sink;
 static struct audit_stats g_stats;
 
 /* ============================================================================
  * Internal Helpers
  * ============================================================================ */
-
-static void build_path(struct audit_channel *ch)
-{
-    int n;
-
-    if (ch->rotate_seq == 0) {
-        n = snprintf(ch->path, sizeof(ch->path), "%s.jsonl", ch->base);
-    } else {
-        n = snprintf(ch->path, sizeof(ch->path), "%s.r%04u.jsonl", ch->base,
-                     ch->rotate_seq);
-    }
-    if (n < 0 || (size_t)n >= sizeof(ch->path)) {
-        /* A truncated name would collide with another worker's channel */
-        LOG_ERROR("Audit output: path too long, channel disabled");
-        ch->path[0] = '\0';
-    }
-}
-
-static void audit_rotate(struct audit_channel *ch)
-{
-    char prev[AUDIT_PATH_LEN];
-
-    dpi_strlcpy(prev, ch->path, sizeof(prev));
-
-    if (ch->fp != NULL) {
-        fflush(ch->fp);
-        fclose(ch->fp);
-        ch->fp = NULL;
-    }
-
-    ch->rotate_seq++;
-    build_path(ch);
-
-    ch->fp = fopen(ch->path, "w");
-    if (ch->fp == NULL) {
-        if (!ch->warned) {
-            LOG_WARN("Audit output: cannot open %s, channel disabled",
-                     ch->path);
-            ch->warned = true;
-        }
-        return;
-    }
-    setvbuf(ch->fp, NULL, _IOFBF, AUDIT_BUF_SIZE);
-    ch->bytes_written = 0;
-    LOG_INFO("Audit output rotated: %s", ch->path);
-
-    if (g_compress) {
-        (void)file_compress_async(prev);
-    }
-}
 
 /** Format one IP address (v4 or v6) without touching the packed source */
 static void format_ip(const struct dpi_ip_addr *addr, char *buf, size_t size)
@@ -141,93 +73,72 @@ static void append_timestamp(time_t when, char *buf, size_t size)
 
 int audit_output_init(const struct audit_config *cfg)
 {
-    uint32_t i;
-    char now_str[32];
-    time_t now;
-    struct tm tmval;
+    struct output_sink_config sink_cfg;
+    enum output_backend backend;
 
     memset(&g_stats, 0, sizeof(g_stats));
-    g_enabled = false;
-    g_compress = false;
-
-    if (cfg == NULL || cfg->dir == NULL || cfg->dir[0] == '\0') {
-        return DPI_SUCCESS; /* disabled by configuration */
+    if (g_sink != NULL) {
+        output_sink_destroy(g_sink);
+        g_sink = NULL;
     }
-    if (cfg->num_workers == 0) {
+
+    if (cfg == NULL || cfg->num_workers == 0) {
         return -DPI_EINVAL;
     }
 
-    g_channels = calloc(cfg->num_workers, sizeof(*g_channels));
-    if (g_channels == NULL) {
-        return -DPI_ENOMEM;
-    }
-    g_channel_count = cfg->num_workers;
-    g_compress = cfg->compress;
-
-    if (g_compress) {
-        (void)file_compress_async_init(64, cfg->compress_min_age_s);
-    }
-
-    now = time(NULL);
-    localtime_r(&now, &tmval);
-    strftime(now_str, sizeof(now_str), "%Y%m%d_%H%M%S", &tmval);
-
-    for (i = 0; i < g_channel_count; i++) {
-        struct audit_channel *ch = &g_channels[i];
-
-        ch->rotate_bytes = (uint64_t)cfg->rotate_mb * 1024ULL * 1024ULL;
-        if (snprintf(ch->base, sizeof(ch->base), "%s/flow_audit_w%u_%s",
-                     cfg->dir, i, now_str) >= (int)sizeof(ch->base)) {
-            LOG_ERROR("Audit output: path too long for worker %u", i);
-            audit_output_cleanup();
-            return -DPI_EINVAL;
+    backend = output_sink_backend_parse(cfg->backend);
+    if (backend == OUTPUT_BACKEND_NONE) {
+        /* Auto: a directory means files (the historical behaviour), an
+         * explicit syslog target means syslog, neither means disabled. */
+        if (cfg->syslog_target != NULL && cfg->syslog_target[0] != '\0') {
+            backend = OUTPUT_BACKEND_SYSLOG;
+        } else if (cfg->dir != NULL && cfg->dir[0] != '\0') {
+            backend = OUTPUT_BACKEND_FILE;
+        } else {
+            return DPI_SUCCESS;         /* disabled by configuration */
         }
-        build_path(ch);
-
-        ch->fp = fopen(ch->path, "w");
-        if (ch->fp == NULL) {
-            LOG_ERROR("Audit output: cannot open %s", ch->path);
-            audit_output_cleanup();
-            return -DPI_EIO;
-        }
-        setvbuf(ch->fp, NULL, _IOFBF, AUDIT_BUF_SIZE);
+    }
+    if (backend == OUTPUT_BACKEND_FILE &&
+        (cfg->dir == NULL || cfg->dir[0] == '\0')) {
+        LOG_WARN("Audit output: file backend needs output_dir");
+        return -DPI_EINVAL;
     }
 
-    g_enabled = true;
-    g_stats.channels = g_channel_count;
+    memset(&sink_cfg, 0, sizeof(sink_cfg));
+    sink_cfg.backend = backend;
+    sink_cfg.channel = "audit";
+    sink_cfg.file_prefix = "flow_audit";
+    sink_cfg.dir = cfg->dir;
+    sink_cfg.rotate_bytes = (uint64_t)cfg->rotate_mb * 1024ULL * 1024ULL;
+    sink_cfg.compress = cfg->compress;
+    sink_cfg.compress_min_age_s = cfg->compress_min_age_s;
+    sink_cfg.syslog.target = cfg->syslog_target;
+    sink_cfg.syslog.tag = cfg->syslog_tag;
+    sink_cfg.syslog.facility = cfg->syslog_facility;
+    sink_cfg.num_workers = cfg->num_workers;
 
-    LOG_INFO("Audit output: %u channel(s) in %s (rotate=%u MB, compress=%s)",
-             g_channel_count, cfg->dir, cfg->rotate_mb,
-             cfg->compress ? "yes" : "no");
+    g_sink = output_sink_create(&sink_cfg);
+    if (g_sink == NULL) {
+        return -DPI_EIO;
+    }
 
+    g_stats.channels = cfg->num_workers;
     return DPI_SUCCESS;
 }
 
 void audit_output_cleanup(void)
 {
-    uint32_t i;
-
-    for (i = 0; i < g_channel_count; i++) {
-        if (g_channels[i].fp != NULL) {
-            fflush(g_channels[i].fp);
-            fclose(g_channels[i].fp);
-            g_channels[i].fp = NULL;
-        }
-    }
-    free(g_channels);
-    g_channels = NULL;
-    g_channel_count = 0;
-    g_enabled = false;
+    output_sink_destroy(g_sink);
+    g_sink = NULL;
 }
 
 bool audit_output_enabled(void)
 {
-    return g_enabled;
+    return output_sink_enabled(g_sink);
 }
 
 int audit_output_flow(uint32_t worker_id, const struct audit_flow_record *rec)
 {
-    struct audit_channel *ch;
     char src[AUDIT_IP_LEN];
     char dst[AUDIT_IP_LEN];
     char name[64];
@@ -237,17 +148,15 @@ int audit_output_flow(uint32_t worker_id, const struct audit_flow_record *rec)
     long duration;
     size_t len;
     int n;
+    int ret;
 
     if (rec == NULL) {
         return -DPI_EINVAL;
     }
-    if (!g_enabled || worker_id >= g_channel_count) {
+    /* Same contract as before the sink refactor: no such channel is
+     * "not supported here", not an invalid argument. */
+    if (!audit_output_enabled() || worker_id >= g_stats.channels) {
         return -DPI_ENOTSUP;
-    }
-
-    ch = &g_channels[worker_id];
-    if (ch->fp == NULL) {
-        return -DPI_EIO;
     }
 
     format_ip(&rec->key.src_ip, src, sizeof(src));
@@ -285,47 +194,28 @@ int audit_output_flow(uint32_t worker_id, const struct audit_flow_record *rec)
     }
     len = (size_t)n;
 
-    if (ch->rotate_bytes > 0 && ch->bytes_written > 0 &&
-        ch->bytes_written + len > ch->rotate_bytes) {
-        audit_rotate(ch);
-        if (ch->fp == NULL) {
-            g_stats.write_errors++;
-            return -DPI_EIO;
-        }
-    }
-
-    if (fwrite(line, 1, len, ch->fp) != len) {
-        if (!ch->warned) {
-            LOG_WARN("Audit output: write failed on %s, channel disabled",
-                     ch->path);
-            ch->warned = true;
-        }
-        fclose(ch->fp);
-        ch->fp = NULL;
+    ret = output_sink_write(g_sink, worker_id, line, len);
+    if (ret != DPI_SUCCESS) {
         g_stats.write_errors++;
-        return -DPI_EIO;
+        return ret;
     }
-
-    ch->bytes_written += len;
     g_stats.flows_written++;
     return DPI_SUCCESS;
 }
 
 void audit_output_flush(void)
 {
-    uint32_t i;
-
-    for (i = 0; i < g_channel_count; i++) {
-        if (g_channels[i].fp != NULL) {
-            fflush(g_channels[i].fp);
-        }
-    }
+    output_sink_flush(g_sink);
 }
 
 void audit_output_get_stats(struct audit_stats *out)
 {
+    struct output_sink_stats sink_stats;
+
     if (out == NULL) {
         return;
     }
     *out = g_stats;
+    output_sink_get_stats(g_sink, &sink_stats);
+    out->write_errors += sink_stats.errors;
 }

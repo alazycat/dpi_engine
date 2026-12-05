@@ -8,4 +8,5 @@ common_sources = files(
   'utils.c',
   'hash.c',
   'file_compress.c',
+  'output_sink.c',
 )

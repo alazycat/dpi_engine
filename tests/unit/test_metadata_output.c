@@ -244,7 +244,7 @@ static void test_write_null_json_ignored(void **state)
 }
 
 /* Strip cur_suffix from path and append new_suffix (e.g. derive the
- * original ".jsonl" path or the ".r1.jsonl" path from a ".r2.jsonl") */
+ * original ".jsonl" path or the ".r0001.jsonl" path from a ".r0002.jsonl") */
 static void build_rotated_path(const char *path, const char *cur_suffix,
                                const char *new_suffix, char *buf, size_t size)
 {
@@ -291,21 +291,21 @@ static void test_rotate_on_size_limit(void **state)
     metadata_output_flush(0);
 
     assert_true(metadata_output_get_path(0, path, sizeof(path)));
-    assert_non_null(strstr(path, ".r1.jsonl"));
+    assert_non_null(strstr(path, ".r0001.jsonl"));
 
     /* 20 + 10 > 20: second rotation */
     metadata_output_write(0, "{\"rec\":4}");
     metadata_output_flush(0);
 
     assert_true(metadata_output_get_path(0, path, sizeof(path)));
-    assert_non_null(strstr(path, ".r2.jsonl"));
+    assert_non_null(strstr(path, ".r0002.jsonl"));
 
     /* First file keeps its original name and contents */
-    build_rotated_path(path, ".r2.jsonl", ".jsonl", rotated, sizeof(rotated));
+    build_rotated_path(path, ".r0002.jsonl", ".jsonl", rotated, sizeof(rotated));
     read_file(rotated, content, sizeof(content));
     assert_string_equal(content, "{\"rec\":0}\n{\"rec\":1}\n");
 
-    build_rotated_path(path, ".r2.jsonl", ".r1.jsonl", rotated, sizeof(rotated));
+    build_rotated_path(path, ".r0002.jsonl", ".r0001.jsonl", rotated, sizeof(rotated));
     read_file(rotated, content, sizeof(content));
     assert_string_equal(content, "{\"rec\":2}\n{\"rec\":3}\n");
 
@@ -355,7 +355,7 @@ static void test_rotate_oversized_single_record(void **state)
     metadata_output_flush(0);
 
     assert_true(metadata_output_get_path(0, path, sizeof(path)));
-    assert_non_null(strstr(path, ".r1.jsonl"));
+    assert_non_null(strstr(path, ".r0001.jsonl"));
 
     read_file(path, content, sizeof(content));
     assert_string_equal(content,

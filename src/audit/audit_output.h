@@ -9,9 +9,9 @@
  * verdicts (those live in the metadata/scan channels).
  *
  * Writes happen from the worker that owns the flow (at timeout or at
- * shutdown flush), so no locking is needed. Rotation follows the same
- * size-based scheme as the other JSONL channels and can gzip rotated files
- * through the shared background compressor.
+ * shutdown flush), so no locking is needed. The transport is pluggable
+ * (common/output_sink.h): per-worker JSONL files with rotation and
+ * optional gzip, or RFC 5424 syslog to a local or remote collector.
  */
 
 #ifndef AUDIT_OUTPUT_H
@@ -33,10 +33,14 @@ extern "C" {
  * ============================================================================ */
 
 struct audit_config {
-    const char *dir;             /**< Output directory (NULL/"" = disabled) */
+    const char *backend;         /**< "file" | "syslog" | NULL (auto) */
+    const char *dir;             /**< File backend: output directory */
     uint32_t rotate_mb;          /**< Rotate at this size (0 = never) */
     bool compress;               /**< gzip rotated files */
     uint32_t compress_min_age_s; /**< Minimum age before compressing */
+    const char *syslog_target;   /**< "" = /dev/log, "udp:host:port", ... */
+    const char *syslog_tag;      /**< APP-NAME prefix (default dpi_engine) */
+    int syslog_facility;         /**< LOG_LOCAL0..7 (default LOG_LOCAL0) */
     uint32_t num_workers;        /**< One channel per worker */
 };
 

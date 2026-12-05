@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "common/output_sink.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -47,6 +49,17 @@ extern "C" {
  */
 int metadata_output_init(const char *dir, uint32_t num_workers,
                          uint64_t rotate_bytes);
+
+/**
+ * @brief Select the transport before init (default: per-worker files)
+ *
+ * Without an explicit call the sink uses the file backend when @p dir is
+ * set, which is the historical behaviour. Call this before
+ * metadata_output_init() to send the same events to syslog instead.
+ */
+void metadata_output_set_backend(enum output_backend backend,
+                                 const char *syslog_target,
+                                 const char *syslog_tag, int facility);
 
 /**
  * @brief gzip rotated JSONL files (must be called after init)

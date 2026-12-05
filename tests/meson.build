@@ -17,6 +17,7 @@ simple_test_sources = [
   'unit/test_fr_output.c',
   'unit/test_audit_output.c',
   'unit/test_file_compress.c',
+  'unit/test_output_sink.c',
   'unit/test_pcap_reader.c',
   'unit/test_scan_tail.c',
   'unit/test_scan_queue.c',
