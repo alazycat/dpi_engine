@@ -29,6 +29,7 @@
 
 #include "rules/ids_rule.h"
 #include "rules/ids_vars.h"
+#include "rules/ids_pcre.h"
 #include "dpi_errno.h"
 
 /* ============================================================================
@@ -130,9 +131,9 @@ static void test_parse_unsupported_rules_are_skipped(void **state)
     struct ids_ruleset *rs = ids_ruleset_create();
     struct ids_load_stats stats;
     const char *const bad[] = {
-        /* PCRE we cannot evaluate */
-        "alert tcp any any -> any any (msg:\"pcre\"; content:\"a\"; "
-        "pcre:\"/evil[0-9]+/\"; sid:10;)",
+        /* Binary matcher we do not implement */
+        "alert tcp any any -> any any (msg:\"byte\"; content:\"a\"; "
+        "byte_test:1,=,0,0; sid:10;)",
         /* Protocol buffer we do not implement (bodies are not kept) */
         "alert tcp any any -> any any (msg:\"body\"; http_client_body; "
         "content:\"/admin\"; sid:11;)",
@@ -208,13 +209,14 @@ static void test_reject_reasons(void **state)
     uint32_t i;
     bool saw_variable = false;
     bool saw_app_proto = false;
-    bool saw_pcre = false;
+    bool saw_byte_test = false;
     bool saw_sid = false;
     static const char *const rules[] = {
         "alert tcp $HOME_NET any -> $EXTERNAL_NET any (msg:\"v\"; "
         "content:\"a\"; sid:1;)",
         "alert ntp any any -> any any (msg:\"h\"; content:\"a\"; sid:2;)",
-        "alert tcp any any -> any any (msg:\"p\"; pcre:\"/a/\"; sid:3;)",
+        "alert tcp any any -> any any (msg:\"b\"; byte_test:1,=,0,0; "
+        "sid:3;)",
         "alert tcp any any -> any any (msg:\"nodid\"; content:\"a\";)",
         "not a rule at all",
     };
@@ -233,12 +235,12 @@ static void test_reject_reasons(void **state)
     for (i = 0; i < st.rejected_count; i++) {
         if (strcmp(st.rejected[i].name, "variable") == 0) saw_variable = true;
         if (strcmp(st.rejected[i].name, "app-proto") == 0) saw_app_proto = true;
-        if (strcmp(st.rejected[i].name, "pcre") == 0) saw_pcre = true;
+        if (strcmp(st.rejected[i].name, "byte_test") == 0) saw_byte_test = true;
         if (strcmp(st.rejected[i].name, "sid") == 0) saw_sid = true;
     }
     assert_true(saw_variable);
     assert_true(saw_app_proto);
-    assert_true(saw_pcre);
+    assert_true(saw_byte_test);
     assert_true(saw_sid);
     /* Sorted by descending count: at least one bucket has two entries is
      * not guaranteed here, but the sort must keep the sum intact */
@@ -968,6 +970,144 @@ static void test_dns_query_and_dotprefix(void **state)
     ids_ruleset_free(rs);
 }
 
+/* The `pcre` option: full regexes through the optional PCRE2 dependency.
+ * When the engine was built without it the rule must be skipped (counted),
+ * never silently never-matching - both behaviours are pinned here. */
+static void test_pcre_option(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_packet pkt;
+    struct ids_match_hit hit;
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs, "alert tcp any any -> any any "
+                                         "(msg:\"re\"; content:\"GET \"; "
+                                         "pcre:\"/admin[0-9]+\\.php/i\"; "
+                                         "sid:210;)", &stats), DPI_SUCCESS);
+
+    if (!ids_pcre_available()) {
+        /* Optional dependency absent: skipped and counted */
+        assert_int_equal(stats.rules_loaded, 0);
+        assert_int_equal(stats.rules_skipped, 1);
+        assert_int_equal(stats.rejected_count, 1);
+        assert_string_equal(stats.rejected[0].name, "pcre");
+        ids_ruleset_free(rs);
+        return;
+    }
+
+    assert_int_equal(stats.rules_loaded, 1);
+    /* An unsupported flag must reject the rule (it changes semantics) */
+    assert_int_equal(ids_ruleset_add(rs, "alert tcp any any -> any any "
+                                         "(msg:\"bad flag\"; content:\"GET \"; "
+                                         "pcre:\"/x/P\"; sid:211;)", &stats),
+                     DPI_SUCCESS);
+    assert_int_equal(stats.rules_skipped, 1);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    /* Case-insensitive match via the /i flag */
+    {
+        struct ids_packet p = pkt_of("GET /ADMIN42.php HTTP/1.1");
+
+        memset(&hit, 0, sizeof(hit));
+        assert_int_equal(ids_ruleset_match(rs, &p, &hit, 1), 1);
+        assert_int_equal(hit.sid, 210);
+    }
+    /* Content matches but the regex does not: no alert */
+    {
+        struct ids_packet p = pkt_of("GET /admin.php HTTP/1.1");
+
+        assert_int_equal(ids_ruleset_match(rs, &p, &hit, 1), 0);
+    }
+
+    /* A pcre-only rule (no content anchor) is evaluated directly */
+    {
+        struct ids_ruleset *rs2 = ids_ruleset_create();
+        struct ids_load_stats st2;
+
+        memset(&st2, 0, sizeof(st2));
+        assert_int_equal(ids_ruleset_add(rs2,
+            "alert tcp any any -> any any (msg:\"only\"; "
+            "pcre:\"/^SSH-[0-9.]+/\"; sid:212;)", &st2), DPI_SUCCESS);
+        assert_int_equal(st2.rules_loaded, 1);
+        assert_int_equal(ids_ruleset_build(rs2), DPI_SUCCESS);
+        {
+            struct ids_packet p = pkt_of("SSH-2.0-OpenSSH_9.6");
+
+            assert_int_equal(ids_ruleset_match(rs2, &p, &hit, 1), 1);
+            p = pkt_of("GET / HTTP/1.1");
+            assert_int_equal(ids_ruleset_match(rs2, &p, &hit, 1), 0);
+        }
+        ids_ruleset_free(rs2);
+    }
+
+    /* /R: the regex must match *after* the last content match */
+    {
+        struct ids_ruleset *rs3 = ids_ruleset_create();
+        struct ids_load_stats st3;
+
+        memset(&st3, 0, sizeof(st3));
+        assert_int_equal(ids_ruleset_add(rs3,
+            "alert tcp any any -> any any (msg:\"rel\"; "
+            "content:\"USER \"; pcre:\"/^admin1/R\"; sid:213;)", &st3),
+            DPI_SUCCESS);
+        assert_int_equal(st3.rules_loaded, 1);
+        assert_int_equal(ids_ruleset_build(rs3), DPI_SUCCESS);
+        {
+            struct ids_packet p = pkt_of("USER admin1");
+
+            assert_int_equal(ids_ruleset_match(rs3, &p, &hit, 1), 1);
+            /* "admin1" appears before the content: relative match fails */
+            p = pkt_of("admin1 USER x");
+            assert_int_equal(ids_ruleset_match(rs3, &p, &hit, 1), 0);
+        }
+        ids_ruleset_free(rs3);
+    }
+
+    (void)pkt;
+    ids_ruleset_free(rs);
+}
+
+/* A quoted content keeps the whitespace inside the quotes: "USER " must
+ * not be silently reduced to "USER" (that would change what the rule
+ * matches, and it is how the /R relative test found the bug). */
+static void test_content_keeps_quoted_spaces(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_match_hit hit;
+    struct ids_packet pkt = pkt_of("USER admin");
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs, "alert tcp any any -> any any "
+                                         "(msg:\"sp\"; content:\"USER \"; "
+                                         "sid:220;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert tcp any any -> any any "
+                                         "(msg:\"no sp\"; content:\"USER\"; "
+                                         "content:\"xyz\"; sid:221;)", &stats),
+                     DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 2);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    /* Only the rule whose pattern carries the space can match (sid 221 also
+     * needs "xyz") */
+    assert_int_equal(ids_ruleset_match(rs, &pkt, &hit, IDS_MAX_ALERTS), 1);
+    assert_int_equal(hit.sid, 220);
+
+    /* Without the space the quoted pattern cannot match a glued form */
+    {
+        struct ids_packet p = pkt_of("USERadmin");
+
+        assert_int_equal(ids_ruleset_match(rs, &p, &hit, IDS_MAX_ALERTS), 0);
+    }
+
+    ids_ruleset_free(rs);
+}
+
 /* ============================================================================
  * Loader
  * ============================================================================ */
@@ -1000,8 +1140,8 @@ static void test_load_file(void **state)
     fprintf(fp, "alert tcp any any -> any any (msg:\"split\"; \\\n");
     fprintf(fp, "content:\"HTTP/1.1\"; sid:201;)\n");
     /* Unsupported rule must be counted, not fatal */
-    fprintf(fp, "alert tcp any any -> any any (msg:\"pcre\"; "
-                "pcre:\"/x/\"; sid:202;)\n");
+    fprintf(fp, "alert tcp any any -> any any (msg:\"byte\"; "
+                "byte_test:1,=,0,0; sid:202;)\n");
     fclose(fp);
 
     memset(&stats, 0, sizeof(stats));
@@ -1102,6 +1242,8 @@ int main(void)
         cmocka_unit_test(test_dotted_buffers_and_urilen),
         cmocka_unit_test(test_bsize_and_extra_buffers),
         cmocka_unit_test(test_dns_query_and_dotprefix),
+        cmocka_unit_test(test_content_keeps_quoted_spaces),
+        cmocka_unit_test(test_pcre_option),
         cmocka_unit_test(test_real_world_syntax),
         cmocka_unit_test(test_case_sensitivity),
         cmocka_unit_test(test_offset_depth),

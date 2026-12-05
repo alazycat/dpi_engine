@@ -42,10 +42,16 @@ action proto src_addr src_port -> dst_addr dst_port (options)
 | `dsize` | 支持 `N`、`>N`、`<N`、`N<>M` |
 | `reference` / `metadata` / `fast_pattern` / `service` / `target` / `gid` | 接受并忽略（计入 `options_ignored`） |
 
-**导致规则被跳过**（计入 `rules_skipped`）：`pcre`、`uricontent`、所有
-`http_*`、`tls_*`、`file_data`/`filename`/`fileext`/`filemagic`、`base64*`、
-`ja3_*`/`ja4_*`、`dns_query`、`byte_test`/`byte_jump`/`byte_extract`、
-`threshold`/`detection_filter`、`replace`、以及任何未知的选项名。
+**导致规则被跳过**（计入 `rules_skipped`）：`uricontent`、消息体类
+（`http_client_body`/`http_server_body`/`http_raw_body`/`file_data`/
+`filename`/`fileext`/`filemagic`/`filesize`）、`base64*`、`ja3_*`/`ja4_*`、
+`tls.certs`/`tls_cert_serial`/`tls_cert_fingerprint`/`tls.version`、
+`http_stat_msg`/`http_cookie`（已支持读取但规则侧另有别名差异时）、
+`byte_test`/`byte_jump`/`byte_extract`、`isdataat`、`threshold`/
+`detection_filter`、`replace`、以及任何未知的选项名。
+
+`pcre` 已支持（可选 PCRE2 依赖，见 §15）：构建时缺少 PCRE2 则退回"跳过并
+计数"，不会静默永不命中。
 
 > 未知选项一律跳过规则，而不是忽略：规则文本表达的是语义，看不懂的语义
 > 静默丢弃比不加载更危险。`options_ignored` 与 `rules_skipped` 两个计数
@@ -394,7 +400,7 @@ sticky buffer，content 继承它。**每种缓冲一组自动机**（大小写�
 | `test_ids_tls`（5 例） | SNI 单次喂入/逐字节分片、证书链（复用 fixture）、非 TLS 与截断、守卫 |
 | `test_ids_dns`（3 例） | 问题名解码（多点/单标签）、QDCOUNT=0、问题内压缩指针、标签越界、缺 QTYPE/QCLASS、名字缓冲过小 |
 | `test_ids_http`（6 例） | 请求/响应字段（含 Content-Type / 起始行 / 头部名列表）、逐字节分片、消息体跳过（体内含 CRLFCRLF 不会误判）、超长头部丢弃后可恢复、参数守卫 |
-| `test_ids_rule`（25 → 26 例） | `test_sticky_buffers`：raw pass 只命中 raw 规则、message pass 只命中 5 条缓冲规则；`alert http` 只在应用层 pass 评估 |
+| `test_ids_rule`（28 例） | `test_sticky_buffers`：raw pass 只命中 raw 规则、message pass 只命中 5 条缓冲规则；`alert http` 只在应用层 pass 评估 |
 | `test_ids_engine`（4 → 5 例） | `http_uri` 跨两段拼齐后命中 sid 2000、`http_host` 命中 sid 2001，`http_messages >= 1` |
 | `test_ids_stream`（7 例） | 回调新增 `new_len`，测试断言"调用方必须能区分新增字节与 overlap" |
 
@@ -539,6 +545,51 @@ P2 闭环（§11）落地后重测，并顺带修了报告本身的可用性（�
    chunked 解码，且与文件传输链路的解码器有重叠，宜复用而不是重写。
 3. `syntax` 1,139：抓样例。
 4. `threshold`/`isdataat`/`byte_test` 等零头（约 1.6k）。
+
+## 15. P3c：PCRE 支持（实测 77.1%）
+
+上一轮实测里 `pcre` 5,011 条是第一大项，本轮接 **PCRE2**（可选依赖）。
+
+| 内容 | 说明 |
+|------|------|
+| 依赖形态 | `dependency('libpcre2-8', required: false)`；找到则定义 `HAVE_PCRE` 并链接，缺失时 `ids_pcre_*.c` 全部退化为 no-op，规则侧的 `pcre` 继续"跳过并计数"（报告可见），**不会静默永不命中** |
+| `src/rules/ids_pcre.{c,h}` | 编译句柄（不可变，多 worker 共享）+ 每 worker 的 match scratch（PCRE2 match data 不能跨线程），匹配路径零分配 |
+| 规则解析 | `pcre:"/regex/flags"`：按首尾 `/` 取模式，尾部字母映射 `i`/`s`/`m`/`x`/`U`；`R`（相对上一处 content 匹配）单独处理；**其他标志（`P`/`O`…）整条拒绝**——忽略会改变语义 |
+| 匹配 | 正则作用于书写时选中的 sticky buffer（默认裸 payload）；`R` 通过**切出剩余部分**实现（这样 `^` 落在剩余部分开头，与 Suricata 语义一致）。pcre 在其他条件之后评估，因此 pcre-only 规则也能工作 |
+| 每 worker scratch | 引擎为每个 worker 预分配，缺失时退回"每次调用临时分配"（慢但正确） |
+
+**实测（ET Open，51,841 条）**：
+
+| | P1 | P2 | P3a | P2b | P2c | **P3c** |
+|---|---:|---:|---:|---:|---:|---:|
+| 可用规则 | 2,254 | 2,559 | 12,822 | 26,618 | 35,618 | **39,947（77.1%）** |
+
+本轮 **+4,329**，`pcre` 从跳过列表消失。
+
+剩余分布：
+
+| 拦截原因 | 条数 |
+|---|---:|
+| http.request_body | 3,767 |
+| file.data / file_data | 2,442 |
+| syntax | 1,139 |
+| threshold | 982 |
+| http.response_body | 513 |
+| byte_test | 453 |
+| isdataat | 443 |
+
+### 15.1 已知成本
+
+没有 content 锚的 `pcre`-only 规则**没有预筛**，每个 inspected payload 都会跑
+正则；content+pcre 规则仍由自动机预筛。若规则集以 pcre-only 为主，需要用
+基准测一次（`tests/perf` 的框架可直接复用）。
+
+### 15.2 下一步
+
+1. 消息体（request/response body、`file_data`，约 6.7k）：需要保留 body +
+   chunked 解码，宜复用文件传输链路的解码器。
+2. `syntax` 1,139：抓样例定位。
+3. `threshold` 982、`byte_test` 453、`isdataat` 443（零头，合计约 1.9k）。
 
 ## 8. 后续
 

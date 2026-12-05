@@ -28,6 +28,7 @@
 
 #include "ids_rule.h"
 #include "scan/scan_ac.h"
+#include "ids_pcre.h"
 
 /* ============================================================================
  * Constants
@@ -85,6 +86,10 @@ struct ids_rule {
     uint8_t sticky;
     /* dotprefix written before its content (applies to the next one) */
     bool pending_dotprefix;
+    /* pcre option (optional PCRE2; NULL when unsupported) */
+    void *pcre;
+    uint8_t pcre_buffer;            /**< enum ids_buffer the regex applies to */
+    bool pcre_relative;             /**< /R: relative to the last content */
     /* contents */
     uint8_t content_count;
     uint8_t anchor;                 /**< index of the anchored content */
@@ -691,7 +696,7 @@ static uint8_t classtype_severity(const char *name)
 static bool option_unsupported(const char *key)
 {
     static const char *const names[] = {
-        "pcre", "uricontent", "http_client_body", "http_server_body",
+        "uricontent", "http_client_body", "http_server_body",
         "http_cookie", "http_raw_body", "http_stat_code", "http_stat_msg",
         "file_data", "fileext",
         "filename", "filemagic", "filesize", "base64", "base64_data",
@@ -764,6 +769,77 @@ static bool parse_dsize(const char *val, struct ids_rule *rule)
     v = strtoul(val, &end, 10);
     rule->dsize_min = rule->dsize_max = (uint32_t)v;
     return true;
+}
+
+/**
+ * Parse `pcre:"/regex/flags"`.
+ *
+ * Suricata requires slash delimiters, so the pattern is what sits between
+ * the first and last slash and the trailing letters are flags. Unsupported
+ * flags reject the rule: silently ignoring "R" (relative) or "P" would
+ * change what the rule matches.
+ */
+static int parse_pcre(struct ids_rule *rule, const char *val, size_t val_len)
+{
+    const char *start;
+    const char *last_slash;
+    size_t pat_len;
+    size_t i;
+    uint32_t flags = 0;
+    size_t erroffset = 0;
+
+    if (!ids_pcre_available()) {
+        return -1;                  /* counted as "pcre" by the caller */
+    }
+    while (val_len > 0 && (val[0] == ' ' || val[0] == '"')) {
+        val++;
+        val_len--;
+    }
+    while (val_len > 0 && (val[val_len - 1] == ' ' || val[val_len - 1] == '"')) {
+        val_len--;
+    }
+    if (val_len < 2 || val[0] != '/') {
+        return -1;
+    }
+    last_slash = NULL;
+    for (i = val_len; i > 0; i--) {
+        if (val[i - 1] == '/') {
+            last_slash = val + i - 1;
+            break;
+        }
+    }
+    if (last_slash == NULL || last_slash == val) {
+        return -1;
+    }
+    start = val + 1;
+    pat_len = (size_t)(last_slash - start);
+    if (pat_len == 0) {
+        return -1;
+    }
+
+    for (i = 0; last_slash + 1 + i < val + val_len; i++) {
+        switch (last_slash[1 + i]) {
+        case 'i': flags |= IDS_PCRE_CASELESS; break;
+        case 's': flags |= IDS_PCRE_DOTALL; break;
+        case 'm': flags |= IDS_PCRE_MULTILINE; break;
+        case 'x': flags |= IDS_PCRE_EXTENDED; break;
+        case 'U': flags |= IDS_PCRE_UNGREEDY; break;
+        case 'R':
+            /* "relative to the previous content match": evaluated as a
+             * start offset by the matcher, not a compile option */
+            rule->pcre_relative = true;
+            break;
+        default:
+            return -1;              /* P, O, ... change semantics */
+        }
+    }
+
+    rule->pcre = ids_pcre_compile(start, pat_len, flags, &erroffset);
+    if (rule->pcre == NULL) {
+        return -1;
+    }
+    rule->pcre_buffer = rule->sticky;
+    return 1;
 }
 
 static bool parse_bsize(const char *val, struct ids_rule *rule)
@@ -924,14 +1000,20 @@ static int apply_option(struct ids_rule *rule, const char *key,
             val++;
             len--;
         }
-        while (len > 0 && (val[0] == ' ' || val[0] == '\t' ||
-                           val[0] == '"')) {
+        while (len > 0 && (val[0] == ' ' || val[0] == '\t')) {
             val++;
             len--;
         }
-        while (len > 0 && (val[len - 1] == ' ' || val[len - 1] == '\t' ||
-                           val[len - 1] == '"')) {
-            len--;
+        /* Quotes delimit the pattern: whitespace *inside* them belongs to
+         * it (content:"USER " must keep the trailing space), so trim
+         * trailing whitespace only in the unquoted form. */
+        if (len >= 2 && val[0] == '"' && val[len - 1] == '"') {
+            val++;
+            len -= 2;
+        } else {
+            while (len > 0 && (val[len - 1] == ' ' || val[len - 1] == '\t')) {
+                len--;
+            }
         }
         if (len == 0) {
             return -1;
@@ -1051,6 +1133,9 @@ static int apply_option(struct ids_rule *rule, const char *key,
     if (strcmp(key, "http_cookie") == 0 || strcmp(key, "http.cookie") == 0) {
         rule->sticky = IDS_BUF_HTTP_COOKIE;
         return 1;
+    }
+    if (strcmp(key, "pcre") == 0) {
+        return parse_pcre(rule, val, val_len);
     }
     if (strcmp(key, "tls_sni") == 0 || strcmp(key, "tls.sni") == 0) {
         rule->sticky = IDS_BUF_TLS_SNI;
@@ -1275,6 +1360,8 @@ static void rule_free(struct ids_rule *rule)
     for (i = 0; i < rule->content_count; i++) {
         free(rule->content[i].bytes);
     }
+    ids_pcre_free(rule->pcre);
+    rule->pcre = NULL;
     memset(rule, 0, sizeof(*rule));
 }
 
@@ -1954,9 +2041,14 @@ static bool rule_matches(const struct ids_rule *rule,
         }
     }
 
-    /* Rules with no positive content (header/dsize only) are decided here */
+    /* Rules with no positive content (header/dsize only, or pcre-only) are
+     * decided by the checks above plus the regex below. */
     if (rule->anchor >= rule->content_count) {
-        return true;
+        if (rule->pcre == NULL) {
+            return true;
+        }
+        prev_end = 0;                   /* nothing to be relative to */
+        goto evaluate_pcre;
     }
 
     prev_end = anchor_end;
@@ -2024,6 +2116,31 @@ static bool rule_matches(const struct ids_rule *rule,
             return false;
         }
         prev_end = (size_t)pos + c->len;
+    }
+
+evaluate_pcre:
+    /* The regex applies to the buffer selected when it was written. With
+     * /R it starts where the last content match ended. */
+    if (rule->pcre != NULL) {
+        size_t regex_len;
+        const uint8_t *regex_buf = buffer_bytes(pkt, rule->pcre_buffer,
+                                                &regex_len);
+
+        if (regex_buf == NULL) {
+            return false;
+        }
+        if (rule->pcre_relative) {
+            /* Slicing is what makes ^ match at the remainder start, and it
+             * is what Suricata's /R means ("match after the last content") */
+            if (prev_end > regex_len ||
+                !ids_pcre_match(rule->pcre, regex_buf + prev_end,
+                                regex_len - prev_end, pkt->regex_scratch)) {
+                return false;
+            }
+        } else if (!ids_pcre_match(rule->pcre, regex_buf, regex_len,
+                                   pkt->regex_scratch)) {
+            return false;
+        }
     }
     return true;
 }

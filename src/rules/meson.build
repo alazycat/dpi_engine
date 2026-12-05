@@ -9,6 +9,7 @@ rules_sources = files(
   'ids_http.c',
   'ids_dns.c',
   'ids_tls.c',
+  'ids_pcre.c',
   'ids_rule.c',
   'ids_engine.c',
 )

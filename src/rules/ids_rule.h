@@ -331,6 +331,12 @@ struct ids_packet {
     const struct ids_buffers *buffers;
     /** Detected app-layer protocol (IDS_RULE_APP_*), 0 = unknown */
     uint8_t app_proto;
+    /**
+     * Per-worker PCRE2 match scratch (ids_pcre_scratch_new()). Required only
+     * when the rule set contains `pcre` rules; NULL makes those rules
+     * allocate a temporary scratch per call.
+     */
+    void *regex_scratch;
 };
 
 /**

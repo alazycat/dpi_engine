@@ -11,6 +11,8 @@ dpi_deps = [ndpi_dep, yara_dep]
 # Scan stack only (L2 unpacking); kept separate so the DPDK entrypoints do
 # not have to link an archive library they never call
 scan_deps = [archive_dep, curl_dep]
+# Rules layer: PCRE2 when available (optional dependency)
+rules_deps = pcre2_dep.found() ? [pcre2_dep] : []
 
 # Module source lists
 subdir('common')
@@ -35,7 +37,8 @@ dpi_engine_lib = static_library('dpi_engine',
   scan_sources +
   rules_sources,
   include_directories: inc_dir,
-  dependencies: common_deps + dpdk_deps + dpi_deps + scan_deps,
+  dependencies: common_deps + dpdk_deps + dpi_deps + scan_deps +
+                rules_deps,
   c_args: cflags,
 )
 

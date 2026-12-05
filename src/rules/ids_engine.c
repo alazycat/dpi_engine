@@ -27,6 +27,7 @@
 #include "ids_http.h"
 #include "ids_dns.h"
 #include "ids_tls.h"
+#include "ids_pcre.h"
 #include "common/log.h"
 #include "common/utils.h"
 #include "dpi_errno.h"
@@ -51,6 +52,8 @@ static uint32_t g_http_slots;
 /* TLS parsers per stream slot and direction */
 static struct ids_tls_stream *g_tls;
 static uint32_t g_tls_slots;
+/* PCRE2 match data cannot be shared between threads: one per worker */
+static void **g_pcre_scratch;
 static struct output_sink *g_sink;
 static struct ids_engine_stats g_stats;
 static uint32_t g_workers;
@@ -249,6 +252,19 @@ int ids_engine_init(const struct ids_engine_config *cfg)
     }
 
     g_workers = cfg->num_workers;
+    if (ids_pcre_available()) {
+        uint32_t i;
+
+        g_pcre_scratch = calloc(g_workers, sizeof(*g_pcre_scratch));
+        if (g_pcre_scratch != NULL) {
+            for (i = 0; i < g_workers; i++) {
+                g_pcre_scratch[i] = ids_pcre_scratch_new();
+            }
+        } else {
+            LOG_WARN("IDS rules: no memory for regex scratch, pcre rules "
+                     "will allocate per match");
+        }
+    }
     g_dedup = calloc((size_t)g_workers * IDS_ENGINE_DEDUP_SLOTS,
                      sizeof(*g_dedup));
     if (g_dedup == NULL) {
@@ -291,6 +307,15 @@ void ids_engine_cleanup(void)
     g_tls_slots = 0;
     output_sink_destroy(g_sink);
     g_sink = NULL;
+    if (g_pcre_scratch != NULL) {
+        uint32_t i;
+
+        for (i = 0; i < g_workers; i++) {
+            ids_pcre_scratch_free(g_pcre_scratch[i]);
+        }
+        free(g_pcre_scratch);
+        g_pcre_scratch = NULL;
+    }
     free(g_dedup);
     g_dedup = NULL;
     g_workers = 0;
@@ -343,6 +368,9 @@ static int run_match_buffers(const struct match_job *job, const uint8_t *payload
     pkt.to_server = job->to_server;
     pkt.buffers = buffers;
     pkt.app_proto = (uint8_t)job->app_proto;
+    if (g_pcre_scratch != NULL && job->worker < g_workers) {
+        pkt.regex_scratch = g_pcre_scratch[job->worker];
+    }
 
     matched = ids_ruleset_match(g_rules, &pkt, hits, IDS_MAX_ALERTS);
     if (matched <= 0) {

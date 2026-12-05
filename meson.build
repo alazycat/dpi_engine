@@ -48,6 +48,17 @@ zlib_dep = dependency('zlib', required: true, method: 'pkg-config')
 # libcurl (L4 external sandbox stage, scan/scan_sandbox.c)
 curl_dep = dependency('libcurl', required: true, method: 'pkg-config')
 
+# PCRE2 for the IDS `pcre` option (src/rules/ids_pcre.c). Optional: when it
+# is missing, rules that use pcre are skipped and counted, which is what the
+# coverage report shows - never a silent no-match.
+pcre2_dep = dependency('libpcre2-8', required: false)
+if pcre2_dep.found()
+  cflags += ['-DHAVE_PCRE=1']
+  message('PCRE2 found: IDS pcre rules enabled')
+else
+  message('PCRE2 not found: IDS pcre rules will be skipped')
+endif
+
 # libarchive (L2 recursive unpacking stage, scan/scan_unpack.c)
 archive_dep = dependency('libarchive', version: '>=3.6', required: true,
                          method: 'pkg-config')
