@@ -154,10 +154,70 @@ compress = false
 
 | 项 | 结果 |
 |----|------|
-| `test_ids_rule`（19 例） | 解析（十六进制 content、修饰符、classtype/priority、`!` 地址/端口取反、未知/不支持选项必须整条跳过、注释与续行）、匹配（大小写敏感 vs nocase、`offset`/`depth`、`distance`/`within` 边界、`startswith`/`endswith`、取反 content、`flow`、`dsize`、`<>` 反向、无 content 规则、每规则每 payload 只报一次、多规则）、装载器（文件、跳过计数、错误路径） |
+| `test_ids_rule`（21 例） | 解析（十六进制 content、修饰符、classtype/priority、`!` 地址/端口取反、未知/不支持选项必须整条跳过、注释与续行）、匹配（大小写敏感 vs nocase、`offset`/`depth`、`distance`/`within` 边界、`startswith`/`endswith`、取反 content、`flow`、`dsize`、`<>` 反向、无 content 规则、每规则每 payload 只报一次、多规则）、装载器（文件、跳过计数、错误路径） |
 | `fuzz_ids_rule` | 输入切成「规则行 + payload」，断言：接受的规则必须可匹配、拒绝的规则不得进目录、命中必须有 sid；6000 输入 0 crash / 0 timeout / 0 failure |
 | 集成 | `[ids]` + `pcap_replay`：3 条流 → sid 9000001 命中 3 次（每流一次）、不应命中的规则 0 次、PCRE 规则被记为 skipped |
+| `integration_ids_coverage`（11 项） | `ids_rulecheck` 的计数、每类拦截原因命名、`-v` 原文示例、多文件汇总、不可读输入退出码 |
+| `test_scan_ids`（4 例） | 文件级 stage：命中/端口与网段受限规则不得误命中/字节上限/开关 |
 | 全量 | 见提交说明（测试组 52） |
+
+## 7.1 实测覆盖率（ET Open, suricata-6.0）
+
+用 `ids_rulecheck`（见 §7.2）对 **Emerging Threats Open（suricata-6.0，
+51,841 条）** 的实测结果——这就是决定后续优先级的数字：
+
+| 拦截原因 | 条数 | 占比 |
+|---|---:|---:|
+| **app-proto**（`alert http/tls/dns/...` + sticky buffer） | 47,693 | **92.0%** |
+| **variable**（`$HOME_NET` / `$EXTERNAL_NET` …） | 3,993 | **7.7%** |
+| byte_test | 20 | 0.04% |
+| flow（未识别的 flow 子项） | 14 | 0.03% |
+| pcre | 9 | 0.02% |
+| threshold | 8 | 0.02% |
+| isdataat / itype / icode | 5 | 0.01% |
+| 其他语法 | 3 | 0.01% |
+| **可用（loaded）** | **96** | **0.2%** |
+
+解析 5.2 万条规则耗时 ~30 ms。结论与直觉相反的部分值得强调：
+
+1. **92% 的规则是应用层规则**，`content` 本身不是瓶颈；不做协议事务引擎，
+   覆盖率就到不了两位数。
+2. **`pcre` 只有 9 条**——之前"PCRE 是最大的坑"的假设是错的（它们大多被
+   `alert http ...` 包着，所以先撞在 app-proto 上）。接入 Hyperscan 的收益
+   远小于协议事务。
+3. **`$VAR` 是唯一的小投入大产出**：7.7% 的规则只因变量被跳过，解析
+   `suricata.yaml`/`snort.conf` 的 vars 段即可。
+
+因此后续顺序（用数字而不是感觉排的）：
+
+| 优先级 | 工作 | 预期覆盖率 |
+|---|---|---|
+| P1 | `$VAR` 变量（+ 分类/规则源） | 0.2% → ~8% |
+| P2 | 应用层事务 + sticky buffer（HTTP/TLS/DNS 先行） | ~8% → 50%+ |
+| P3 | `flowbits`/`threshold`/`byte_*`/`isdataat` | 剩余零头 |
+| P4 | PCRE（Hyperscan） | 再 +0.02%（ET Open），但自研规则集可能不同 |
+
+## 7.2 覆盖率测量工具
+
+`ids_rulecheck`（`build/src/apps/ids_rulecheck`，不需要 DPDK/EAL）：
+
+```
+$ ./build/src/apps/ids_rulecheck -v /path/to/emerging-all.rules
+IDS ruleset coverage
+  /path/to/emerging-all.rules
+    loaded 96 / 51841 rules (0.2%), 51745 skipped, 257 option(s) accepted-but-not-enforced
+      skipped by app-proto         47693
+      skipped by variable           3993
+      ...
+      [variable        ] alert tcp $HOME_NET any -> ... (msg:"..."; ...)
+```
+
+- 用的是**和运行时同一套解析器与计数器**（`ids_load_stats`），所以报告不会
+  和引擎实际行为漂移；
+- 只解析、不建自动机，因此可以量整个生产规则集（远超单实例上限
+  `IDS_MAX_RULES`）；超限时报告会提示"实例只装得下前 N 条"；
+- `-v` 打印前 N 条被拒规则原文及原因，直接可行动；
+- 退出码：能读到至少一个文件就 0（这是报告），全部读不到才 1。
 
 ## 8. 后续
 

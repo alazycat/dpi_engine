@@ -197,6 +197,61 @@ static void test_parse_comments_and_blank(void **state)
     ids_ruleset_free(rs);
 }
 
+/* The coverage report is only as good as the reasons it is given: each
+ * rejection has to name the real blocker (variable, app-layer protocol,
+ * option) instead of a generic "syntax". */
+static void test_reject_reasons(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats st;
+    uint32_t i;
+    bool saw_variable = false;
+    bool saw_app_proto = false;
+    bool saw_pcre = false;
+    bool saw_sid = false;
+    static const char *const rules[] = {
+        "alert tcp $HOME_NET any -> $EXTERNAL_NET any (msg:\"v\"; "
+        "content:\"a\"; sid:1;)",
+        "alert http any any -> any any (msg:\"h\"; content:\"a\"; sid:2;)",
+        "alert tcp any any -> any any (msg:\"p\"; pcre:\"/a/\"; sid:3;)",
+        "alert tcp any any -> any any (msg:\"nodid\"; content:\"a\";)",
+        "not a rule at all",
+    };
+    size_t k;
+
+    (void)state;
+
+    memset(&st, 0, sizeof(st));
+    for (k = 0; k < sizeof(rules) / sizeof(rules[0]); k++) {
+        assert_int_equal(ids_ruleset_add(rs, rules[k], &st), DPI_SUCCESS);
+    }
+    assert_int_equal(st.rules_loaded, 0);
+    assert_int_equal(st.rules_skipped, 5);
+
+    ids_load_stats_sort(&st);
+    for (i = 0; i < st.rejected_count; i++) {
+        if (strcmp(st.rejected[i].name, "variable") == 0) saw_variable = true;
+        if (strcmp(st.rejected[i].name, "app-proto") == 0) saw_app_proto = true;
+        if (strcmp(st.rejected[i].name, "pcre") == 0) saw_pcre = true;
+        if (strcmp(st.rejected[i].name, "sid") == 0) saw_sid = true;
+    }
+    assert_true(saw_variable);
+    assert_true(saw_app_proto);
+    assert_true(saw_pcre);
+    assert_true(saw_sid);
+    /* Sorted by descending count: at least one bucket has two entries is
+     * not guaranteed here, but the sort must keep the sum intact */
+    {
+        uint32_t sum = 0;
+
+        for (i = 0; i < st.rejected_count; i++) {
+            sum += st.rejected[i].count;
+        }
+        assert_int_equal(sum, st.rules_skipped);
+    }
+    ids_ruleset_free(rs);
+}
+
 /* ============================================================================
  * Header matching
  * ============================================================================ */
@@ -313,6 +368,54 @@ static void test_dsize(void **state)
                                pkt, &hit), 0);
     assert_int_equal(match_one("alert ip any any -> any any "
                                "(msg:\"d\"; content:\"45\"; dsize:4<>9; sid:62;)",
+                               pkt, &hit), 0);
+}
+
+/* Three syntax details that real rulesets rely on and that cost coverage
+ * when missed (measured on ET Open: they were the bulk of the "syntax"
+ * bucket): Suricata's tcp-pkt/tcp-stream protocol variants, bracketed port
+ * lists, and a space after the option colon ("flow: established"). */
+static void test_real_world_syntax(void **state)
+{
+    struct ids_match_hit hit;
+    struct ids_packet pkt = pkt_of("GNUTELLA ok");
+
+    (void)state;
+
+    /* tcp-pkt is a packet-level TCP rule */
+    assert_int_equal(match_one("alert tcp-pkt any any -> any any "
+                               "(msg:\"pkt\"; content:\"GNUTELLA\"; sid:140;)",
+                               pkt, &hit), 1);
+    assert_int_equal(match_one("alert tcp-stream any any -> any any "
+                               "(msg:\"stream\"; content:\"GNUTELLA\"; sid:141;)",
+                               pkt, &hit), 1);
+    /* udp-pkt must not match a TCP packet */
+    assert_int_equal(match_one("alert udp-pkt any any -> any any "
+                               "(msg:\"u\"; content:\"GNUTELLA\"; sid:142;)",
+                               pkt, &hit), 0);
+
+    /* Bracketed port list on both sides */
+    pkt.src_port = 22;
+    pkt.dst_port = 8080;
+    assert_int_equal(match_one("alert tcp any [21,22,80] -> any [8080,8443] "
+                               "(msg:\"b\"; content:\"GNUTELLA\"; sid:143;)",
+                               pkt, &hit), 1);
+    pkt.dst_port = 9000;
+    assert_int_equal(match_one("alert tcp any [21,22,80] -> any [8080,8443] "
+                               "(msg:\"b\"; content:\"GNUTELLA\"; sid:144;)",
+                               pkt, &hit), 0);
+
+    /* Space after the colon, as most ET rules write it */
+    pkt.dst_port = 80;
+    pkt.direction_known = true;
+    pkt.to_server = true;
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"f\"; content:\"GNUTELLA\"; "
+                               "flow: established,to_server; dsize: >5; sid:145;)",
+                               pkt, &hit), 1);
+    assert_int_equal(match_one("alert tcp any any -> any any "
+                               "(msg:\"f\"; content:\"GNUTELLA\"; "
+                               "flow: from_server,established; sid:146;)",
                                pkt, &hit), 0);
 }
 
@@ -610,11 +713,13 @@ int main(void)
         cmocka_unit_test(test_parse_ignorable_options_counted),
         cmocka_unit_test(test_parse_comments_and_blank),
         /* header */
+        cmocka_unit_test(test_reject_reasons),
         cmocka_unit_test(test_header_ports_and_proto),
         cmocka_unit_test(test_header_addresses),
         cmocka_unit_test(test_flow_and_direction),
         cmocka_unit_test(test_dsize),
         /* content */
+        cmocka_unit_test(test_real_world_syntax),
         cmocka_unit_test(test_case_sensitivity),
         cmocka_unit_test(test_offset_depth),
         cmocka_unit_test(test_sequential_contents),

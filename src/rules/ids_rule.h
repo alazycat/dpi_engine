@@ -92,6 +92,16 @@ struct ids_match_hit {
     const char *msg;        /**< Points into the rule set (stable) */
 };
 
+/** Distinct skip reasons kept per rule set (then folded into "other") */
+#define IDS_REJECT_MAX          16
+#define IDS_REJECT_NAME_LEN     24
+
+/** One "why was this rule skipped" bucket */
+struct ids_reject_reason {
+    char name[IDS_REJECT_NAME_LEN]; /**< Option name, or "syntax" */
+    uint32_t count;
+};
+
 /** Counters for a rule set (how much of a file was actually usable) */
 struct ids_load_stats {
     uint32_t rules_loaded;
@@ -99,7 +109,18 @@ struct ids_load_stats {
     uint32_t options_ignored;       /**< Options accepted but not enforced */
     uint32_t comments;
     uint32_t errors;
+    /** Which options caused the skips, most useful first (see
+     *  ids_load_stats_sort). This is what makes a ruleset's coverage
+     *  measurable instead of "some rules did not load". */
+    struct ids_reject_reason rejected[IDS_REJECT_MAX];
+    uint32_t rejected_count;
+    bool capped;                    /**< Rule cap hit (IDS_MAX_RULES) */
 };
+
+/**
+ * @brief Sort the skip reasons by descending count (for reports)
+ */
+void ids_load_stats_sort(struct ids_load_stats *stats);
 
 struct ids_ruleset;
 
@@ -140,6 +161,18 @@ int ids_ruleset_add(struct ids_ruleset *rs, const char *line,
  */
 struct ids_ruleset *ids_ruleset_load(const char *path,
                                      struct ids_load_stats *stats);
+
+/**
+ * @brief Parse a rule file for coverage statistics only
+ *
+ * Same parser and the same counters as ids_ruleset_load(), but nothing is
+ * retained and the match prefilter is not built - so a production ruleset
+ * (tens of thousands of rules, far more than one engine instance would
+ * hold) can be measured without the automaton memory.
+ *
+ * @return DPI_SUCCESS, or -DPI_ENOENT / -DPI_EIO when unreadable
+ */
+int ids_ruleset_check(const char *path, struct ids_load_stats *stats);
 
 /** @brief Build the match prefilter (called by ids_ruleset_load) */
 int ids_ruleset_build(struct ids_ruleset *rs);

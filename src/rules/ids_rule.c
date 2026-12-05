@@ -194,6 +194,15 @@ static bool parse_port_list(const char *text, struct ids_port_range *out,
         *negated = true;
         memmove(buf, buf + 1, strlen(buf));
     }
+    /* Port lists may be bracketed: [21,22,80] */
+    {
+        size_t blen = strlen(buf);
+
+        if (blen >= 2 && buf[0] == '[' && buf[blen - 1] == ']') {
+            buf[blen - 1] = '\0';
+            memmove(buf, buf + 1, blen - 1);
+        }
+    }
     if (strcmp(buf, "any") == 0) {
         *any = true;
         return true;
@@ -299,10 +308,34 @@ static bool parse_addr_list(const char *text, struct ids_addr *out,
     return *count > 0;
 }
 
+/** App-layer protocol keywords Suricata accepts in the header. We cannot
+ * evaluate them (no transaction engine), so the rule is rejected with a
+ * reason that says so instead of a generic "syntax" error - the coverage
+ * report is only useful if it names the real blocker. */
+static bool is_app_proto(const char *proto)
+{
+    static const char *const names[] = {
+        "http", "http2", "http3", "websocket", "dns", "doh2", "tls", "ssl",
+        "ftp", "ftp-data", "smtp", "imap", "pop3", "ssh", "smb", "dcerpc",
+        "nfs", "nfs-tcp", "ntp", "dhcp", "tftp", "snmp", "ikev2", "krb5",
+        "sip", "rdp", "mqtt", "modbus", "dnp3", "enip", "quic", "telnet",
+        "pgsql", "mysql", "redis",
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(proto, names[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /** Parse the rule header into @p rule; @p rest points at the options */
 static bool parse_header(const char *text, struct ids_rule *rule,
-                         const char **rest)
+                         const char **rest, const char **reject)
 {
+    *reject = "syntax";
     char action[16];
     char proto[16];
     char src_addr[256];
@@ -355,6 +388,21 @@ static bool parse_header(const char *text, struct ids_rule *rule,
         strcmp(action, "reject") != 0 && strcmp(action, "pass") != 0) {
         return false;
     }
+    /* Suricata accepts "<proto>-pkt" / "<proto>-stream" (packet vs stream
+     * inspection); we only see packets, so both map to the L4 protocol. */
+    {
+        char base[16];
+        size_t plen = strlen(proto);
+
+        snprintf(base, sizeof(base), "%s", proto);
+        plen = strlen(base);
+        if ((plen >= 4 && strcmp(base + plen - 4, "-pkt") == 0) ||
+            (plen >= 7 && strcmp(base + plen - 7, "-stream") == 0)) {
+            base[strcspn(base, "-")] = '\0';
+            snprintf(proto, sizeof(proto), "%s", base);
+        }
+    }
+
     if (strcmp(proto, "tcp") == 0) {
         rule->ip_proto = 6;
     } else if (strcmp(proto, "udp") == 0) {
@@ -363,6 +411,10 @@ static bool parse_header(const char *text, struct ids_rule *rule,
         rule->ip_proto = 1;
     } else if (strcmp(proto, "ip") == 0 || strcmp(proto, "any") == 0) {
         rule->ip_proto = 0;
+    } else if (is_app_proto(proto)) {
+        /* "app-proto" keeps the report short (proto:http, proto:tls, ...) */
+        *reject = "app-proto";
+        return false;
     } else {
         return false;
     }
@@ -372,6 +424,14 @@ static bool parse_header(const char *text, struct ids_rule *rule,
     } else if (strcmp(dir, "<>") == 0) {
         rule->dir = IDS_DIR_BIDIR;
     } else {
+        return false;
+    }
+
+    /* Variables ($HOME_NET, $EXTERNAL_NET) are the single biggest reason a
+     * real ruleset does not load: name it explicitly. */
+    if (src_addr[0] == '$' || dst_addr[0] == '$' ||
+        strstr(src_addr, "$") != NULL || strstr(dst_addr, "$") != NULL) {
+        *reject = "variable";
         return false;
     }
 
@@ -387,6 +447,7 @@ static bool parse_header(const char *text, struct ids_rule *rule,
     }
 
     *rest = p;
+    *reject = NULL;
     return true;
 }
 
@@ -720,6 +781,62 @@ static int apply_option(struct ids_rule *rule, const char *key,
     return -1;
 }
 
+/** Record why a rule was skipped (bounded table + "other") */
+static void reject_reason(struct ids_load_stats *stats, const char *reason)
+{
+    uint32_t i;
+
+    if (stats == NULL) {
+        return;
+    }
+    for (i = 0; i < stats->rejected_count; i++) {
+        if (strncmp(stats->rejected[i].name, reason,
+                    IDS_REJECT_NAME_LEN - 1) == 0) {
+            stats->rejected[i].count++;
+            return;
+        }
+    }
+    if (stats->rejected_count < IDS_REJECT_MAX) {
+        struct ids_reject_reason *slot = &stats->rejected[stats->rejected_count];
+
+        snprintf(slot->name, sizeof(slot->name), "%s", reason);
+        slot->count = 1;
+        stats->rejected_count++;
+        return;
+    }
+    /* Table full: keep counting under "other" (or create it) */
+    for (i = 0; i < stats->rejected_count; i++) {
+        if (strcmp(stats->rejected[i].name, "other") == 0) {
+            stats->rejected[i].count++;
+            return;
+        }
+    }
+    snprintf(stats->rejected[IDS_REJECT_MAX - 1].name,
+             sizeof(stats->rejected[0].name), "%s", "other");
+    stats->rejected[IDS_REJECT_MAX - 1].count = 1;
+}
+
+void ids_load_stats_sort(struct ids_load_stats *stats)
+{
+    uint32_t i;
+    uint32_t j;
+
+    if (stats == NULL) {
+        return;
+    }
+    /* Bounded table: insertion sort is enough and keeps it dependency-free */
+    for (i = 1; i < stats->rejected_count; i++) {
+        struct ids_reject_reason key = stats->rejected[i];
+
+        j = i;
+        while (j > 0 && stats->rejected[j - 1].count < key.count) {
+            stats->rejected[j] = stats->rejected[j - 1];
+            j--;
+        }
+        stats->rejected[j] = key;
+    }
+}
+
 /** Split the option block on ';' outside quotes and apply every option */
 static bool parse_options(const char *opts, struct ids_rule *rule,
                           struct ids_load_stats *stats)
@@ -790,8 +907,19 @@ static bool parse_options(const char *opts, struct ids_rule *rule,
         memcpy(key, start, klen);
         key[klen] = '\0';
 
+        /* Values may be written with a space after the colon
+         * ("flow: established" appears in most of ET Open) */
+        while (vlen > 0 && (val[0] == ' ' || val[0] == '\t')) {
+            memmove(val, val + 1, vlen);
+            vlen--;
+        }
+        while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) {
+            val[--vlen] = '\0';
+        }
+
         rc = apply_option(rule, key, val, vlen);
         if (rc < 0) {
+            reject_reason(stats, key);
             return false;
         }
         if (rc == 0 && stats != NULL) {
@@ -840,21 +968,20 @@ void ids_ruleset_free(struct ids_ruleset *rs)
     free(rs);
 }
 
-int ids_ruleset_add(struct ids_ruleset *rs, const char *line,
-                    struct ids_load_stats *stats)
+/**
+ * Parse one rule line into @p rule.
+ *
+ * @return true when the rule is usable (caller owns its contents and must
+ *         rule_free() it), false when it was skipped - the reason has then
+ *         been recorded in @p stats.
+ */
+static bool parse_rule(struct ids_rule *rule, const char *line,
+                       struct ids_load_stats *stats)
 {
-    struct ids_rule rule;
     const char *rest;
-    int ret = DPI_SUCCESS;
+    const char *reject = "syntax";
+    bool ok;
 
-    if (rs == NULL || line == NULL) {
-        return -DPI_EINVAL;
-    }
-    if (rs->built) {
-        return -DPI_EINVAL;             /* no adding after the build */
-    }
-
-    /* Trim */
     while (*line == ' ' || *line == '\t') {
         line++;
     }
@@ -862,44 +989,75 @@ int ids_ruleset_add(struct ids_ruleset *rs, const char *line,
         if (stats != NULL) {
             stats->comments++;
         }
-        return DPI_SUCCESS;
-    }
-    if (rs->rule_count >= IDS_MAX_RULES) {
-        return -DPI_ENOMEM;
+        return false;
     }
 
-    memset(&rule, 0, sizeof(rule));
-    rule.anchor = 0xFF;
-    rule.severity = IDS_SEV_INFO;
+    memset(rule, 0, sizeof(*rule));
+    rule->anchor = 0xFF;
+    rule->severity = IDS_SEV_INFO;
 
-    if (!parse_header(line, &rule, &rest) ||
-        !parse_options(rest, &rule, stats) || rule.sid == 0) {
-        rule_free(&rule);
+    ok = parse_header(line, rule, &rest, &reject);
+    if (!ok) {
+        reject_reason(stats, reject != NULL ? reject : "syntax");
+    } else {
+        /* parse_options() records the offending option itself */
+        ok = parse_options(rest, rule, stats);
+    }
+    if (ok && rule->sid == 0) {
+        reject_reason(stats, "sid");
+        ok = false;
+    }
+    if (!ok) {
+        rule_free(rule);
         if (stats != NULL) {
             stats->rules_skipped++;
         }
-    } else {
-        if (rs->rule_count == rs->rule_cap) {
-            uint32_t cap = rs->rule_cap ? rs->rule_cap * 2 : 64;
-            struct ids_rule *grown;
-
-            if (cap > IDS_MAX_RULES) {
-                cap = IDS_MAX_RULES;
-            }
-            grown = realloc(rs->rules, (size_t)cap * sizeof(*grown));
-            if (grown == NULL) {
-                rule_free(&rule);
-                return -DPI_ENOMEM;
-            }
-            rs->rules = grown;
-            rs->rule_cap = cap;
-        }
-        rs->rules[rs->rule_count++] = rule;
-        if (stats != NULL) {
-            stats->rules_loaded++;
-        }
+        return false;
     }
-    return ret;
+    if (stats != NULL) {
+        stats->rules_loaded++;
+    }
+    return true;
+}
+
+int ids_ruleset_add(struct ids_ruleset *rs, const char *line,
+                    struct ids_load_stats *stats)
+{
+    struct ids_rule rule;
+
+    if (rs == NULL || line == NULL) {
+        return -DPI_EINVAL;
+    }
+    if (rs->built) {
+        return -DPI_EINVAL;             /* no adding after the build */
+    }
+    if (rs->rule_count >= IDS_MAX_RULES) {
+        if (stats != NULL) {
+            stats->capped = true;
+        }
+        return -DPI_ENOMEM;
+    }
+    if (!parse_rule(&rule, line, stats)) {
+        return DPI_SUCCESS;
+    }
+
+    if (rs->rule_count == rs->rule_cap) {
+        uint32_t cap = rs->rule_cap ? rs->rule_cap * 2 : 64;
+        struct ids_rule *grown;
+
+        if (cap > IDS_MAX_RULES) {
+            cap = IDS_MAX_RULES;
+        }
+        grown = realloc(rs->rules, (size_t)cap * sizeof(*grown));
+        if (grown == NULL) {
+            rule_free(&rule);
+            return -DPI_ENOMEM;
+        }
+        rs->rules = grown;
+        rs->rule_cap = cap;
+    }
+    rs->rules[rs->rule_count++] = rule;
+    return DPI_SUCCESS;
 }
 
 int ids_ruleset_build(struct ids_ruleset *rs)
@@ -999,6 +1157,53 @@ out:
         rs->ci_rule = NULL;
     }
     return ret;
+}
+
+int ids_ruleset_check(const char *path, struct ids_load_stats *stats)
+{
+    FILE *fp;
+    char line[IDS_RULE_LINE_MAX];
+    char joined[IDS_RULE_LINE_MAX * 2];
+
+    if (path == NULL || path[0] == '\0') {
+        return -DPI_EINVAL;
+    }
+    fp = fopen(path, "r");
+    if (fp == NULL) {
+        return -DPI_ENOENT;
+    }
+
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        struct ids_rule rule;
+        size_t len = strlen(line);
+
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        if (len > 0 && line[len - 1] == '\\') {
+            size_t extra;
+
+            line[len - 1] = ' ';
+            memcpy(joined, line, len);
+            if (fgets(joined + len, (int)(sizeof(joined) - len), fp) == NULL) {
+                break;
+            }
+            extra = strlen(joined + len);
+            while (extra > 0 && (joined[len + extra - 1] == '\n' ||
+                                 joined[len + extra - 1] == '\r')) {
+                joined[len + --extra] = '\0';
+            }
+            if (parse_rule(&rule, joined, stats)) {
+                rule_free(&rule);
+            }
+            continue;
+        }
+        if (parse_rule(&rule, line, stats)) {
+            rule_free(&rule);
+        }
+    }
+    fclose(fp);
+    return DPI_SUCCESS;
 }
 
 struct ids_ruleset *ids_ruleset_load(const char *path,
