@@ -190,7 +190,7 @@ static void test_registry(void **state)
     p = ids_app_provider_for(IDS_RULE_APP_DNS);
     assert_non_null(p);
     assert_string_equal(p->name, "dns");
-    assert_int_equal(ids_app_provider_count(), 2);   /* tls, dns */
+    assert_int_equal(ids_app_provider_count(), 3);   /* http, tls, dns */
     /* Protocols without a provider resolve to NULL, not to DNS */
     assert_null(ids_app_provider_for(IDS_RULE_APP_SMTP));
     assert_null(ids_app_provider_for(IDS_RULE_APP_ANY));

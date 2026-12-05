@@ -83,8 +83,7 @@ struct ids_engine_stats {
     uint64_t stream_retransmits;    /**< Duplicate bytes skipped */
     uint64_t stream_evictions;      /**< Stream slots recycled */
     uint64_t stream_no_slot;        /**< Packet matched without a stream slot */
-    uint64_t http_messages;         /**< HTTP messages parsed into buffers */
-    uint64_t http_truncated;        /**< Header blocks dropped (too long) */
+    uint64_t app_truncated;         /**< messages dropped (did not fit) */
     uint64_t app_sets;              /**< buffer sets emitted by providers */
     uint64_t app_pool_bytes;        /**< provider slot state actually allocated */
     uint64_t tls_messages;          /**< TLS buffer sets produced (SNI/cert) */

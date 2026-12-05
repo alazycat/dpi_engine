@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ids_app.h"
 #include "ids_http.h"
 
 /* ============================================================================
@@ -310,3 +311,102 @@ int ids_http_feed(struct ids_http_stream *st, const uint8_t *buf, size_t len,
     }
     return messages;
 }
+
+/* ============================================================================
+ * App-Layer Buffer Provider
+ * ============================================================================ */
+
+struct http_emit_ctx {
+    ids_buffer_emit_fn emit;
+    void *user;
+};
+
+/** Translate one parsed message into the buffer set the matcher understands */
+static int http_buffer_cb(void *user, const struct ids_http_msg *msg)
+{
+    struct http_emit_ctx *ctx = user;
+    struct ids_buffer_set set;
+    char status[8];
+
+    memset(&set, 0, sizeof(set));
+    if (msg->status != 0) {
+        snprintf(status, sizeof(status), "%u", (unsigned)msg->status);
+        ids_buffer_put(&set, IDS_BUF_HTTP_STAT_CODE, (const uint8_t *)status,
+                       strlen(status));
+    }
+    ids_buffer_put(&set, IDS_BUF_HTTP_COOKIE, msg->cookie, msg->cookie_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_CONTENT_TYPE, msg->content_type,
+                   msg->content_type_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_REQUEST_LINE, msg->start_line,
+                   msg->start_line_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_HEADER_NAMES, msg->header_names,
+                   msg->header_names_len);
+    if (msg->is_request) {
+        ids_buffer_put(&set, IDS_BUF_HTTP_METHOD, (const uint8_t *)msg->method,
+                       strlen(msg->method));
+        ids_buffer_put(&set, IDS_BUF_HTTP_URI, msg->uri, msg->uri_len);
+    }
+    ids_buffer_put(&set, IDS_BUF_HTTP_HOST, msg->host, msg->host_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_UA, msg->user_agent,
+                   msg->user_agent_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_HEADER, msg->header, msg->header_len);
+    return ctx->emit(ctx->user, &set);
+}
+
+/**
+ * Feed stream bytes.
+ *
+ * The parser keeps the bytes it needs, so it is offered only the new tail;
+ * the overlap exists for the matcher, which sees the whole contiguous slice
+ * on its own pass.
+ */
+static int http_provider_feed(void *slot, bool from_client, const uint8_t *buf,
+                             size_t len, size_t new_len,
+                             ids_buffer_emit_fn emit, void *user)
+{
+    struct ids_http_stream *st = slot;
+    struct http_emit_ctx ctx;
+    int truncated;
+
+    if (st == NULL) {
+        return -DPI_EINVAL;     /* declared slot_size > 0 */
+    }
+    if (new_len > len) {
+        new_len = len;
+    }
+    if (new_len == 0 || emit == NULL) {
+        return 0;
+    }
+    ctx.emit = emit;
+    ctx.user = user;
+    if (ids_http_feed(st, buf + (len - new_len), new_len, http_buffer_cb,
+                      &ctx) < 0) {
+        return -DPI_EIO;
+    }
+    /* A message that did not fit is a detection gap worth counting */
+    truncated = (st->truncated > 0);
+    st->truncated = 0;
+    return truncated ? IDS_APP_TRUNCATED : 0;
+}
+
+static void http_provider_reset(void *slot)
+{
+    if (slot != NULL) {
+        ids_http_reset((struct ids_http_stream *)slot);
+    }
+}
+
+const struct ids_app_provider ids_http_provider = {
+    .name = "http",
+    .proto = IDS_RULE_APP_HTTP,
+    .owns_mask = (1u << IDS_BUF_HTTP_URI) | (1u << IDS_BUF_HTTP_HOST) |
+                 (1u << IDS_BUF_HTTP_UA) | (1u << IDS_BUF_HTTP_METHOD) |
+                 (1u << IDS_BUF_HTTP_HEADER) | (1u << IDS_BUF_HTTP_STAT_CODE) |
+                 (1u << IDS_BUF_HTTP_COOKIE) |
+                 (1u << IDS_BUF_HTTP_CONTENT_TYPE) |
+                 (1u << IDS_BUF_HTTP_REQUEST_LINE) |
+                 (1u << IDS_BUF_HTTP_HEADER_NAMES),
+    .slot_size = sizeof(struct ids_http_stream),
+    .feed = http_provider_feed,
+    .reset = http_provider_reset,
+};

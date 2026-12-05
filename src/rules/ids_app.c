@@ -14,6 +14,7 @@
 
 #include "ids_app.h"
 #include "ids_dns.h"
+#include "ids_http.h"
 #include "ids_tls.h"
 
 /* ============================================================================
@@ -21,6 +22,7 @@
  * ============================================================================ */
 
 static const struct ids_app_provider *const s_providers[] = {
+    &ids_http_provider,
     &ids_tls_provider,
     &ids_dns_provider,
     NULL,

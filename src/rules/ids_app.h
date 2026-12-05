@@ -35,6 +35,9 @@ extern "C" {
  * Interface
  * ============================================================================ */
 
+/** feed() reported that a message was dropped because it did not fit */
+#define IDS_APP_TRUNCATED 1
+
 /**
  * @brief Called once per message (HTTP request/response, TLS hello or
  *        certificate, DNS datagram) with the buffers it exposes
@@ -73,7 +76,9 @@ struct ids_app_provider {
      *                    before that were already offered (overlap)
      * @param emit        Called per message with the buffers to match
      * @param user        Opaque, passed through to @p emit
-     * @return 0 on success (no message is not an error), negative on failure
+     * @return 0 on success (no message is not an error), IDS_APP_TRUNCATED
+     *         when a message had to be dropped (the engine counts it),
+     *         negative on failure
      */
     int (*feed)(void *slot, bool from_client, const uint8_t *buf, size_t len,
                 size_t new_len, ids_buffer_emit_fn emit, void *user);

@@ -36,6 +36,14 @@
 extern "C" {
 #endif
 
+/**
+ * App-layer buffer provider for HTTP: the request line, URI, host, method,
+ * User-Agent, Cookie, Content-Type, status code, header block and header
+ * names of every parsed message.
+ */
+struct ids_app_provider;
+extern const struct ids_app_provider ids_http_provider;
+
 #define IDS_HTTP_HEADER_MAX     (8 * 1024)  /**< Per-message header cap */
 #define IDS_HTTP_URI_MAX        (2 * 1024)
 #define IDS_HTTP_METHOD_MAX     16

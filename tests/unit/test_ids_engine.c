@@ -22,6 +22,8 @@
 #include <cmocka.h>
 
 #include "rules/ids_engine.h"
+#include "rules/ids_http.h"
+#include "rules/ids_tls.h"
 #include "dpi_errno.h"
 
 static char s_dir[256];
@@ -334,7 +336,7 @@ static void test_http_sticky_buffers(void **state)
 
     ids_engine_get_stats(&stats);
     assert_int_equal(stats.alerts, 2);
-    assert_true(stats.http_messages >= 1);
+    assert_true(stats.app_sets >= 1);
 
     ids_engine_cleanup();
     alerts = read_alerts();
@@ -499,42 +501,64 @@ static void test_slot_reuse_drops_provider_state(void **state)
     ids_engine_cleanup();
 }
 
-/* Slot state is allocated only for the providers the ruleset needs: a raw
- * ruleset pays nothing, a tls.* ruleset pays for TLS. */
+/* Slot state is allocated only for the providers the ruleset needs, and the
+ * amount is exactly one pool: a raw ruleset pays nothing, an http.* ruleset
+ * pays for HTTP only, a tls.* ruleset for TLS only. */
+static void write_rules(const char *name, const char *line)
+{
+    char path[320];
+    FILE *fp;
+
+    snprintf(path, sizeof(path), "%s/%s", s_dir, name);
+    fp = fopen(path, "w");
+    assert_non_null(fp);
+    fprintf(fp, "%s", line);
+    fclose(fp);
+}
+
 static void test_need_driven_allocation(void **state)
 {
     struct ids_engine_config cfg = base_config();
     struct ids_engine_stats stats;
     char path[320];
-    FILE *fp;
+    const uint64_t per_slot = 2u;   /* two directions */
+    const uint64_t slots = 32u;
 
     (void)state;
 
-    snprintf(path, sizeof(path), "%s/raw.rules", s_dir);
-    fp = fopen(path, "w");
-    assert_non_null(fp);
-    fprintf(fp, "alert tcp any any -> any any (msg:\"raw only\"; "
-                "content:\"GET \"; sid:4000;)\n");
-    fclose(fp);
-
-    cfg.rules_file = path;
     cfg.stream_enabled = true;
-    cfg.stream_slots = 32;
+    cfg.stream_slots = (uint32_t)slots;
     cfg.stream_window_kb = 4;
-    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
 
+    write_rules("raw.rules", "alert tcp any any -> any any (msg:\"raw\"; "
+                             "content:\"GET \"; sid:4000;)\n");
+    write_rules("http.rules", "alert http any any -> any any (msg:\"uri\"; "
+                              "http_uri; content:\"/x\"; sid:4001;)\n");
+    write_rules("tls.rules", "alert tls any any -> any any (msg:\"sni\"; "
+                             "tls.sni; content:\"x\"; sid:4002;)\n");
+
+    snprintf(path, sizeof(path), "%s/raw.rules", s_dir);
+    cfg.rules_file = path;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
     ids_engine_get_stats(&stats);
     assert_int_equal(stats.rules_loaded, 1);
-    assert_int_equal(stats.app_pool_bytes, 0);   /* no app-layer state */
-
+    assert_int_equal(stats.app_pool_bytes, 0);      /* no app-layer state */
     ids_engine_cleanup();
 
-    /* Same config, TLS rule present: the TLS slot state appears */
-    cfg.rules_file = s_rules;
+    snprintf(path, sizeof(path), "%s/http.rules", s_dir);
+    cfg.rules_file = path;
     assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
     ids_engine_get_stats(&stats);
-    assert_true(stats.app_pool_bytes > 0);
-    assert_true(stats.app_pool_bytes <= 32u * 2u * 8192u);  /* bounded */
+    assert_int_equal(stats.app_pool_bytes,
+                     slots * per_slot * sizeof(struct ids_http_stream));
+    ids_engine_cleanup();
+
+    snprintf(path, sizeof(path), "%s/tls.rules", s_dir);
+    cfg.rules_file = path;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.app_pool_bytes,
+                     slots * per_slot * sizeof(struct ids_tls_stream));
     ids_engine_cleanup();
 }
 

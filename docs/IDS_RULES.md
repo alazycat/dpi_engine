@@ -626,8 +626,8 @@ P2 闭环（§11）落地后重测，并顺带修了报告本身的可用性（�
 |------|------|------|
 | 1 | 接缝骨架 + DNS 提供者（无状态）+ raw pass 统一 | ✅ |
 | 2 | TLS 提供者（`slot_size`/`owns_mask`/回收重置）+ 按需分配 | ✅ |
-| 3 | HTTP 提供者 | 待做 |
-| 4 | 删除 `struct ids_buffers`、三个翻译函数、`g_http`/`g_tls` | 待做 |
+| 3 | HTTP 提供者 | ✅ |
+| 4 | 清理残留（`struct ids_buffers` 文档、统计、旧注释） | 待做 |
 
 每阶段结束时 ET Open 覆盖率必须保持不变（**39,947 / 51,841 = 77.1%**）——
 接缝重构不改变"规则集能评估什么"。
@@ -662,6 +662,31 @@ ClientHello/Certificate），不再各自交换。
 
 **统计收敛。** `tls_messages` 随解析从引擎移走而消失，改用通用 `app_sets`；
 `app_pool_bytes` 新增（`dns_messages` 在阶段 1 已替换）。
+
+### 16.3.2 阶段 3：HTTP 也进接缝
+
+`ids_engine.c` 里最后一段协议相关代码（`g_http` 表、`match_http_message`、
+`http_ctx`/`http_message_cb`、`http_truncated`）全部删除，HTTP 变成
+`ids_app.c` 表里的第三个适配器：
+
+| 内容 | 说明 |
+|------|------|
+| `ids_http_provider` | `slot_size = sizeof(ids_http_stream)`，`owns_mask` 覆盖 10 个 HTTP 缓冲 |
+| 只喂新尾巴 | 解析器自己保留状态，因此只吃 `new_len`；overlap 只服务于匹配器 |
+| 截断信号 | 头块超限时 `feed` 返回 `IDS_APP_TRUNCATED`，引擎记 `app_truncated`，不再是 HTTP 专用计数器 |
+| 回收重置 | `slot_reused` 里 HTTP 特例删除，由 `reset` 回调统一处理 |
+
+结果：`ids_engine.c` 626 行，**不再出现任何协议名**（只依赖 `ids_app.h` 的
+`IDS_APP_TRUNCATED`）。三个提供者的实现全部在各自模块里，引擎只剩
+"按枚举找提供者 → 喂字节 → 匹配 → 告警"。
+
+`test_need_driven_allocation` 现在精确断言每个规则集的槽位内存：
+
+| 规则集 | `app_pool_bytes` |
+|--------|------------------|
+| 仅 raw | 0 |
+| 仅 `http_uri` | `slots × 2 × sizeof(ids_http_stream)` |
+| 仅 `tls.sni` | `slots × 2 × sizeof(ids_tls_stream)` |
 
 ### 16.4 阶段 1 顺带修掉的缺陷
 

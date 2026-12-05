@@ -19,6 +19,7 @@
 
 #include <cmocka.h>
 
+#include "rules/ids_app.h"
 #include "rules/ids_http.h"
 #include "dpi_errno.h"
 
@@ -222,6 +223,77 @@ static void test_guards(void **state)
     assert_int_equal(st.len, 0);
 }
 
+/* The provider is the engine's only view of this parser: the buffers have
+ * to arrive under the ids it declared, and nothing outside owns_mask. */
+struct captured_http {
+    struct ids_buffer_set set;
+    int count;
+};
+
+static int capture_http(void *user, const struct ids_buffer_set *set)
+{
+    struct captured_http *cap = user;
+
+    cap->set = *set;
+    cap->count++;
+    return 0;
+}
+
+static void test_provider_emits_buffers(void **state)
+{
+    struct ids_http_stream *st;
+    struct captured_http cap;
+    static const uint8_t req[] = "GET /evil.php?id=1 HTTP/1.1\r\n"
+                                 "Host: evil.example\r\n"
+                                 "User-Agent: curl/8.0\r\n\r\n";
+
+    (void)state;
+
+    st = calloc(1, sizeof(*st));
+    assert_non_null(st);
+
+    memset(&cap, 0, sizeof(cap));
+    assert_int_equal(ids_http_provider.slot_size, sizeof(struct ids_http_stream));
+    assert_int_equal(ids_http_provider.feed(st, true, req, sizeof(req) - 1,
+                                            sizeof(req) - 1, capture_http,
+                                            &cap), 0);
+    assert_int_equal(cap.count, 1);
+    /* Only declared buffers, and never raw */
+    assert_int_equal(cap.set.mask & ~ids_http_provider.owns_mask, 0);
+    assert_int_equal(cap.set.mask & (1u << IDS_BUF_RAW), 0);
+    assert_int_equal(cap.set.mask & (1u << IDS_BUF_HTTP_URI),
+                     (1u << IDS_BUF_HTTP_URI));
+    assert_int_equal(cap.set.mask & (1u << IDS_BUF_HTTP_HOST),
+                     (1u << IDS_BUF_HTTP_HOST));
+    assert_int_equal(cap.set.len[IDS_BUF_HTTP_URI], strlen("/evil.php?id=1"));
+    assert_memory_equal(cap.set.buf[IDS_BUF_HTTP_URI], "/evil.php?id=1",
+                        strlen("/evil.php?id=1"));
+
+    /* A header block that never ends is dropped, and the provider says so
+     * through its return value instead of a protocol-specific counter */
+    memset(&cap, 0, sizeof(cap));
+    {
+        size_t chunk = IDS_HTTP_HEADER_MAX;
+        uint8_t *huge = malloc(chunk + 1);
+
+        assert_non_null(huge);
+        memset(huge, 'a', chunk);
+        huge[chunk] = '\0';
+        assert_int_equal(ids_http_provider.feed(st, true, huge, chunk, chunk,
+                                                capture_http, &cap),
+                         IDS_APP_TRUNCATED);
+        free(huge);
+    }
+    assert_int_equal(cap.count, 0);
+
+    /* reset drops the half-parsed message */
+    ids_http_provider.reset(st);
+    assert_int_equal(ids_http_provider.feed(st, true, req, sizeof(req) - 1,
+                                            sizeof(req) - 1, capture_http,
+                                            &cap), 0);
+    free(st);
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -231,6 +303,7 @@ int main(void)
         cmocka_unit_test(test_body_is_skipped),
         cmocka_unit_test(test_unterminated_header_is_dropped),
         cmocka_unit_test(test_guards),
+        cmocka_unit_test(test_provider_emits_buffers),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
