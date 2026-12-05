@@ -536,6 +536,10 @@ static void test_need_driven_allocation(void **state)
                               "http_uri; content:\"/x\"; sid:4001;)\n");
     write_rules("tls.rules", "alert tls any any -> any any (msg:\"sni\"; "
                              "tls.sni; content:\"x\"; sid:4002;)\n");
+    write_rules("hdr.rules", "alert http any any -> any any (msg:\"h\"; "
+                             "http_uri; content:\"/x\"; sid:4003;)\n");
+    write_rules("body.rules", "alert http any any -> any any (msg:\"b\"; "
+                              "http_request_body; content:\"x\"; sid:4004;)\n");
 
     snprintf(path, sizeof(path), "%s/raw.rules", s_dir);
     cfg.rules_file = path;
@@ -559,6 +563,25 @@ static void test_need_driven_allocation(void **state)
     ids_engine_get_stats(&stats);
     assert_int_equal(stats.app_pool_bytes,
                      slots * per_slot * sizeof(struct ids_tls_stream));
+    ids_engine_cleanup();
+
+    /* Header-only HTTP rules pay for the stream state but not for the body
+     * buffer, which the body rule below does pay for. */
+    snprintf(path, sizeof(path), "%s/hdr.rules", s_dir);
+    cfg.rules_file = path;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.app_pool_bytes,
+                     slots * per_slot * sizeof(struct ids_http_stream));
+    ids_engine_cleanup();
+
+    snprintf(path, sizeof(path), "%s/body.rules", s_dir);
+    cfg.rules_file = path;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.app_pool_bytes,
+                     slots * per_slot *
+                         (sizeof(struct ids_http_stream) + IDS_HTTP_BODY_MAX));
     ids_engine_cleanup();
 }
 

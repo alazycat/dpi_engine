@@ -41,7 +41,16 @@ extern "C" {
  * Limits
  * ============================================================================ */
 
-#define IDS_MAX_RULES           8192    /**< Rules per rule set */
+/**
+ * Rules per rule set.
+ *
+ * ET Open's "emerging-all" is ~51.8k rules and ~50.6k of them load, so the
+ * old 8,192 stopped the engine well short of the file it was given - with
+ * `capped` reported only in the load stats, which nobody was watching. The
+ * limit is now high enough to hold a full feed; the rule array is a single
+ * realloc'd block, so the ceiling exists only to catch runaway files.
+ */
+#define IDS_MAX_RULES           262144
 #define IDS_RULE_LINE_MAX       4096    /**< One rule line, after \
                                          *   backslash continuation */
 #define IDS_MAX_CONTENTS        32      /**< content options per rule (ET: 25) */

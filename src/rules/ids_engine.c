@@ -305,15 +305,22 @@ int ids_engine_init(const struct ids_engine_config *cfg)
                         ids_app_provider_at(i);
                     struct ids_app_pool *pool;
 
+                    size_t slot_size;
+
                     if (prov == NULL || prov->slot_size == 0 ||
                         (prov->owns_mask & used) == 0) {
                         continue;   /* not needed by this ruleset */
                     }
+                    slot_size = (prov->slot_size_for != NULL)
+                                    ? prov->slot_size_for(prov->owns_mask & used)
+                                    : prov->slot_size;
+                    if (slot_size == 0) {
+                        continue;
+                    }
                     pool = &g_pools[g_pool_count];
-                    pool->slot_size = prov->slot_size;
+                    pool->slot_size = slot_size;
                     pool->slots = ids_stream_slot_count(g_stream);
-                    pool->mem = calloc((size_t)pool->slots * 2,
-                                       prov->slot_size);
+                    pool->mem = calloc((size_t)pool->slots * 2, slot_size);
                     if (pool->mem == NULL) {
                         LOG_WARN("IDS rules: no memory for %s slot state, "
                                  "its buffers are disabled", prov->name);
@@ -322,10 +329,19 @@ int ids_engine_init(const struct ids_engine_config *cfg)
                     }
                     pool->prov = prov;
                     g_pool_count++;
+                    if (prov->slot_init != NULL) {
+                        uint32_t d;
+
+                        for (d = 0; d < pool->slots * 2u; d++) {
+                            prov->slot_init((uint8_t *)pool->mem +
+                                                (size_t)d * slot_size,
+                                            slot_size);
+                        }
+                    }
                     g_stats.app_pool_bytes +=
-                        (uint64_t)pool->slots * 2u * (uint64_t)prov->slot_size;
+                        (uint64_t)pool->slots * 2u * (uint64_t)slot_size;
                     LOG_INFO("IDS rules: %s slot state %u slots x 2 x %zu B",
-                             prov->name, pool->slots, prov->slot_size);
+                             prov->name, pool->slots, slot_size);
                 }
                 if (ids_app_provider_count() > 0) {
                     LOG_INFO("IDS rules: app-layer slot state %.1f MiB "

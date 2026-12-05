@@ -65,6 +65,23 @@ struct ids_app_provider {
     size_t slot_size;
 
     /**
+     * @brief Bytes per slot for a ruleset that uses @p used_mask (optional)
+     *
+     * Providers with large optional parts (the HTTP body buffer) can shrink
+     * their state when the ruleset never asks for those buffers. Returning 0
+     * disables the provider, exactly like slot_size == 0.
+     */
+    size_t (*slot_size_for)(uint32_t used_mask);
+
+    /**
+     * @brief Called once per slot after allocation (optional)
+     *
+     * A provider that sizes its state per ruleset needs to point internal
+     * buffers at the tail of @p slot; @p total_size is what was allocated.
+     */
+    void (*slot_init)(void *slot, size_t total_size);
+
+    /**
      * @brief Feed reassembled (or datagram) bytes
      *
      * @param slot        Provider state, NULL when slot_size == 0

@@ -272,8 +272,9 @@ static void test_body_content_length(void **state)
 
     (void)state;
 
-    st = calloc(1, sizeof(*st));
+    st = calloc(1, sizeof(*st) + IDS_HTTP_BODY_MAX);
     assert_non_null(st);
+    ids_http_provider.slot_init(st, sizeof(*st) + IDS_HTTP_BODY_MAX);
     memset(&cap, 0, sizeof(cap));
 
     /* Header first, body second: nothing is emitted until the body is in */
@@ -300,8 +301,9 @@ static void test_body_chunked_decoded(void **state)
 
     (void)state;
 
-    st = calloc(1, sizeof(*st));
+    st = calloc(1, sizeof(*st) + IDS_HTTP_BODY_MAX);
     assert_non_null(st);
+    ids_http_provider.slot_init(st, sizeof(*st) + IDS_HTTP_BODY_MAX);
     memset(&cap, 0, sizeof(cap));
     assert_int_equal(ids_http_feed(st, resp, sizeof(resp) - 1, capture_body,
                                    &cap), 1);
@@ -344,8 +346,9 @@ static void test_body_truncated_is_reported(void **state)
     memset(req + hdr_len, 'A', 6000);
     req[hdr_len + 10] = 'Z';            /* marker inside the kept prefix */
 
-    st = calloc(1, sizeof(*st));
+    st = calloc(1, sizeof(*st) + IDS_HTTP_BODY_MAX);
     assert_non_null(st);
+    ids_http_provider.slot_init(st, sizeof(*st) + IDS_HTTP_BODY_MAX);
     memset(&cap, 0, sizeof(cap));
     /* fed in one go: the message completes, the body is capped */
     (void)ids_http_feed(st, req, hdr_len + 6000, capture_body, &cap);

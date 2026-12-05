@@ -127,7 +127,10 @@ struct ids_http_stream {
 
     /* Message body retention */
     struct ids_http_msg pending;        /**< Message the body belongs to */
-    uint8_t body[IDS_HTTP_BODY_MAX];
+    /* Allocated after the struct when the ruleset asks for body buffers;
+     * NULL and cap 0 when it does not (see ids_http_provider). */
+    uint8_t *body;
+    uint32_t body_cap;
     uint32_t body_len;
     uint32_t body_left;                 /**< Content-Length bytes still due */
     uint32_t chunk_left;                /**< Bytes left in the current chunk */

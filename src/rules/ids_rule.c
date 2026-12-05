@@ -56,20 +56,23 @@ struct ids_rule {
     /* addresses */
     bool src_any;
     bool src_negated;
-    struct ids_addr src[IDS_MAX_ADDRS];
+    /* Addresses and ports are allocated per rule: ET's median rule names
+     * one or two, and a fixed worst-case array (96 port ranges, 24 prefixes
+     * per side) cost ~1.5 KiB in every one of 50k rules. */
+    struct ids_addr *src;
     uint8_t src_count;
     bool dst_any;
     bool dst_negated;
-    struct ids_addr dst[IDS_MAX_ADDRS];
+    struct ids_addr *dst;
     uint8_t dst_count;
     /* ports */
     bool sport_any;
     bool sport_negated;
-    struct ids_port_range sport[IDS_MAX_PORTS];
+    struct ids_port_range *sport;
     uint8_t sport_count;
     bool dport_any;
     bool dport_negated;
-    struct ids_port_range dport[IDS_MAX_PORTS];
+    struct ids_port_range *dport;
     uint8_t dport_count;
     /* dsize */
     bool has_dsize;
@@ -678,18 +681,65 @@ static bool parse_header(const char *text, struct ids_rule *rule,
         return false;
     }
 
-    if (!parse_addr_list(src_addr, rule->src, &rule->src_count,
-                         &rule->src_any, &rule->src_negated) ||
-        !parse_addr_list(dst_addr, rule->dst, &rule->dst_count,
-                         &rule->dst_any, &rule->dst_negated)) {
-        return false;
-    }
-    if (!parse_port_list(src_port, rule->sport, &rule->sport_count,
-                         &rule->sport_any, &rule->sport_negated) ||
-        !parse_port_list(dst_port, rule->dport, &rule->dport_count,
-                         &rule->dport_any, &rule->dport_negated)) {
-        *reject = "ports";
-        return false;
+    /* Parse into stack scratch first: the rule stores only what it uses, so
+     * a rule with one port costs 6 bytes instead of 96 ranges. */
+    {
+        struct ids_addr src_tmp[IDS_MAX_ADDRS];
+        struct ids_addr dst_tmp[IDS_MAX_ADDRS];
+        struct ids_port_range sport_tmp[IDS_MAX_PORTS];
+        struct ids_port_range dport_tmp[IDS_MAX_PORTS];
+        uint8_t src_count = 0;
+        uint8_t dst_count = 0;
+        uint8_t sport_count = 0;
+        uint8_t dport_count = 0;
+
+        if (!parse_addr_list(src_addr, src_tmp, &src_count, &rule->src_any,
+                             &rule->src_negated) ||
+            !parse_addr_list(dst_addr, dst_tmp, &dst_count, &rule->dst_any,
+                             &rule->dst_negated)) {
+            return false;
+        }
+        if (!parse_port_list(src_port, sport_tmp, &sport_count,
+                             &rule->sport_any, &rule->sport_negated) ||
+            !parse_port_list(dst_port, dport_tmp, &dport_count,
+                             &rule->dport_any, &rule->dport_negated)) {
+            *reject = "ports";
+            return false;
+        }
+        if (src_count > 0) {
+            rule->src = malloc((size_t)src_count * sizeof(*rule->src));
+            if (rule->src == NULL) {
+                return false;
+            }
+            memcpy(rule->src, src_tmp, (size_t)src_count * sizeof(*rule->src));
+            rule->src_count = src_count;
+        }
+        if (dst_count > 0) {
+            rule->dst = malloc((size_t)dst_count * sizeof(*rule->dst));
+            if (rule->dst == NULL) {
+                return false;
+            }
+            memcpy(rule->dst, dst_tmp, (size_t)dst_count * sizeof(*rule->dst));
+            rule->dst_count = dst_count;
+        }
+        if (sport_count > 0) {
+            rule->sport = malloc((size_t)sport_count * sizeof(*rule->sport));
+            if (rule->sport == NULL) {
+                return false;
+            }
+            memcpy(rule->sport, sport_tmp,
+                   (size_t)sport_count * sizeof(*rule->sport));
+            rule->sport_count = sport_count;
+        }
+        if (dport_count > 0) {
+            rule->dport = malloc((size_t)dport_count * sizeof(*rule->dport));
+            if (rule->dport == NULL) {
+                return false;
+            }
+            memcpy(rule->dport, dport_tmp,
+                   (size_t)dport_count * sizeof(*rule->dport));
+            rule->dport_count = dport_count;
+        }
     }
 
     *rest = p;
@@ -2052,6 +2102,14 @@ static void rule_free(struct ids_rule *rule)
     }
     free(rule->content);
     rule->content = NULL;
+    free(rule->src);
+    free(rule->dst);
+    free(rule->sport);
+    free(rule->dport);
+    rule->src = NULL;
+    rule->dst = NULL;
+    rule->sport = NULL;
+    rule->dport = NULL;
     ids_pcre_free(rule->pcre);
     rule->pcre = NULL;
     memset(rule, 0, sizeof(*rule));

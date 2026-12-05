@@ -344,7 +344,7 @@ static int emit_pending(struct ids_http_stream *st, ids_http_msg_fn fn,
 {
     struct ids_http_msg msg = st->pending;
 
-    if (st->body_len > 0) {
+    if (st->body_len > 0 && st->body != NULL) {
         msg.body = st->body;
         msg.body_len = st->body_len;
         msg.body_truncated = st->body_overflow;
@@ -428,19 +428,24 @@ static bool body_feed(struct ids_http_stream *st, const uint8_t *buf, size_t len
             case IDS_CHUNK_DATA: {
                 size_t take = len - off;
                 size_t room;
+                size_t copy;
 
                 if (take > st->chunk_left) {
                     take = st->chunk_left;
                 }
-                room = IDS_HTTP_BODY_MAX - st->body_len;
-                if (take > room) {
-                    take = room;
-                    st->body_overflow = true;
-                } else if (st->chunk_left > take) {
+                room = (st->body_cap > st->body_len)
+                           ? st->body_cap - st->body_len
+                           : 0;
+                copy = (take > room) ? room : take;
+                if (copy < take) {
+                    /* Body buffer full: keep parsing, drop the rest */
                     st->body_overflow = true;
                 }
-                memcpy(st->body + st->body_len, buf + off, take);
-                st->body_len += (uint32_t)take;
+                if (copy > 0) {
+                    memcpy(st->body + st->body_len, buf + off, copy);
+                    st->body_len += (uint32_t)copy;
+                }
+                /* Progress first: a full buffer must never stall the parser */
                 off += take;
                 st->chunk_left -= (uint32_t)take;
                 if (st->chunk_left == 0) {
@@ -481,21 +486,25 @@ static bool body_feed(struct ids_http_stream *st, const uint8_t *buf, size_t len
         /* Content-Length framing */
         {
             size_t take = len - off;
+            size_t room;
+            size_t copy;
 
             if (take > st->body_left) {
                 take = st->body_left;
             }
-            if (st->body_len + take <= IDS_HTTP_BODY_MAX) {
-                memcpy(st->body + st->body_len, buf + off, take);
-                st->body_len += (uint32_t)take;
-            } else {
-                size_t room = IDS_HTTP_BODY_MAX - st->body_len;
-                size_t copy = (take > room) ? room : take;
-
-                memcpy(st->body + st->body_len, buf + off, copy);
-                st->body_len += (uint32_t)copy;
+            room = (st->body_cap > st->body_len)
+                       ? st->body_cap - st->body_len
+                       : 0;
+            copy = (take > room) ? room : take;
+            if (copy < take) {
+                /* Body buffer full: keep parsing, drop the rest */
                 st->body_overflow = true;
             }
+            if (copy > 0) {
+                memcpy(st->body + st->body_len, buf + off, copy);
+                st->body_len += (uint32_t)copy;
+            }
+            /* Progress first: a full buffer must never stall the parser */
             off += take;
             st->body_left -= (uint32_t)take;
             if (st->body_left == 0) {
@@ -701,6 +710,40 @@ static void http_provider_reset(void *slot)
     }
 }
 
+/**
+ * Body buffers are the one large optional part of the HTTP state: a ruleset
+ * that only looks at headers should not pay 4 KiB per slot for them.
+ */
+static uint32_t http_body_mask(void)
+{
+    return (1u << IDS_BUF_HTTP_REQUEST_BODY) |
+           (1u << IDS_BUF_HTTP_RESPONSE_BODY) | (1u << IDS_BUF_FILE_DATA);
+}
+
+static size_t http_slot_size_for(uint32_t used_mask)
+{
+    size_t size = sizeof(struct ids_http_stream);
+
+    if ((used_mask & http_body_mask()) != 0) {
+        size += IDS_HTTP_BODY_MAX;
+    }
+    return size;
+}
+
+static void http_slot_init(void *slot, size_t total_size)
+{
+    struct ids_http_stream *st = slot;
+
+    memset(st, 0, sizeof(*st));
+    if (total_size > sizeof(*st)) {
+        st->body = (uint8_t *)st + sizeof(*st);
+        st->body_cap = (uint32_t)(total_size - sizeof(*st));
+    } else {
+        st->body = NULL;
+        st->body_cap = 0;
+    }
+}
+
 const struct ids_app_provider ids_http_provider = {
     .name = "http",
     .proto = IDS_RULE_APP_HTTP,
@@ -721,6 +764,8 @@ const struct ids_app_provider ids_http_provider = {
                  (1u << IDS_BUF_HTTP_REQUEST_LINE) |
                  (1u << IDS_BUF_HTTP_HEADER_NAMES),
     .slot_size = sizeof(struct ids_http_stream),
+    .slot_size_for = http_slot_size_for,
+    .slot_init = http_slot_init,
     .feed = http_provider_feed,
     .reset = http_provider_reset,
 };
