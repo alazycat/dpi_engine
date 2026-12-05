@@ -306,8 +306,34 @@ static void flow_entry_inspect_ids(struct dpi_flow_entry *entry,
         if (name != NULL) {
             dpi_strlcpy(app_name, name, sizeof(app_name));
         }
-        if (entry->protocol_id == NDPI_PROTOCOL_HTTP) {
+        switch (entry->protocol_id) {
+        case NDPI_PROTOCOL_HTTP:
             app_proto = IDS_APP_HTTP;
+            break;
+        case NDPI_PROTOCOL_TLS:
+            app_proto = IDS_APP_TLS;
+            break;
+        case NDPI_PROTOCOL_DNS:
+            app_proto = IDS_APP_DNS;
+            break;
+        case NDPI_PROTOCOL_MAIL_SMTP:
+        case NDPI_PROTOCOL_MAIL_SMTPS:
+            app_proto = IDS_APP_SMTP;
+            break;
+        case NDPI_PROTOCOL_FTP_CONTROL:
+            app_proto = IDS_APP_FTP;
+            break;
+        case NDPI_PROTOCOL_SSH:
+            app_proto = IDS_APP_SSH;
+            break;
+        case NDPI_PROTOCOL_SMBV23:
+            app_proto = IDS_APP_SMB;
+            break;
+        case NDPI_PROTOCOL_DCERPC:
+            app_proto = IDS_APP_DCERPC;
+            break;
+        default:
+            break;
         }
     }
     /* The rule header is evaluated in the packet's own orientation, while

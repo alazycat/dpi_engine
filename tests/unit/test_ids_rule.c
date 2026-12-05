@@ -213,7 +213,7 @@ static void test_reject_reasons(void **state)
     static const char *const rules[] = {
         "alert tcp $HOME_NET any -> $EXTERNAL_NET any (msg:\"v\"; "
         "content:\"a\"; sid:1;)",
-        "alert dns any any -> any any (msg:\"h\"; content:\"a\"; sid:2;)",
+        "alert ntp any any -> any any (msg:\"h\"; content:\"a\"; sid:2;)",
         "alert tcp any any -> any any (msg:\"p\"; pcre:\"/a/\"; sid:3;)",
         "alert tcp any any -> any any (msg:\"nodid\"; content:\"a\";)",
         "not a rule at all",
@@ -710,6 +710,7 @@ static void test_sticky_buffers(void **state)
     pkt.payload = hdr;
     pkt.len = sizeof(hdr) - 1;
     pkt.buffers = NULL;
+    pkt.app_proto = IDS_RULE_APP_HTTP;
     assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 1);
     assert_int_equal(hits[0].sid, 165);
 
@@ -824,6 +825,7 @@ static void test_dotted_buffers_and_urilen(void **state)
     pkt.payload = hdr;
     pkt.len = sizeof(hdr) - 1;
     pkt.buffers = &bufs;
+    pkt.app_proto = IDS_RULE_APP_HTTP;
     /* Every rule except the too-small urilen fires */
     assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 7);
     {
@@ -895,6 +897,7 @@ static void test_bsize_and_extra_buffers(void **state)
     pkt.payload = line;
     pkt.len = sizeof(line) - 1;
     pkt.buffers = &bufs;
+    pkt.app_proto = IDS_RULE_APP_HTTP;
     assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 4);
     {
         int i;
@@ -903,6 +906,64 @@ static void test_bsize_and_extra_buffers(void **state)
             assert_true(hits[i].sid != 181);    /* bsize:<5 must not fire */
         }
     }
+
+    ids_ruleset_free(rs);
+}
+
+/* DNS rules: dns.query buffer, dotprefix (label boundary) and the
+ * app-protocol constraint (an `alert dns` rule must not fire on HTTP). */
+static void test_dns_query_and_dotprefix(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_packet pkt;
+    struct ids_buffers bufs;
+    struct ids_match_hit hits[IDS_MAX_ALERTS];
+    static const uint8_t qname[] = "not-evil.example.com";
+    static const uint8_t qname2[] = "sub.evil.example.com";
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs, "alert dns any any -> any any "
+                                         "(msg:\"q\"; dns.query; "
+                                         "content:\"example.com\"; sid:190;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert dns any any -> any any "
+                                         "(msg:\"dp\"; dns.query; "
+                                         "content:\"evil.example.com\"; "
+                                         "dotprefix; sid:191;)", &stats),
+                     DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 2);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    memset(&bufs, 0, sizeof(bufs));
+    bufs.dns_query = qname;
+    bufs.dns_query_len = sizeof(qname) - 1;
+
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.payload = qname;
+    pkt.len = sizeof(qname) - 1;
+    pkt.buffers = &bufs;
+    pkt.app_proto = IDS_RULE_APP_DNS;
+    /* The plain content matches inside the name; dotprefix does not, because
+     * "not-evil" is not a label boundary */
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 1);
+    assert_int_equal(hits[0].sid, 190);
+
+    /* A real label boundary fires both */
+    bufs.dns_query = qname2;
+    bufs.dns_query_len = sizeof(qname2) - 1;
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 2);
+
+    /* Same buffers on a flow that is not DNS: no rule may fire */
+    pkt.app_proto = IDS_RULE_APP_HTTP;
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 0);
+
+    /* And a DNS flow without the buffer (raw pass) fires nothing either */
+    pkt.app_proto = IDS_RULE_APP_DNS;
+    pkt.buffers = NULL;
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 0);
 
     ids_ruleset_free(rs);
 }
@@ -1040,6 +1101,7 @@ int main(void)
         cmocka_unit_test(test_sticky_buffers),
         cmocka_unit_test(test_dotted_buffers_and_urilen),
         cmocka_unit_test(test_bsize_and_extra_buffers),
+        cmocka_unit_test(test_dns_query_and_dotprefix),
         cmocka_unit_test(test_real_world_syntax),
         cmocka_unit_test(test_case_sensitivity),
         cmocka_unit_test(test_offset_depth),

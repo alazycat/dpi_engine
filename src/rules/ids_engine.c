@@ -25,6 +25,7 @@
 #include "ids_vars.h"
 #include "ids_stream.h"
 #include "ids_http.h"
+#include "ids_dns.h"
 #include "common/log.h"
 #include "common/utils.h"
 #include "dpi_errno.h"
@@ -328,6 +329,7 @@ static int run_match_buffers(const struct match_job *job, const uint8_t *payload
     pkt.direction_known = true;
     pkt.to_server = job->to_server;
     pkt.buffers = buffers;
+    pkt.app_proto = (uint8_t)job->app_proto;
 
     matched = ids_ruleset_match(g_rules, &pkt, hits, IDS_MAX_ALERTS);
     if (matched <= 0) {
@@ -400,6 +402,25 @@ static int match_http_message(struct match_job *job,
 
     /* A pass over the message: only rules whose buffer is offered run, so
      * this cannot re-report the raw-stream rules. */
+    return run_match_buffers(job, NULL, 0, 0, &buffers);
+}
+
+/** Match one DNS question's buffers; returns alerts */
+static int match_dns_message(struct match_job *job, const uint8_t *buf,
+                             size_t len)
+{
+    struct ids_dns_msg msg;
+    struct ids_buffers buffers;
+    uint8_t name[IDS_DNS_NAME_MAX];
+
+    if (ids_dns_parse(buf, len, &msg, name, sizeof(name)) != DPI_SUCCESS) {
+        return 0;
+    }
+    g_stats.dns_messages++;
+
+    memset(&buffers, 0, sizeof(buffers));
+    buffers.dns_query = msg.query;
+    buffers.dns_query_len = msg.query_len;
     return run_match_buffers(job, NULL, 0, 0, &buffers);
 }
 
@@ -503,6 +524,12 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
     job.http_slot = UINT32_MAX;
 
     g_stats.payloads_inspected++;
+
+    if (app_proto == IDS_APP_DNS) {
+        /* One DNS message per datagram: nothing to reassemble. TCP DNS
+         * (length-prefixed messages on the stream) is not handled here. */
+        return match_dns_message(&job, payload, len);
+    }
 
     if (g_stream != NULL && ip_proto == 6 && has_seq && key != NULL) {
         /* TCP: match across segment boundaries via the reassembly table.

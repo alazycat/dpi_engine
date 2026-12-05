@@ -50,9 +50,23 @@ extern "C" {
 #define IDS_MSG_LEN             96
 #define IDS_MAX_ALERTS          16      /**< Matches reported per packet */
 
-/* App-layer protocol a rule was written for (0 = any L4 payload) */
+/**
+ * App-layer protocol a rule was written for.
+ *
+ * A rule with anything but IDS_RULE_APP_ANY is only evaluated when the flow
+ * was detected as that protocol (pkt->app_proto), which is what makes
+ * `alert tls ...` mean "on TLS traffic" instead of "on any TCP stream".
+ * Values are shared with the engine's enum ids_app_proto.
+ */
 #define IDS_RULE_APP_ANY        0
 #define IDS_RULE_APP_HTTP       1
+#define IDS_RULE_APP_TLS        2
+#define IDS_RULE_APP_DNS        3
+#define IDS_RULE_APP_SMTP       4
+#define IDS_RULE_APP_FTP        5
+#define IDS_RULE_APP_SMB        6
+#define IDS_RULE_APP_SSH        7
+#define IDS_RULE_APP_DCERPC     8
 
 /* Rule severity (Snort classtype priority order) */
 #define IDS_SEV_HIGH            1
@@ -84,6 +98,7 @@ enum ids_buffer {
     IDS_BUF_HTTP_CONTENT_TYPE, /**< Content-Type value */
     IDS_BUF_HTTP_REQUEST_LINE, /**< Start line without CRLF */
     IDS_BUF_HTTP_HEADER_NAMES, /**< Header names, each followed by CRLF */
+    IDS_BUF_DNS_QUERY,      /**< DNS QNAME, dots as separators (dns.query) */
     IDS_BUF_COUNT,
 };
 
@@ -95,6 +110,7 @@ struct ids_content {
     bool nocase;
     bool startswith;
     bool endswith;
+    bool dotprefix;         /**< Match only at a label boundary (dotprefix) */
     int32_t offset;         /**< -1 = unset (absolute window start) */
     int32_t depth;          /**< -1 = unset (window length from offset) */
     int32_t distance;       /**< -1 = unset (relative to the last match) */
@@ -280,6 +296,8 @@ struct ids_buffers {
     size_t http_request_line_len;
     const uint8_t *http_header_names;
     size_t http_header_names_len;
+    const uint8_t *dns_query;
+    size_t dns_query_len;
 };
 
 /** Packet/flow facts a rule is evaluated against */
@@ -302,6 +320,8 @@ struct ids_packet {
     bool direction_known;       /**< false: flow rules are not evaluated */
     /** Buffers available for this pass; NULL = raw payload only */
     const struct ids_buffers *buffers;
+    /** Detected app-layer protocol (IDS_RULE_APP_*), 0 = unknown */
+    uint8_t app_proto;
 };
 
 /**

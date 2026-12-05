@@ -83,6 +83,8 @@ struct ids_rule {
     uint32_t urilen_max;
     /* sticky buffer selected by http_* options (applies to contents) */
     uint8_t sticky;
+    /* dotprefix written before its content (applies to the next one) */
+    bool pending_dotprefix;
     /* contents */
     uint8_t content_count;
     uint8_t anchor;                 /**< index of the anchored content */
@@ -407,6 +409,53 @@ static bool expand_token(const struct ids_vars *vars, const char *token,
     return true;
 }
 
+/** App-layer protocol name -> IDS_RULE_APP_* (0 = not an app keyword) */
+static uint8_t app_proto_of(const char *name)
+{
+    static const struct {
+        const char *name;
+        uint8_t id;
+    } table[] = {
+        { "http", IDS_RULE_APP_HTTP },
+        { "http1", IDS_RULE_APP_HTTP },
+        { "tls", IDS_RULE_APP_TLS },
+        { "ssl", IDS_RULE_APP_TLS },
+        { "dns", IDS_RULE_APP_DNS },
+        { "smtp", IDS_RULE_APP_SMTP },
+        { "ftp", IDS_RULE_APP_FTP },
+        { "smb", IDS_RULE_APP_SMB },
+        { "ssh", IDS_RULE_APP_SSH },
+        { "dcerpc", IDS_RULE_APP_DCERPC },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        if (strcmp(name, table[i].name) == 0) {
+            return table[i].id;
+        }
+    }
+    return IDS_RULE_APP_ANY;
+}
+
+/** L4 protocol an app-layer rule implies (0 = any) */
+static uint8_t app_l4_proto(uint8_t app)
+{
+    switch (app) {
+    case IDS_RULE_APP_DNS:
+        return 17;              /* UDP DNS; DNS/TCP is handled by the stream */
+    case IDS_RULE_APP_HTTP:
+    case IDS_RULE_APP_TLS:
+    case IDS_RULE_APP_SMTP:
+    case IDS_RULE_APP_FTP:
+    case IDS_RULE_APP_SMB:
+    case IDS_RULE_APP_SSH:
+    case IDS_RULE_APP_DCERPC:
+        return 6;
+    default:
+        return 0;
+    }
+}
+
 /** Parse the rule header into @p rule; @p rest points at the options */
 static bool parse_header(const char *text, struct ids_rule *rule,
                          const char **rest, const char **reject,
@@ -495,8 +544,13 @@ static bool parse_header(const char *text, struct ids_rule *rule,
          * full app-layer engine. */
         rule->app_proto = IDS_RULE_APP_HTTP;
         rule->ip_proto = 6;
+    } else if (app_proto_of(proto) != IDS_RULE_APP_ANY) {
+        /* Supported app-layer protocol: the rule is constrained to flows
+         * detected as that protocol (see rule_matches). */
+        rule->app_proto = app_proto_of(proto);
+        rule->ip_proto = app_l4_proto(rule->app_proto);
     } else if (is_app_proto(proto)) {
-        /* "app-proto" keeps the report short (proto:http, proto:tls, ...) */
+        /* Not supported yet: name it so the coverage report is honest */
         *reject = "app-proto";
         return false;
     } else {
@@ -901,10 +955,25 @@ static int apply_option(struct ids_rule *rule, const char *key,
         c->distance = -1;
         c->within = -1;
         c->buffer = rule->sticky;
+        c->dotprefix = rule->pending_dotprefix;
+        rule->pending_dotprefix = false;
         if (!negated && rule->anchor == 0xFF) {
             rule->anchor = rule->content_count;
         }
         rule->content_count++;
+        return 1;
+    }
+    if (strcmp(key, "dotprefix") == 0) {
+        /* Suricata prepends '.' to the buffer; requiring "preceded by a dot
+         * (or starting with one)" is the same thing for our buffers, which
+         * carry no artificial leading dot. ET writes it both before and
+         * after the content, so both positions are accepted. */
+        c = last_content(rule);
+        if (c != NULL) {
+            c->dotprefix = true;
+        } else {
+            rule->pending_dotprefix = true;
+        }
         return 1;
     }
     if (strcmp(key, "nocase") == 0 || strcmp(key, "startswith") == 0 ||
@@ -981,6 +1050,10 @@ static int apply_option(struct ids_rule *rule, const char *key,
     }
     if (strcmp(key, "http_cookie") == 0 || strcmp(key, "http.cookie") == 0) {
         rule->sticky = IDS_BUF_HTTP_COOKIE;
+        return 1;
+    }
+    if (strcmp(key, "dns_query") == 0 || strcmp(key, "dns.query") == 0) {
+        rule->sticky = IDS_BUF_DNS_QUERY;
         return 1;
     }
     if (strcmp(key, "http_content_type") == 0 ||
@@ -1683,7 +1756,12 @@ static const uint8_t *buffer_bytes(const struct ids_packet *pkt, uint8_t which,
         return NULL;
     }
     if (b == NULL) {
-        /* Packet pass: only the raw payload exists */
+        /* Packet pass: only the raw payload exists - an app buffer must not
+         * silently fall back to it, that would match the wrong bytes. */
+        if (which != IDS_BUF_RAW) {
+            *len = 0;
+            return NULL;
+        }
         *len = pkt->len;
         return pkt->payload;
     }
@@ -1723,6 +1801,9 @@ static const uint8_t *buffer_bytes(const struct ids_packet *pkt, uint8_t which,
     case IDS_BUF_HTTP_HEADER_NAMES:
         *len = b->http_header_names_len;
         return b->http_header_names;
+    case IDS_BUF_DNS_QUERY:
+        *len = b->dns_query_len;
+        return b->dns_query;
     default:
         *len = 0;
         return NULL;
@@ -1760,9 +1841,18 @@ static long find_in_buf(const uint8_t *buf, size_t len,
         return -1;
     }
     for (i = start; i + c->len <= end; i++) {
-        if (bytes_equal(buf + i, c->bytes, c->len, c->nocase)) {
-            return (long)i;
+        if (!bytes_equal(buf + i, c->bytes, c->len, c->nocase)) {
+            continue;
         }
+        if (c->dotprefix) {
+            /* Label boundary: "evil.com" must not match inside
+             * "notevil.com", only after a dot (or at the buffer start when
+             * the pattern itself starts with the dot). */
+            if (i > 0 && buf[i - 1] != '.') {
+                continue;
+            }
+        }
+        return (long)i;
     }
     return -1;
 }
@@ -1777,8 +1867,9 @@ static bool rule_matches(const struct ids_rule *rule,
     size_t prev_end;
     uint8_t idx;
 
-    if (rule->app_proto != IDS_RULE_APP_ANY && pkt->buffers == NULL) {
-        return false;               /* needs the app-layer buffer pass */
+    if (rule->app_proto != IDS_RULE_APP_ANY &&
+        pkt->app_proto != rule->app_proto) {
+        return false;               /* flow was not detected as that app */
     }
     if (rule->has_bsize) {
         size_t bsize;
@@ -1872,6 +1963,13 @@ static bool rule_matches(const struct ids_rule *rule,
             }
             if (c->endswith && anchor_abs != base + buf_len) {
                 return false;
+            }
+            if (c->dotprefix) {
+                size_t rel = match_abs - base;
+
+                if (rel > 0 && buf[rel - 1] != '.') {
+                    return false;
+                }
             }
         }
     }

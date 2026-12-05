@@ -42,6 +42,7 @@ simple_test_sources = [
   'unit/test_ids_vars.c',
   'unit/test_ids_stream.c',
   'unit/test_ids_http.c',
+  'unit/test_ids_dns.c',
   'unit/test_ids_engine.c',
 ]
 

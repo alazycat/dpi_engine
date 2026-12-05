@@ -351,11 +351,16 @@ sticky buffer，content 继承它。**每种缓冲一组自动机**（大小写�
 | `http_request_line` / `http.request_line` | 起始行（不含 CRLF） |
 | `http_header_names` / `http.header_names` | 头部名列表（每项后跟 CRLF，不含冒号与值） |
 
+| `dns_query` / `dns.query` | DNS 问题名（解码后，点分隔） |
+
 另外两个"作用于当前缓冲"的检查项：`urilen`（URI 长度）与 `bsize`（锚所在
 缓冲的长度），操作符与 `dsize` 相同（`N`/`>N`/`<N`/`N<>M`）。
 
-`alert http ...` 在规则头里被接受，并标记 `IDS_RULE_APP_HTTP`：这类规则**只在
-应用层 pass 里评估**（`pkt->buffers != NULL`），永远不会去扫裸字节。
+规则头里的应用层协议（`http` / `tls` / `dns` / `smtp` / `ftp` / `smb` / `ssh` /
+`dcerpc`）被接受并记为 `IDS_RULE_APP_*`：这类规则**只在流被识别为该协议时**
+评估（`pkt.app_proto`），因此 `alert tls (...content:"x")` 表示"在 TLS 流上
+匹配这些字节"，而不是"在任意 TCP 流上"。规则若选了本 pass 没有提供的缓冲，
+则整条不评估（不会退回裸字节）。
 仍未支持、继续整条跳过的：`http_client_body`/`http_server_body`/`file_data`/
 `http_cookie`/`pcre`/`tls_*` 等（§2.2 的表）。
 
@@ -383,8 +388,9 @@ sticky buffer，content 继承它。**每种缓冲一组自动机**（大小写�
 
 | 组 | 覆盖 |
 |---|---|
+| `test_ids_dns`（3 例） | 问题名解码（多点/单标签）、QDCOUNT=0、问题内压缩指针、标签越界、缺 QTYPE/QCLASS、名字缓冲过小 |
 | `test_ids_http`（6 例） | 请求/响应字段（含 Content-Type / 起始行 / 头部名列表）、逐字节分片、消息体跳过（体内含 CRLFCRLF 不会误判）、超长头部丢弃后可恢复、参数守卫 |
-| `test_ids_rule`（24 → 25 例） | `test_sticky_buffers`：raw pass 只命中 raw 规则、message pass 只命中 5 条缓冲规则；`alert http` 只在应用层 pass 评估 |
+| `test_ids_rule`（25 → 26 例） | `test_sticky_buffers`：raw pass 只命中 raw 规则、message pass 只命中 5 条缓冲规则；`alert http` 只在应用层 pass 评估 |
 | `test_ids_engine`（4 → 5 例） | `http_uri` 跨两段拼齐后命中 sid 2000、`http_host` 命中 sid 2001，`http_messages >= 1` |
 | `test_ids_stream`（7 例） | 回调新增 `new_len`，测试断言"调用方必须能区分新增字节与 overlap" |
 
@@ -440,6 +446,51 @@ P2 闭环（§11）落地后重测，并顺带修了报告本身的可用性（�
 
 数字说明一件事：**继续做协议事务（TLS/DNS）比补零头的收益大一个数量级**，
 而 P3a 是几乎白送的 3.4k。
+
+## 13. P2b：应用层协议头 + DNS query（实测 51.3%）
+
+先量了 ET Open 里应用层规则到底用什么：`alert dns` 14,027 条、`alert tls`
+9,891 条，而 `dns.query` 出现 18,461 次、`tls_sni` 只有 57 次 —— 也就是说
+**TLS 规则绝大多数是裸 content**（不需要缓冲），**DNS 才是缓冲大户**。
+据此先做"接受应用层协议头 + DNS query 缓冲"，再顺手补 `dotprefix`。
+
+| 内容 | 说明 |
+|------|------|
+| 应用层协议头 | `http`/`tls`/`dns`/`smtp`/`ftp`/`smb`/`ssh`/`dcerpc` 被接受，映射到 `IDS_RULE_APP_*`；`dpi_flow` 把 nDPI 协议 id 映射成引擎的 `ids_app_proto`（`TLS/DNS/MAIL_SMTP/FTP_CONTROL/SMBV23/SSH/DCERPC`），规则头约束按协议匹配 |
+| `dns.query` 缓冲 | 新模块 `src/rules/ids_dns.{c,h}`：解析 DNS 头部 + 第一个问题的标签解码成点分隔名（问题里的压缩指针视为非法，不去跟随——那正是放大/环的经典 bug）；UDP 每个报文就是一整条消息，无需重组；TCP DNS（长度前缀）不在本轮范围 |
+| `dotprefix` | ET 写成 `tls.sni; dotprefix; content:".packet.com"`，即修饰符**可以出现在 content 之前**。实现为"匹配必须落在标签边界"（前一字节是 `.` 或缓冲起点），并且锚与后续 content 都检查 |
+| 严格缓冲隔离 | 包 pass（无 `buffers`）时应用层缓冲一律不可用；此前会静默退回裸 payload，导致应用层规则误匹配 |
+
+**实测（ET Open，51,841 条）**：
+
+| | P1 | P2 | P3a | **P2b（本轮）** |
+|---|---:|---:|---:|---:|
+| 可用规则 | 2,254 | 2,559 | 12,822 | **26,618（51.3%）** |
+
+本轮 +13,796（24.7% → 51.3%）。
+
+剩余分布：
+
+| 拦截原因 | 条数 |
+|---|---:|
+| **tls.sni** | **8,417** |
+| pcre | 4,926 |
+| http.request_body | 3,541 |
+| file_data / file.data | 2,433 |
+| syntax | 1,139 |
+| threshold | 810 |
+| tls.cert_subject | 751 |
+| http.response_body | 510 |
+| tls.certs | 441 |
+
+### 13.1 下一步
+
+1. **`tls.sni`（8,417）**：一个 ClientHello 解析器（SNI 扩展）即可，且证书链
+   （`parser/tls_cert.c`）与 JA3（`metadata/meta_tls.c`）都已就绪，可顺带把
+   `tls.cert_subject`/`cert_issuer`/`ja3.hash` 一起补上（约 +1.2k）。
+2. `pcre`（4,926）：应用层规则通了之后它一直是第二大项，需要 PCRE2/Hyperscan。
+3. 消息体（4k）：request/response body、`file_data`，需要 chunked 解码。
+4. `syntax` 1,139：抓样例定位（下一轮第一件事）。
 
 ## 8. 后续
 

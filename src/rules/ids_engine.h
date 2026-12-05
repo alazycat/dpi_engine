@@ -28,15 +28,27 @@
 #include "dpi_errno.h"
 #include "dpi_flow_types.h"
 #include "common/output_sink.h"
+#include "ids_rule.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/** App-layer protocol hint: which buffers the engine can build */
+/**
+ * App-layer protocol hint: which buffers the engine can build and which
+ * rules are allowed to run. Values match IDS_RULE_APP_* so dpi_flow can map
+ * an nDPI protocol id straight onto it.
+ */
 enum ids_app_proto {
-    IDS_APP_UNKNOWN = 0,
-    IDS_APP_HTTP,       /**< Build http_uri/http_host/http_user_agent/... */
+    IDS_APP_UNKNOWN = IDS_RULE_APP_ANY,
+    IDS_APP_HTTP = IDS_RULE_APP_HTTP,   /**< http_* buffers */
+    IDS_APP_TLS = IDS_RULE_APP_TLS,
+    IDS_APP_DNS = IDS_RULE_APP_DNS,     /**< dns.query buffer (UDP) */
+    IDS_APP_SMTP = IDS_RULE_APP_SMTP,
+    IDS_APP_FTP = IDS_RULE_APP_FTP,
+    IDS_APP_SMB = IDS_RULE_APP_SMB,
+    IDS_APP_SSH = IDS_RULE_APP_SSH,
+    IDS_APP_DCERPC = IDS_RULE_APP_DCERPC,
 };
 
 /** Maximum distinct (flow, rule) alerts remembered for dedup */
@@ -73,6 +85,7 @@ struct ids_engine_stats {
     uint64_t stream_no_slot;        /**< Packet matched without a stream slot */
     uint64_t http_messages;         /**< HTTP messages parsed into buffers */
     uint64_t http_truncated;        /**< Header blocks dropped (too long) */
+    uint64_t dns_messages;          /**< DNS questions parsed into buffers */
     uint64_t alerts;
     uint64_t alerts_suppressed;     /**< Same rule already alerted this flow */
     uint32_t rules_loaded;
