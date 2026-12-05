@@ -1,0 +1,97 @@
+/* SPDX-License-Identifier: LGPL-3.0
+ * Copyright (C) 2026 DPI Engine Authors
+ *
+ * ids_http.h - Incremental HTTP Message Parser for Sticky Buffers
+ *
+ * Design: docs/IDS_RULES.md §11
+ *
+ * The rule engine matches `http_uri; content:"..."` style rules against a
+ * *named buffer* of an HTTP message, not against raw stream bytes. This
+ * turns the reassembled byte stream of one direction into messages:
+ *
+ *   - accumulate until the header block ends ("\r\n\r\n"), bounded by
+ *     IDS_HTTP_HEADER_MAX;
+ *   - parse the start line (request: METHOD SP URI SP VERSION, response:
+ *     VERSION SP STATUS SP REASON) and the header fields the rule engine
+ *     exposes (Host, User-Agent);
+ *   - hand the caller pointers into a private copy of the header block and
+ *     then skip the message body (Content-Length / chunked are not needed:
+ *     body buffers are not offered to rules).
+ *
+ * Deliberately a header-only parser: request-body, multipart and transfer
+ * decoding belong to the file-transfer path, and duplicating them here
+ * would buy nothing for the rule set this engine supports.
+ */
+
+#ifndef IDS_HTTP_H
+#define IDS_HTTP_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dpi_errno.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define IDS_HTTP_HEADER_MAX     (8 * 1024)  /**< Per-message header cap */
+#define IDS_HTTP_URI_MAX        (2 * 1024)
+#define IDS_HTTP_METHOD_MAX     16
+#define IDS_HTTP_VALUE_MAX      512
+
+/** One parsed message, valid only during the callback */
+struct ids_http_msg {
+    bool is_request;
+    char method[IDS_HTTP_METHOD_MAX];
+    const uint8_t *uri;             /**< Request target (NULL for responses) */
+    size_t uri_len;
+    uint16_t status;                /**< Response status (0 for requests) */
+    const uint8_t *host;
+    size_t host_len;
+    const uint8_t *user_agent;
+    size_t user_agent_len;
+    const uint8_t *header;          /**< Whole header block, CRLF separated */
+    size_t header_len;
+};
+
+/** Per-direction parser state (zeroed before the first feed) */
+struct ids_http_stream {
+    uint8_t hdr[IDS_HTTP_HEADER_MAX];
+    uint32_t len;
+    /* Bytes still to skip before the next message can start (body) */
+    uint64_t skip;
+    bool in_message;
+    uint64_t messages;
+    uint64_t truncated;
+};
+
+/**
+ * Callback for one complete message.
+ *
+ * @return ignored (a negative value stops parsing)
+ */
+typedef int (*ids_http_msg_fn)(void *user, const struct ids_http_msg *msg);
+
+/**
+ * @brief Feed contiguous stream bytes of one direction
+ *
+ * @param st Parser state for that direction
+ * @param buf Bytes (contiguous stream data)
+ * @param len Byte count
+ * @param fn Callback invoked once per complete message
+ * @param user Callback context
+ * @return Number of messages handed to the callback
+ */
+int ids_http_feed(struct ids_http_stream *st, const uint8_t *buf, size_t len,
+                  ids_http_msg_fn fn, void *user);
+
+/** @brief Forget the current message (e.g. when the direction restarts) */
+void ids_http_reset(struct ids_http_stream *st);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* IDS_HTTP_H */

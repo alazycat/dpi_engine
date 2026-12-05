@@ -33,10 +33,12 @@ struct captured {
 };
 
 static int on_emit(void *user, bool from_client, const uint8_t *buf,
-                   size_t len, size_t stream_offset)
+                   size_t len, size_t stream_offset, size_t new_len)
 {
     struct captured *c = user;
 
+    /* The caller must be able to tell the new bytes from the overlap */
+    assert_true(new_len <= len);
     if (from_client) {
         c->client_runs++;
     } else {
@@ -91,7 +93,7 @@ static void test_in_order_and_overlap(void **state)
 
     /* First segment: no overlap available yet */
     assert_int_equal(ids_stream_feed(t, &key, true, 1000, s1, sizeof(s1) - 1,
-                                     on_emit, &cap), (int)(sizeof(s1) - 1));
+                                     on_emit, &cap, NULL), (int)(sizeof(s1) - 1));
     assert_int_equal(cap.runs, 1);
     assert_int_equal(cap.offset_of_first, 0);
 
@@ -100,7 +102,7 @@ static void test_in_order_and_overlap(void **state)
     cap.len = 0;
     cap.runs = 0;
     assert_int_equal(ids_stream_feed(t, &key, true, 1000 + sizeof(s1) - 1, s2,
-                                     sizeof(s2) - 1, on_emit, &cap),
+                                     sizeof(s2) - 1, on_emit, &cap, NULL),
                      (int)(sizeof(s2) - 1));
     assert_int_equal(cap.runs, 1);
     /* 8 bytes of overlap + the new bytes */
@@ -126,21 +128,18 @@ static void test_retransmit_and_overlap(void **state)
     (void)state;
 
     memset(&cap, 0, sizeof(cap));
-    assert_int_equal(ids_stream_feed(t, &key, true, 100, s1, 10, on_emit,
-                                     &cap), 10);
+    assert_int_equal(ids_stream_feed(t, &key, true, 100, s1, 10, on_emit, &cap, NULL), 10);
 
     /* A pure retransmission emits nothing */
     cap.len = 0;
     cap.runs = 0;
-    assert_int_equal(ids_stream_feed(t, &key, true, 100, dup, 10, on_emit,
-                                     &cap), 0);
+    assert_int_equal(ids_stream_feed(t, &key, true, 100, dup, 10, on_emit, &cap, NULL), 0);
     assert_int_equal(cap.runs, 0);
 
     /* Overlapping data: only the new tail is offered */
     cap.len = 0;
     cap.runs = 0;
-    assert_int_equal(ids_stream_feed(t, &key, true, 108, part, 6, on_emit,
-                                     &cap), 4);
+    assert_int_equal(ids_stream_feed(t, &key, true, 108, part, 6, on_emit, &cap, NULL), 4);
     assert_int_equal(cap.data[cap.len - 4], 'K');
 
     ids_stream_get_stats(t, &st);
@@ -162,14 +161,14 @@ static void test_gap_hold_then_skip(void **state)
     (void)state;
 
     memset(&cap, 0, sizeof(cap));
-    assert_int_equal(ids_stream_feed(t, &key, true, 0, a, 4, on_emit, &cap), 4);
+    assert_int_equal(ids_stream_feed(t, &key, true, 0, a, 4, on_emit, &cap, NULL), 4);
 
     /* Gap (B is missing): the segment is held, nothing is emitted */
-    assert_int_equal(ids_stream_feed(t, &key, true, 8, c, 4, on_emit, &cap), 0);
+    assert_int_equal(ids_stream_feed(t, &key, true, 8, c, 4, on_emit, &cap, NULL), 0);
     /* A second gap abandons the missing bytes: the held segment is
      * emitted, then this packet is skipped as still-beyond (DDDD starts at
      * 8 as well, so it is the same offset: treated as duplicate). */
-    assert_int_equal(ids_stream_feed(t, &key, true, 12, d, 4, on_emit, &cap),
+    assert_int_equal(ids_stream_feed(t, &key, true, 12, d, 4, on_emit, &cap, NULL),
                      8);
     /* No bytes are lost on the wire side: the held segment and this one
      * are both delivered (the missing gap is what was skipped) */
@@ -195,10 +194,8 @@ static void test_per_direction_state(void **state)
 
     memset(&cap, 0, sizeof(cap));
     /* Client and server bytes have independent sequence spaces */
-    assert_int_equal(ids_stream_feed(t, &key, true, 5000, req, 7, on_emit,
-                                     &cap), 7);
-    assert_int_equal(ids_stream_feed(t, &key, false, 9000, resp, 8, on_emit,
-                                     &cap), 8);
+    assert_int_equal(ids_stream_feed(t, &key, true, 5000, req, 7, on_emit, &cap, NULL), 7);
+    assert_int_equal(ids_stream_feed(t, &key, false, 9000, resp, 8, on_emit, &cap, NULL), 8);
     /* Each direction has its own window and sequence space */
     assert_int_equal(cap.client_runs, 1);
     assert_int_equal(cap.server_runs, 1);
@@ -222,7 +219,7 @@ static void test_window_rolls(void **state)
     memset(chunk, 'x', sizeof(chunk));
     for (i = 0; i < 8; i++) {
         assert_int_equal(ids_stream_feed(t, &key, true, seq, chunk,
-                                         sizeof(chunk), on_emit, &cap), 256);
+                                         sizeof(chunk), on_emit, &cap, NULL), 256);
         seq += sizeof(chunk);
     }
     ids_stream_get_stats(t, &st);
@@ -251,7 +248,7 @@ static void test_slot_recycling_is_bounded(void **state)
         struct flow_key key = key_of(0x0A000000u + i, 1000);
 
         assert_true(ids_stream_feed(t, &key, true, 0, chunk, sizeof(chunk),
-                                    on_emit, &cap) > 0);
+                                    on_emit, &cap, NULL) > 0);
     }
     ids_stream_get_stats(t, &st);
     assert_true(st.evictions > 0);
@@ -269,16 +266,14 @@ static void test_guards(void **state)
     (void)state;
 
     memset(&cap, 0, sizeof(cap));
-    assert_int_equal(ids_stream_feed(NULL, &key, true, 0, b, 1, on_emit,
-                                     &cap), -DPI_EINVAL);
-    assert_int_equal(ids_stream_feed(t, NULL, true, 0, b, 1, on_emit, &cap),
+    assert_int_equal(ids_stream_feed(NULL, &key, true, 0, b, 1, on_emit, &cap, NULL), -DPI_EINVAL);
+    assert_int_equal(ids_stream_feed(t, NULL, true, 0, b, 1, on_emit, &cap, NULL),
                      -DPI_EINVAL);
-    assert_int_equal(ids_stream_feed(t, &key, true, 0, NULL, 1, on_emit,
-                                     &cap), -DPI_EINVAL);
-    assert_int_equal(ids_stream_feed(t, &key, true, 0, b, 0, on_emit, &cap),
+    assert_int_equal(ids_stream_feed(t, &key, true, 0, NULL, 1, on_emit, &cap, NULL), -DPI_EINVAL);
+    assert_int_equal(ids_stream_feed(t, &key, true, 0, b, 0, on_emit, &cap, NULL),
                      -DPI_EINVAL);
-    assert_int_equal(ids_stream_feed(t, &key, true, 0, b, 1, NULL, &cap),
-                     -DPI_EINVAL);
+    assert_int_equal(ids_stream_feed(t, &key, true, 0, b, 1, NULL, &cap,
+                                     NULL), -DPI_EINVAL);
     ids_stream_get_stats(NULL, NULL);
     ids_stream_get_stats(t, NULL);
     ids_stream_destroy(NULL);

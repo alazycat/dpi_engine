@@ -6,6 +6,7 @@
 rules_sources = files(
   'ids_vars.c',
   'ids_stream.c',
+  'ids_http.c',
   'ids_rule.c',
   'ids_engine.c',
 )

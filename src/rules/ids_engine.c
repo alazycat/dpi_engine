@@ -24,6 +24,7 @@
 #include "ids_rule.h"
 #include "ids_vars.h"
 #include "ids_stream.h"
+#include "ids_http.h"
 #include "common/log.h"
 #include "common/utils.h"
 #include "dpi_errno.h"
@@ -41,6 +42,10 @@ struct ids_dedup_slot {
 static struct ids_ruleset *g_rules;
 static struct ids_vars *g_vars;
 static struct ids_stream_table *g_stream;
+/* HTTP parsers per stream slot and direction (only used when stream
+ * reassembly is on: the buffers must come from contiguous stream bytes) */
+static struct ids_http_stream *g_http;
+static uint32_t g_http_slots;
 static struct output_sink *g_sink;
 static struct ids_engine_stats g_stats;
 static uint32_t g_workers;
@@ -213,6 +218,12 @@ int ids_engine_init(const struct ids_engine_config *cfg)
             LOG_WARN("IDS rules: cannot create the stream table, matching "
                      "packet-by-packet only");
         } else {
+            g_http_slots = ids_stream_slot_count(g_stream);
+            g_http = calloc((size_t)g_http_slots * 2, sizeof(*g_http));
+            if (g_http == NULL) {
+                LOG_WARN("IDS rules: no memory for HTTP buffers, sticky "
+                         "buffers disabled");
+            }
             LOG_INFO("IDS rules: stream reassembly on (%u slots x %u KiB "
                      "per direction ~= %u MiB)",
                      ids_stream_slot_count(g_stream),
@@ -261,6 +272,9 @@ void ids_engine_cleanup(void)
     g_vars = NULL;
     ids_stream_destroy(g_stream);
     g_stream = NULL;
+    free(g_http);
+    g_http = NULL;
+    g_http_slots = 0;
     output_sink_destroy(g_sink);
     g_sink = NULL;
     free(g_dedup);
@@ -286,12 +300,15 @@ struct match_job {
     uint8_t ip_proto;
     bool to_server;
     const char *app_name;
+    enum ids_app_proto app_proto;
+    uint32_t http_slot;     /**< Stream slot the HTTP parsers are keyed by */
     int alerts;             /**< Alerts emitted for this payload */
 };
 
 /** Run the rule set over one buffer and emit at most one alert per rule */
-static int run_match(const struct match_job *job, const uint8_t *payload,
-                     size_t len, size_t stream_offset)
+static int run_match_buffers(const struct match_job *job, const uint8_t *payload,
+                             size_t len, size_t stream_offset,
+                             const struct ids_buffers *buffers)
 {
     struct ids_match_hit hits[IDS_MAX_ALERTS];
     struct ids_packet pkt;
@@ -310,6 +327,7 @@ static int run_match(const struct match_job *job, const uint8_t *payload,
     pkt.dst_ip = job->dst_ip;
     pkt.direction_known = true;
     pkt.to_server = job->to_server;
+    pkt.buffers = buffers;
 
     matched = ids_ruleset_match(g_rules, &pkt, hits, IDS_MAX_ALERTS);
     if (matched <= 0) {
@@ -340,14 +358,84 @@ static int run_match(const struct match_job *job, const uint8_t *payload,
     return emitted;
 }
 
+/** Match one HTTP message's buffers; returns alerts */
+static int run_match(const struct match_job *job, const uint8_t *payload,
+                     size_t len, size_t stream_offset)
+{
+    return run_match_buffers(job, payload, len, stream_offset, NULL);
+}
+
+static int match_http_message(struct match_job *job,
+                              const struct ids_http_msg *msg)
+{
+    struct ids_buffers buffers;
+
+    memset(&buffers, 0, sizeof(buffers));
+    if (msg->is_request) {
+        buffers.http_method = (const uint8_t *)msg->method;
+        buffers.http_method_len = strlen(msg->method);
+        buffers.http_uri = msg->uri;
+        buffers.http_uri_len = msg->uri_len;
+    }
+    buffers.http_host = msg->host;
+    buffers.http_host_len = msg->host_len;
+    buffers.http_ua = msg->user_agent;
+    buffers.http_ua_len = msg->user_agent_len;
+    buffers.http_header = msg->header;
+    buffers.http_header_len = msg->header_len;
+
+    /* A pass over the message: only rules whose buffer is offered run, so
+     * this cannot re-report the raw-stream rules. */
+    return run_match_buffers(job, NULL, 0, 0, &buffers);
+}
+
 /** Stream callback: contiguous stream bytes, with their absolute offset */
 static int stream_emit(void *user, bool from_client, const uint8_t *buf,
-                       size_t len, size_t stream_offset)
+                       size_t len, size_t stream_offset, size_t new_len);
+
+/** HTTP callback used by stream_emit; forwards to the match pass */
+struct http_ctx {
+    struct match_job *job;
+};
+
+static int http_message_cb(void *user, const struct ids_http_msg *msg)
+{
+    struct http_ctx *ctx = user;
+
+    g_stats.http_messages++;
+    ctx->job->alerts += match_http_message(ctx->job, msg);
+    return 0;
+}
+
+static int stream_emit(void *user, bool from_client, const uint8_t *buf,
+                       size_t len, size_t stream_offset, size_t new_len)
 {
     struct match_job *job = user;
     int alerts;
 
     g_stats.stream_emits++;
+
+    /* HTTP sticky buffers come from the same contiguous bytes: parse the
+     * message here (per direction), then match its buffers. */
+    if (job->app_proto == IDS_APP_HTTP && g_http != NULL) {
+        uint32_t slot = job->http_slot;
+
+        if (slot < g_http_slots) {
+            struct ids_http_stream *hs = &g_http[(size_t)slot * 2 +
+                                                 (from_client ? 0 : 1)];
+            struct http_ctx ctx;
+
+            ctx.job = job;
+            /* Only the new tail: the overlap is for the matcher */
+            if (ids_http_feed(hs, buf + (len - new_len), new_len,
+                              http_message_cb, &ctx) < 0) {
+                return 0;
+            }
+            g_stats.http_truncated +=
+                (hs->truncated > 0) ? 1u : 0u;
+            hs->truncated = 0;
+        }
+    }
     if (!from_client) {
         struct match_job reversed = *job;
 
@@ -372,7 +460,8 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
                        bool has_seq, uint32_t src_ip, uint32_t dst_ip,
                        uint16_t src_port, uint16_t dst_port, uint8_t ip_proto,
                        bool to_server, const char *app_name,
-                       const uint8_t *payload, size_t len)
+                       enum ids_app_proto app_proto, const uint8_t *payload,
+                       size_t len)
 {
     struct match_job job;
 
@@ -396,6 +485,8 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
     job.ip_proto = ip_proto;
     job.to_server = to_server;
     job.app_name = app_name;
+    job.app_proto = app_proto;
+    job.http_slot = UINT32_MAX;
 
     g_stats.payloads_inspected++;
 
@@ -404,7 +495,7 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
          * The feed return is the number of stream bytes, the alert count
          * is collected in the job by the callback. */
         (void)ids_stream_feed(g_stream, key, to_server, tcp_seq, payload, len,
-                              stream_emit, &job);
+                              stream_emit, &job, &job.http_slot);
         return job.alerts;
     }
 

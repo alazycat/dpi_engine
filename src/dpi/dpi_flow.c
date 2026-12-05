@@ -293,16 +293,21 @@ static void flow_entry_inspect_ids(struct dpi_flow_entry *entry,
                                     dpi_engine_ctx_t *dpi_ctx)
 {
     char app_name[64];
+    enum ids_app_proto app_proto;
 
     if (!ids_engine_enabled() || payload == NULL || payload_len == 0) {
         return;
     }
     app_name[0] = '\0';
+    app_proto = IDS_APP_UNKNOWN;
     if (dpi_ctx != NULL && entry->protocol_detected) {
         const char *name = dpi_get_protocol_name(dpi_ctx, entry->protocol_id);
 
         if (name != NULL) {
             dpi_strlcpy(app_name, name, sizeof(app_name));
+        }
+        if (entry->protocol_id == NDPI_PROTOCOL_HTTP) {
+            app_proto = IDS_APP_HTTP;
         }
     }
     /* The rule header is evaluated in the packet's own orientation, while
@@ -327,7 +332,7 @@ static void flow_entry_inspect_ids(struct dpi_flow_entry *entry,
         (void)ids_engine_inspect(worker_id, entry->flow_id, key, tcp_seq,
                                  has_seq, src_ip, dst_ip, src_port, dst_port,
                                  key->protocol, is_from_client, app_name,
-                                 payload, payload_len);
+                                 app_proto, payload, payload_len);
     }
 }
 

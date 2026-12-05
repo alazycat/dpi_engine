@@ -74,10 +74,13 @@ struct ids_stream_table;
  * @param len Bytes offered (new bytes + overlap)
  * @param stream_offset Absolute offset of buf[0] within this direction's
  *        stream: rule offsets/depth are evaluated against it
+ * @param new_len How many of the *last* bytes are newly contiguous. A
+ *        stream consumer (e.g. the HTTP parser) must use only that tail:
+ *        feeding it the overlap too would duplicate bytes.
  */
 typedef int (*ids_stream_emit_fn)(void *user, bool from_client,
                                   const uint8_t *buf, size_t len,
-                                  size_t stream_offset);
+                                  size_t stream_offset, size_t new_len);
 
 /** @brief Create the table (release with ids_stream_destroy) */
 struct ids_stream_table *ids_stream_create(const struct ids_stream_config *cfg);
@@ -95,6 +98,9 @@ void ids_stream_destroy(struct ids_stream_table *table);
  * @param len Payload length
  * @param emit Callback for contiguous runs
  * @param user Callback context
+ * @param out_slot Optional: index of the flow's slot in the table (lets a
+ *        caller key its own per-slot state, e.g. HTTP parsers, to the same
+ *        slot), or UINT32_MAX when the flow has no slot
  * @return Number of *new* contiguous stream bytes handed to the callback
  *         (0 when nothing was contiguous yet); the callback sees those
  *         bytes plus a short overlap of already-seen ones. Negative
@@ -102,7 +108,8 @@ void ids_stream_destroy(struct ids_stream_table *table);
  */
 int ids_stream_feed(struct ids_stream_table *table, const struct flow_key *key,
                     bool from_client, uint32_t seq, const uint8_t *payload,
-                    size_t len, ids_stream_emit_fn emit, void *user);
+                    size_t len, ids_stream_emit_fn emit, void *user,
+                    uint32_t *out_slot);
 
 /** @brief Snapshot the counters */
 void ids_stream_get_stats(const struct ids_stream_table *table,

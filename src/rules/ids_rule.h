@@ -50,6 +50,10 @@ extern "C" {
 #define IDS_MSG_LEN             96
 #define IDS_MAX_ALERTS          16      /**< Matches reported per packet */
 
+/* App-layer protocol a rule was written for (0 = any L4 payload) */
+#define IDS_RULE_APP_ANY        0
+#define IDS_RULE_APP_HTTP       1
+
 /* Rule severity (Snort classtype priority order) */
 #define IDS_SEV_HIGH            1
 #define IDS_SEV_MEDIUM          2
@@ -59,6 +63,24 @@ extern "C" {
 /* ============================================================================
  * Rule Representation
  * ============================================================================ */
+
+/**
+ * Which buffer a content is matched against.
+ *
+ * Snort/Suricata select a buffer with a sticky option (http_uri; ...) and
+ * every following content applies to it. Only the buffers the engine can
+ * actually build are listed: bodies (`file_data`, `http_client_body`) stay
+ * unsupported and still skip the rule.
+ */
+enum ids_buffer {
+    IDS_BUF_RAW = 0,        /**< Packet payload / stream bytes */
+    IDS_BUF_HTTP_URI,       /**< Request URI (http_uri) */
+    IDS_BUF_HTTP_HOST,      /**< Host header value (http_host) */
+    IDS_BUF_HTTP_UA,        /**< User-Agent value (http_user_agent) */
+    IDS_BUF_HTTP_METHOD,    /**< Request method (http_method) */
+    IDS_BUF_HTTP_HEADER,    /**< Whole header block (http_header) */
+    IDS_BUF_COUNT,
+};
 
 /** One `content` option with its sticky modifiers */
 struct ids_content {
@@ -72,6 +94,7 @@ struct ids_content {
     int32_t depth;          /**< -1 = unset (window length from offset) */
     int32_t distance;       /**< -1 = unset (relative to the last match) */
     int32_t within;         /**< -1 = unset (window length from distance) */
+    uint8_t buffer;         /**< enum ids_buffer this content applies to */
 };
 
 /** Inclusive port range; lo == 0 && hi == 0xFFFF means "any" */
@@ -221,6 +244,29 @@ uint32_t ids_ruleset_max_anchor_len(const struct ids_ruleset *rs);
  * Matching
  * ============================================================================ */
 
+/**
+ * Buffer set for one match pass.
+ *
+ * A NULL pointer means "this buffer is not available in this pass": rules
+ * anchored on it are skipped, which is how the raw stream pass and the
+ * HTTP transaction pass stay independent (a rule is verified against
+ * exactly the buffer it names).
+ */
+struct ids_buffers {
+    const uint8_t *raw;
+    size_t raw_len;
+    const uint8_t *http_uri;
+    size_t http_uri_len;
+    const uint8_t *http_host;
+    size_t http_host_len;
+    const uint8_t *http_ua;
+    size_t http_ua_len;
+    const uint8_t *http_method;
+    size_t http_method_len;
+    const uint8_t *http_header;
+    size_t http_header_len;
+};
+
 /** Packet/flow facts a rule is evaluated against */
 struct ids_packet {
     const uint8_t *payload;
@@ -239,6 +285,8 @@ struct ids_packet {
     uint32_t dst_ip;
     bool to_server;             /**< Direction, when known */
     bool direction_known;       /**< false: flow rules are not evaluated */
+    /** Buffers available for this pass; NULL = raw payload only */
+    const struct ids_buffers *buffers;
 };
 
 /**
@@ -247,6 +295,11 @@ struct ids_packet {
  * Anchored contents are found by one automaton pass; each candidate is then
  * verified against the whole rule (modifiers, other contents, dsize, flow,
  * ports, addresses). At most @p max matches are reported.
+ *
+ * A rule is only evaluated when the buffer it names is available in
+ * pkt->buffers (raw payload is always available), so one call can cover
+ * "scan the stream for raw rules" and another "scan this HTTP message for
+ * buffer-specific rules" without double-reporting.
  *
  * @return Number of matches (0..max), negative dpi_errno on bad arguments
  */

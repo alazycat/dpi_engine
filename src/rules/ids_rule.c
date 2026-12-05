@@ -45,6 +45,7 @@ struct ids_rule {
     uint32_t rev;
     char msg[IDS_MSG_LEN];
     uint8_t severity;
+    uint8_t app_proto;              /**< IDS_RULE_APP_* */
     uint8_t ip_proto;               /**< 6/17/1, 0 = any */
     uint8_t dir;
     bool has_flow;
@@ -72,6 +73,8 @@ struct ids_rule {
     bool has_dsize;
     uint32_t dsize_min;
     uint32_t dsize_max;
+    /* sticky buffer selected by http_* options (applies to contents) */
+    uint8_t sticky;
     /* contents */
     uint8_t content_count;
     uint8_t anchor;                 /**< index of the anchored content */
@@ -86,12 +89,11 @@ struct ids_ruleset {
     uint8_t *anchor_pool;
     size_t anchor_pool_len;
     size_t anchor_pool_cap;
-    struct scan_ac *ac_cs;          /**< case-sensitive anchors */
-    struct scan_ac *ac_ci;          /**< case-insensitive (nocase) anchors */
-    uint32_t *cs_rule;              /**< automaton index -> rule index */
-    uint32_t cs_count;
-    uint32_t *ci_rule;
-    uint32_t ci_count;
+    /* One automaton pair per buffer: a rule anchored in http_uri cannot be
+     * found by scanning the raw stream, so each buffer gets its own. */
+    struct scan_ac *ac[IDS_BUF_COUNT][2];   /* [buffer][0=cs, 1=nocase] */
+    uint32_t *rule_of[IDS_BUF_COUNT][2];    /* automaton index -> rule */
+    uint32_t ac_count[IDS_BUF_COUNT][2];
     const struct ids_vars *vars;    /**< Borrowed; NULL = no variables */
     bool built;
 };
@@ -478,6 +480,13 @@ static bool parse_header(const char *text, struct ids_rule *rule,
         rule->ip_proto = 1;
     } else if (strcmp(proto, "ip") == 0 || strcmp(proto, "any") == 0) {
         rule->ip_proto = 0;
+    } else if (strcmp(proto, "http") == 0 || strcmp(proto, "http1") == 0) {
+        /* Rules written for HTTP are only evaluated when the HTTP buffers
+         * are available (a message pass), never against raw bytes - that is
+         * what makes `alert http` mean the same as in Suricata without a
+         * full app-layer engine. */
+        rule->app_proto = IDS_RULE_APP_HTTP;
+        rule->ip_proto = 6;
     } else if (is_app_proto(proto)) {
         /* "app-proto" keeps the report short (proto:http, proto:tls, ...) */
         *reject = "app-proto";
@@ -620,10 +629,9 @@ static uint8_t classtype_severity(const char *name)
 static bool option_unsupported(const char *key)
 {
     static const char *const names[] = {
-        "pcre", "uricontent", "http_uri", "http_raw_uri", "http_header",
-        "http_raw_header", "http_client_body", "http_server_body",
-        "http_method", "http_cookie", "http_user_agent", "http_host",
-        "http_stat_code", "http_stat_msg", "file_data", "fileext",
+        "pcre", "uricontent", "http_client_body", "http_server_body",
+        "http_cookie", "http_raw_body", "http_stat_code", "http_stat_msg",
+        "file_data", "fileext",
         "filename", "filemagic", "filesize", "base64", "base64_data",
         "base64_decode", "tls_sni", "tls_cert_subject", "tls_cert_issuer",
         "tls_cert_serial", "tls_cert_fingerprint", "tls_version",
@@ -826,6 +834,7 @@ static int apply_option(struct ids_rule *rule, const char *key,
         c->depth = -1;
         c->distance = -1;
         c->within = -1;
+        c->buffer = rule->sticky;
         if (!negated && rule->anchor == 0xFF) {
             rule->anchor = rule->content_count;
         }
@@ -868,6 +877,27 @@ static int apply_option(struct ids_rule *rule, const char *key,
         } else {
             c->within = (int32_t)v;
         }
+        return 1;
+    }
+    if (strcmp(key, "http_uri") == 0 || strcmp(key, "http_raw_uri") == 0) {
+        rule->sticky = IDS_BUF_HTTP_URI;
+        return 1;
+    }
+    if (strcmp(key, "http_host") == 0) {
+        rule->sticky = IDS_BUF_HTTP_HOST;
+        return 1;
+    }
+    if (strcmp(key, "http_user_agent") == 0) {
+        rule->sticky = IDS_BUF_HTTP_UA;
+        return 1;
+    }
+    if (strcmp(key, "http_method") == 0) {
+        rule->sticky = IDS_BUF_HTTP_METHOD;
+        return 1;
+    }
+    if (strcmp(key, "http_header") == 0 ||
+        strcmp(key, "http_raw_header") == 0) {
+        rule->sticky = IDS_BUF_HTTP_HEADER;
         return 1;
     }
     if (strcmp(key, "dsize") == 0) {
@@ -1067,10 +1097,17 @@ void ids_ruleset_free(struct ids_ruleset *rs)
     }
     free(rs->rules);
     free(rs->anchor_pool);
-    free(rs->cs_rule);
-    free(rs->ci_rule);
-    scan_ac_free(rs->ac_cs);
-    scan_ac_free(rs->ac_ci);
+    {
+        unsigned b;
+        unsigned c;
+
+        for (b = 0; b < IDS_BUF_COUNT; b++) {
+            for (c = 0; c < 2; c++) {
+                free(rs->rule_of[b][c]);
+                scan_ac_free(rs->ac[b][c]);
+            }
+        }
+    }
     free(rs);
 }
 
@@ -1176,11 +1213,11 @@ int ids_ruleset_add(struct ids_ruleset *rs, const char *line,
 
 int ids_ruleset_build(struct ids_ruleset *rs)
 {
-    const char **cs = NULL;
-    const char **ci = NULL;
-    uint32_t cs_count = 0;
-    uint32_t ci_count = 0;
+    const char **pat[IDS_BUF_COUNT][2];
+    uint32_t count[IDS_BUF_COUNT][2];
     uint32_t i;
+    unsigned b;
+    unsigned c;
     int ret = DPI_SUCCESS;
 
     if (rs == NULL || rs->built) {
@@ -1191,84 +1228,82 @@ int ids_ruleset_build(struct ids_ruleset *rs)
         return DPI_SUCCESS;
     }
 
-    cs = calloc(rs->rule_count, sizeof(*cs));
-    ci = calloc(rs->rule_count, sizeof(*ci));
-    rs->cs_rule = calloc(rs->rule_count, sizeof(*rs->cs_rule));
-    rs->ci_rule = calloc(rs->rule_count, sizeof(*rs->ci_rule));
-    if (cs == NULL || ci == NULL || rs->cs_rule == NULL ||
-        rs->ci_rule == NULL) {
-        ret = -DPI_ENOMEM;
-        goto out;
+    memset(pat, 0, sizeof(pat));
+    memset(count, 0, sizeof(count));
+
+    for (b = 0; b < IDS_BUF_COUNT; b++) {
+        for (c = 0; c < 2; c++) {
+            pat[b][c] = calloc(rs->rule_count, sizeof(*pat[b][c]));
+            rs->rule_of[b][c] = calloc(rs->rule_count,
+                                       sizeof(*rs->rule_of[b][c]));
+            if (pat[b][c] == NULL || rs->rule_of[b][c] == NULL) {
+                ret = -DPI_ENOMEM;
+                goto out;
+            }
+        }
     }
 
-    /* Two anchor lists: one automaton per case mode. Rules whose anchor is
-     * negated or has no content at all are evaluated without a prefilter
-     * (they are rare and cheap: header/dsize-only rules). */
+    /* Group the anchors by (buffer, case mode). Rules without a positive
+     * content are evaluated without a prefilter. */
     for (i = 0; i < rs->rule_count; i++) {
         struct ids_rule *rule = &rs->rules[i];
+        const struct ids_content *ac;
+        char *copy;
+        unsigned mode;
 
         if (rule->anchor >= rule->content_count) {
             continue;
         }
-        {
-            const struct ids_content *c = &rule->content[rule->anchor];
-            char *copy = malloc((size_t)c->len + 1);
+        ac = &rule->content[rule->anchor];
+        if (ac->buffer >= IDS_BUF_COUNT) {
+            continue;
+        }
+        mode = ac->nocase ? 1u : 0u;
+        copy = malloc((size_t)ac->len + 1);
+        if (copy == NULL) {
+            ret = -DPI_ENOMEM;
+            goto out;
+        }
+        memcpy(copy, ac->bytes, ac->len);
+        copy[ac->len] = '\0';
+        pat[ac->buffer][mode][count[ac->buffer][mode]] = copy;
+        rs->rule_of[ac->buffer][mode][count[ac->buffer][mode]] = i;
+        count[ac->buffer][mode]++;
+    }
 
-            if (copy == NULL) {
+    for (b = 0; b < IDS_BUF_COUNT; b++) {
+        for (c = 0; c < 2; c++) {
+            rs->ac_count[b][c] = count[b][c];
+            if (count[b][c] == 0) {
+                continue;
+            }
+            rs->ac[b][c] = scan_ac_build_ex(pat[b][c], count[b][c], c == 1);
+            if (rs->ac[b][c] == NULL) {
                 ret = -DPI_ENOMEM;
                 goto out;
             }
-            memcpy(copy, c->bytes, c->len);
-            copy[c->len] = '\0';
-            if (c->nocase) {
-                ci[ci_count] = copy;
-                rs->ci_rule[ci_count++] = i;
-            } else {
-                cs[cs_count] = copy;
-                rs->cs_rule[cs_count++] = i;
-            }
         }
     }
-
-    if (cs_count > 0) {
-        rs->ac_cs = scan_ac_build_ex(cs, cs_count, false);
-        if (rs->ac_cs == NULL) {
-            ret = -DPI_ENOMEM;
-            goto out;
-        }
-    }
-    if (ci_count > 0) {
-        rs->ac_ci = scan_ac_build_ex(ci, ci_count, true);
-        if (rs->ac_ci == NULL) {
-            ret = -DPI_ENOMEM;
-            goto out;
-        }
-    }
-
-    /* The automaton reports the index we passed in, which is the position
-     * in cs_rule/ci_rule (kept for the match pass). */
-    rs->cs_count = cs_count;
-    rs->ci_count = ci_count;
     rs->built = true;
 
 out:
-    if (cs != NULL) {
-        for (i = 0; i < cs_count; i++) {
-            free((char *)cs[i]);
+    for (b = 0; b < IDS_BUF_COUNT; b++) {
+        for (c = 0; c < 2; c++) {
+            if (pat[b][c] != NULL) {
+                for (i = 0; i < count[b][c]; i++) {
+                    free((char *)pat[b][c][i]);
+                }
+            }
+            free(pat[b][c]);
         }
     }
-    if (ci != NULL) {
-        for (i = 0; i < ci_count; i++) {
-            free((char *)ci[i]);
-        }
-    }
-    free(cs);
-    free(ci);
     if (ret != DPI_SUCCESS) {
-        free(rs->cs_rule);
-        free(rs->ci_rule);
-        rs->cs_rule = NULL;
-        rs->ci_rule = NULL;
+        for (b = 0; b < IDS_BUF_COUNT; b++) {
+            for (c = 0; c < 2; c++) {
+                free(rs->rule_of[b][c]);
+                rs->rule_of[b][c] = NULL;
+            }
+        }
     }
     return ret;
 }
@@ -1532,6 +1567,47 @@ static bool header_matches(const struct ids_rule *rule,
     return true;
 }
 
+/** Bytes of one buffer, or NULL when this pass does not carry it */
+static const uint8_t *buffer_bytes(const struct ids_packet *pkt, uint8_t which,
+                                  size_t *len)
+{
+    const struct ids_buffers *b = pkt->buffers;
+
+    if (which >= IDS_BUF_COUNT) {
+        return NULL;
+    }
+    if (b == NULL) {
+        /* Packet pass: only the raw payload exists */
+        *len = pkt->len;
+        return pkt->payload;
+    }
+    if (which == IDS_BUF_RAW) {
+        /* App-layer pass: raw is offered only when explicitly carried */
+        *len = b->raw_len;
+        return b->raw;
+    }
+    switch (which) {
+    case IDS_BUF_HTTP_URI:
+        *len = b->http_uri_len;
+        return b->http_uri;
+    case IDS_BUF_HTTP_HOST:
+        *len = b->http_host_len;
+        return b->http_host;
+    case IDS_BUF_HTTP_UA:
+        *len = b->http_ua_len;
+        return b->http_ua;
+    case IDS_BUF_HTTP_METHOD:
+        *len = b->http_method_len;
+        return b->http_method;
+    case IDS_BUF_HTTP_HEADER:
+        *len = b->http_header_len;
+        return b->http_header;
+    default:
+        *len = 0;
+        return NULL;
+    }
+}
+
 /** Case-independent byte compare honouring the nocase flag */
 static bool bytes_equal(const uint8_t *a, const uint8_t *b, size_t len,
                         bool nocase)
@@ -1554,17 +1630,16 @@ static bool bytes_equal(const uint8_t *a, const uint8_t *b, size_t len,
 }
 
 /** Find @p needle in [buf, buf+len) inside an absolute window */
-static long find_in_window(const struct ids_packet *pkt,
-                           const struct ids_content *c, size_t start,
-                           size_t end)
+static long find_in_buf(const uint8_t *buf, size_t len,
+                        const struct ids_content *c, size_t start, size_t end)
 {
     size_t i;
 
-    if (end > pkt->len || start > end || end - start < c->len) {
+    if (buf == NULL || end > len || start > end || end - start < c->len) {
         return -1;
     }
     for (i = start; i + c->len <= end; i++) {
-        if (bytes_equal(pkt->payload + i, c->bytes, c->len, c->nocase)) {
+        if (bytes_equal(buf + i, c->bytes, c->len, c->nocase)) {
             return (long)i;
         }
     }
@@ -1576,21 +1651,44 @@ static bool rule_matches(const struct ids_rule *rule,
                          const struct ids_packet *pkt, bool reversed,
                          size_t anchor_end)
 {
+    const uint8_t *buf;
+    size_t buf_len;
     size_t prev_end;
     uint8_t idx;
 
+    if (rule->app_proto != IDS_RULE_APP_ANY && pkt->buffers == NULL) {
+        return false;               /* needs the app-layer buffer pass */
+    }
     if (!header_matches(rule, pkt, reversed)) {
         return false;
     }
 
-    /* Negated contents must not appear anywhere in the payload */
+    /* A rule is verified against exactly one buffer: the one its anchor
+     * content names. The caller only offers buffers it could build. */
+    if (rule->anchor < rule->content_count) {
+        buf = buffer_bytes(pkt, rule->content[rule->anchor].buffer, &buf_len);
+    } else {
+        buf = pkt->payload;
+        buf_len = pkt->len;
+    }
+    if (buf == NULL) {
+        return false;
+    }
+
+    /* Negated contents must not appear anywhere in their buffer */
     for (idx = 0; idx < rule->content_count; idx++) {
         const struct ids_content *c = &rule->content[idx];
+        size_t other_len;
+        const uint8_t *other;
 
         if (!c->negated) {
             continue;
         }
-        if (find_in_window(pkt, c, 0, pkt->len) >= 0) {
+        other = buffer_bytes(pkt, c->buffer, &other_len);
+        if (other == NULL) {
+            return false;               /* cannot prove absence */
+        }
+        if (find_in_buf(other, other_len, c, 0, other_len) >= 0) {
             return false;
         }
     }
@@ -1603,14 +1701,14 @@ static bool rule_matches(const struct ids_rule *rule,
     prev_end = anchor_end;
 
     /* Anchor modifiers: absolute window and edge constraints.
-     * offsets are stream-relative, so translate them into buffer-relative
-     * ones using stream_offset (0 for a whole payload). */
+     * offsets are buffer-relative, translated via stream_offset (0 for a
+     * whole payload). */
     {
         const struct ids_content *c = &rule->content[rule->anchor];
         size_t base = pkt->stream_offset;
         size_t start = (c->offset > 0) ? (size_t)c->offset : 0;
         size_t end = (c->depth >= 0) ? start + (size_t)c->depth
-                                     : base + pkt->len;
+                                     : base + buf_len;
         size_t anchor_abs = base + prev_end;
 
         if (anchor_abs > end || anchor_abs < start || prev_end < c->len) {
@@ -1625,7 +1723,7 @@ static bool rule_matches(const struct ids_rule *rule,
             if (c->startswith && match_abs != 0) {
                 return false;
             }
-            if (c->endswith && anchor_abs != base + pkt->len) {
+            if (c->endswith && anchor_abs != base + buf_len) {
                 return false;
             }
         }
@@ -1641,14 +1739,19 @@ static bool rule_matches(const struct ids_rule *rule,
         if (c->negated) {
             continue;
         }
+        if (c->buffer != rule->content[rule->anchor].buffer) {
+            /* Chains may only span one buffer; anything else would need
+             * per-buffer streams of their own. */
+            return false;
+        }
         start = prev_end + ((c->distance > 0) ? (size_t)c->distance : 0);
-        end = (c->within >= 0) ? prev_end + (size_t)c->within : pkt->len;
+        end = (c->within >= 0) ? prev_end + (size_t)c->within : buf_len;
         if (c->depth >= 0 && c->offset >= 0) {
             end = ((size_t)c->offset + (size_t)c->depth < end)
                       ? (size_t)c->offset + (size_t)c->depth
                       : end;
         }
-        pos = find_in_window(pkt, c, start, end);
+        pos = find_in_buf(buf, buf_len, c, start, end);
         if (pos < 0) {
             return false;
         }
@@ -1662,6 +1765,7 @@ struct match_ctx {
     const struct ids_ruleset *rs;
     const struct ids_packet *pkt;
     const uint32_t *rule_of;        /**< automaton index -> rule index */
+    uint8_t buffer;                 /**< buffer this automaton scans */
     struct ids_match_hit *out;
     uint32_t *found_rule;           /**< rule index of each reported match */
     size_t max;
@@ -1715,6 +1819,11 @@ static bool on_anchor(void *user, uint32_t pattern, size_t end)
     if (rule_idx >= m->rs->rule_count) {
         return true;
     }
+    if (m->rs->rules[rule_idx].anchor < m->rs->rules[rule_idx].content_count &&
+        m->rs->rules[rule_idx].content[m->rs->rules[rule_idx].anchor].buffer !=
+            m->buffer) {
+        return true;
+    }
     if (verify_rule(&m->rs->rules[rule_idx], m->pkt, end)) {
         report(m, rule_idx, &m->rs->rules[rule_idx]);
     }
@@ -1730,12 +1839,16 @@ int ids_ruleset_match(const struct ids_ruleset *rs, const struct ids_packet *pkt
     bool aborted = false;
     struct scan_ac_hooks hooks;
     uint32_t i;
+    unsigned b;
     size_t limit = (max < IDS_MAX_ALERTS) ? max : IDS_MAX_ALERTS;
 
     if (rs == NULL || pkt == NULL || out == NULL || max == 0) {
         return -DPI_EINVAL;
     }
-    if (!rs->built || pkt->payload == NULL || pkt->len == 0) {
+    if (!rs->built) {
+        return 0;
+    }
+    if (pkt->buffers == NULL && (pkt->payload == NULL || pkt->len == 0)) {
         return 0;
     }
 
@@ -1763,13 +1876,24 @@ int ids_ruleset_match(const struct ids_ruleset *rs, const struct ids_packet *pkt
     hooks.on_poll = NULL;
     hooks.user = &m;
 
-    if (rs->ac_cs != NULL) {
-        m.rule_of = rs->cs_rule;
-        (void)scan_ac_scan(rs->ac_cs, pkt->payload, pkt->len, &hooks, &aborted);
-    }
-    if (rs->ac_ci != NULL && m.found < m.max) {
-        m.rule_of = rs->ci_rule;
-        (void)scan_ac_scan(rs->ac_ci, pkt->payload, pkt->len, &hooks, &aborted);
+    for (b = 0; b < IDS_BUF_COUNT && m.found < m.max; b++) {
+        const uint8_t *bytes;
+        size_t bytes_len;
+        unsigned mode;
+
+        bytes = buffer_bytes(pkt, (uint8_t)b, &bytes_len);
+        if (bytes == NULL || bytes_len == 0) {
+            continue;                   /* this pass does not carry it */
+        }
+        m.buffer = (uint8_t)b;
+        for (mode = 0; mode < 2 && m.found < m.max; mode++) {
+            if (rs->ac[b][mode] == NULL) {
+                continue;
+            }
+            m.rule_of = rs->rule_of[b][mode];
+            (void)scan_ac_scan(rs->ac[b][mode], bytes, bytes_len, &hooks,
+                               &aborted);
+        }
     }
 
     for (i = 0; i < m.found; i++) {

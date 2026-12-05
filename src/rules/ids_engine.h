@@ -33,6 +33,12 @@
 extern "C" {
 #endif
 
+/** App-layer protocol hint: which buffers the engine can build */
+enum ids_app_proto {
+    IDS_APP_UNKNOWN = 0,
+    IDS_APP_HTTP,       /**< Build http_uri/http_host/http_user_agent/... */
+};
+
 /** Maximum distinct (flow, rule) alerts remembered for dedup */
 #define IDS_ENGINE_DEDUP_SLOTS   64
 /** Payload bytes inspected per packet (defensive cap) */
@@ -65,6 +71,8 @@ struct ids_engine_stats {
     uint64_t stream_retransmits;    /**< Duplicate bytes skipped */
     uint64_t stream_evictions;      /**< Stream slots recycled */
     uint64_t stream_no_slot;        /**< Packet matched without a stream slot */
+    uint64_t http_messages;         /**< HTTP messages parsed into buffers */
+    uint64_t http_truncated;        /**< Header blocks dropped (too long) */
     uint64_t alerts;
     uint64_t alerts_suppressed;     /**< Same rule already alerted this flow */
     uint32_t rules_loaded;
@@ -105,6 +113,7 @@ bool ids_engine_enabled(void);
  * @param ip_proto 6/17/0
  * @param to_server true when the payload goes client -> server
  * @param app_name Detected application name (for the alert), may be NULL
+ * @param app_proto App-layer hint (adds the HTTP sticky buffers)
  * @param payload L4 payload
  * @param len Payload length
  * @return Number of alerts emitted
@@ -114,7 +123,8 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
                        bool has_seq, uint32_t src_ip, uint32_t dst_ip,
                        uint16_t src_port, uint16_t dst_port, uint8_t ip_proto,
                        bool to_server, const char *app_name,
-                       const uint8_t *payload, size_t len);
+                       enum ids_app_proto app_proto, const uint8_t *payload,
+                       size_t len);
 
 /** @brief Snapshot the counters */
 void ids_engine_get_stats(struct ids_engine_stats *out);

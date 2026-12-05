@@ -275,7 +275,7 @@ static int emit_run(struct ids_stream_table *table, struct stream_dir *d,
          * callback's return value is the caller's business (alerts); what
          * this function reports is the number of *new* stream bytes. */
         (void)emit(user, from_client, d->buf + start, len + overlap,
-                   (size_t)(d->end_abs - len - overlap));
+                   (size_t)(d->end_abs - len - overlap), len);
         return (int)len;
     }
 }
@@ -292,7 +292,8 @@ static int feed_contiguous(struct ids_stream_table *table, struct stream_dir *d,
 
 int ids_stream_feed(struct ids_stream_table *table, const struct flow_key *key,
                     bool from_client, uint32_t seq, const uint8_t *payload,
-                    size_t len, ids_stream_emit_fn emit, void *user)
+                    size_t len, ids_stream_emit_fn emit, void *user,
+                    uint32_t *out_slot)
 {
     struct stream_slot *slot;
     struct stream_dir *d;
@@ -308,7 +309,13 @@ int ids_stream_feed(struct ids_stream_table *table, const struct flow_key *key,
     slot = slot_get(table, key, from_client, &is_new);
     if (slot == NULL) {
         table->stats.no_slot++;
+        if (out_slot != NULL) {
+            *out_slot = UINT32_MAX;
+        }
         return 0;
+    }
+    if (out_slot != NULL) {
+        *out_slot = (uint32_t)(slot - table->slots);
     }
     d = &slot->dir[from_client ? 0 : 1];
 

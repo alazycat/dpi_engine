@@ -320,6 +320,77 @@ IDS ruleset coverage
 - 流表满时的 LRU 回收会让长连接中途丢状态（计数可见）；
 - 与 IP 分片重组的交互只做了"退化为包级"。
 
+## 11. 应用层事务 + sticky buffer（P2，最短闭环）
+
+变量清零后，92% 的 ET Open 规则卡在 `app-proto`。这一节把最小闭环打通：
+**HTTP 事务 + 5 个 sticky buffer**，并复用 P0 的流重组（跨段的 URI 也能拼齐）。
+
+### 11.1 sticky buffer 的语义
+
+Suricata 用 sticky 选项选择缓冲，后续 `content` 都作用于它：
+
+```
+alert http any any -> any any (msg:"..."; http_uri; content:"/evil.php"; sid:1;)
+```
+
+实现方式：`struct ids_content.buffer`（`enum ids_buffer`），rule 解析时记录当前
+sticky buffer，content 继承它。**每种缓冲一组自动机**（大小写敏感 + nocase），
+所以扫描 raw 流时不会误命中 URI 规则，扫描 URI 时也不会重报 raw 规则 ——
+一次 `ids_ruleset_match()` 只评估"本次 pass 提供了缓冲"的规则。
+
+| sticky 选项 | 缓冲内容 |
+|---|---|
+| `http_uri` / `http_raw_uri` | 请求行里的 target（不含方法/版本） |
+| `http_host` | `Host:` 值（请求与响应都暴露） |
+| `http_user_agent` | `User-Agent:` 值 |
+| `http_method` | 方法（GET/POST/...） |
+| `http_header` / `http_raw_header` | 整个头部块（含 CRLF） |
+
+`alert http ...` 在规则头里被接受，并标记 `IDS_RULE_APP_HTTP`：这类规则**只在
+应用层 pass 里评估**（`pkt->buffers != NULL`），永远不会去扫裸字节。
+仍未支持、继续整条跳过的：`http_client_body`/`http_server_body`/`file_data`/
+`http_cookie`/`pcre`/`tls_*` 等（§2.2 的表）。
+
+### 11.2 HTTP 事务解析
+
+`src/rules/ids_http.{c,h}`：每方向一个增量状态机。
+
+- 累积到 `\r\n\r\n` 即完成一条消息（上限 8 KB，超限丢弃并计数 —— 攻击者
+  可以发永不结束的头部）；
+- 解析起始行（请求：METHOD SP target SP VERSION；响应：VERSION SP code ...）
+  与两个规则可寻址的头部字段（Host / User-Agent）；
+- 用 `Content-Length` **跳过消息体**：body 不作为缓冲提供，因此不做
+  chunked/multipart 解码（那是文件传输链路的职责，这里重复实现没有收益）；
+- 输入是流重组交出的**新增连续字节**（`new_len`），overlap 只给匹配器 ——
+  否则解析器会把重复字节当成新消息。
+
+### 11.3 接线与统计
+
+`dpi_flow` 把 nDPI 的协议 id 映射成 `enum ids_app_proto`（目前只有
+`IDS_APP_HTTP`），引擎在流回调里先喂 HTTP 解析器、再对其缓冲做一次匹配
+（只评估缓冲规则）。统计新增 `http_messages`（解析出的消息数）与
+`http_truncated`。
+
+### 11.4 测试
+
+| 组 | 覆盖 |
+|---|---|
+| `test_ids_http`（6 例） | 请求/响应字段、逐字节分片、消息体跳过（体内含 CRLFCRLF 不会误判）、超长头部丢弃后可恢复、参数守卫 |
+| `test_ids_rule`（22 → 23 例） | `test_sticky_buffers`：raw pass 只命中 raw 规则、message pass 只命中 5 条缓冲规则；`alert http` 只在应用层 pass 评估 |
+| `test_ids_engine`（4 → 5 例） | `http_uri` 跨两段拼齐后命中 sid 2000、`http_host` 命中 sid 2001，`http_messages >= 1` |
+| `test_ids_stream`（7 例） | 回调新增 `new_len`，测试断言"调用方必须能区分新增字节与 overlap" |
+
+验证：普通构建 **57/57** 测试组、零警告。
+
+### 11.5 下一步
+
+1. TLS / DNS 事务（`tls_sni`、`dns_query`；证书链与 JA3 已在 `parser/` 就绪）；
+2. 请求/响应配对（`http_request_line` + 事务 ID），为 `file_data` 与
+   `http_stat_code` 铺路；
+3. 把匹配器做成**有状态流扫描器**，解决 §10.4 里 `distance`/`within` 跨回调
+   漏报；
+4. `pcre`（Hyperscan）、`byte_*`、`threshold` 等零头（§9.1 的实测顺序）。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

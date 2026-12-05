@@ -133,8 +133,8 @@ static void test_parse_unsupported_rules_are_skipped(void **state)
         /* PCRE we cannot evaluate */
         "alert tcp any any -> any any (msg:\"pcre\"; content:\"a\"; "
         "pcre:\"/evil[0-9]+/\"; sid:10;)",
-        /* Protocol buffer selector we do not implement */
-        "alert tcp any any -> any any (msg:\"uri\"; http_uri; "
+        /* Protocol buffer we do not implement (bodies are not kept) */
+        "alert tcp any any -> any any (msg:\"body\"; http_client_body; "
         "content:\"/admin\"; sid:11;)",
         /* Unknown option: refusing beats guessing */
         "alert tcp any any -> any any (msg:\"unk\"; content:\"a\"; "
@@ -213,7 +213,7 @@ static void test_reject_reasons(void **state)
     static const char *const rules[] = {
         "alert tcp $HOME_NET any -> $EXTERNAL_NET any (msg:\"v\"; "
         "content:\"a\"; sid:1;)",
-        "alert http any any -> any any (msg:\"h\"; content:\"a\"; sid:2;)",
+        "alert dns any any -> any any (msg:\"h\"; content:\"a\"; sid:2;)",
         "alert tcp any any -> any any (msg:\"p\"; pcre:\"/a/\"; sid:3;)",
         "alert tcp any any -> any any (msg:\"nodid\"; content:\"a\";)",
         "not a rule at all",
@@ -663,6 +663,86 @@ static void test_rules_without_content(void **state)
                                "(msg:\"h\"; sid:131;)", pkt, &hit), 0);
 }
 
+/* Sticky buffers: a rule anchored in http_uri must not match the same
+ * bytes in the raw payload, and must match when the URI buffer is offered. */
+static void test_sticky_buffers(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_packet pkt;
+    struct ids_buffers bufs;
+    struct ids_match_hit hits[IDS_MAX_ALERTS];
+    static const uint8_t uri[] = "/admin/login.php?id=1";
+    static const uint8_t host[] = "evil.example";
+    static const uint8_t ua[] = "curl/8.0";
+    static const uint8_t method[] = "GET";
+    static const uint8_t hdr[] =
+        "GET /admin/login.php?id=1 HTTP/1.1\r\nHost: evil.example\r\n"
+        "User-Agent: curl/8.0\r\n\r\n";
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert http any any -> any any (msg:\"uri\"; http_uri; "
+        "content:\"/admin/login.php\"; sid:160;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert http any any -> any any (msg:\"host\"; http_host; "
+        "content:\"evil.example\"; sid:161;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert http any any -> any any (msg:\"ua\"; http_user_agent; "
+        "content:\"curl\"; sid:162;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert http any any -> any any (msg:\"m\"; http_method; "
+        "content:\"GET\"; sid:163;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert http any any -> any any (msg:\"hdr\"; http_header; "
+        "content:\"User-Agent: curl\"; sid:164;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"raw\"; "
+        "content:\"curl/8.0\"; sid:165;)", &stats), DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 6);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    /* Raw stream pass: only the RAW rule can fire, even though every URI
+     * byte is present in the payload */
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.payload = hdr;
+    pkt.len = sizeof(hdr) - 1;
+    pkt.buffers = NULL;
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 1);
+    assert_int_equal(hits[0].sid, 165);
+
+    /* HTTP message pass: the five buffer rules fire, the RAW one does not
+     * (its buffer is not offered in this pass) */
+    memset(&bufs, 0, sizeof(bufs));
+    bufs.http_uri = uri;
+    bufs.http_uri_len = sizeof(uri) - 1;
+    bufs.http_host = host;
+    bufs.http_host_len = sizeof(host) - 1;
+    bufs.http_ua = ua;
+    bufs.http_ua_len = sizeof(ua) - 1;
+    bufs.http_method = method;
+    bufs.http_method_len = sizeof(method) - 1;
+    bufs.http_header = hdr;
+    bufs.http_header_len = sizeof(hdr) - 1;
+    pkt.buffers = &bufs;
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 5);
+    {
+        int i;
+        bool saw_raw = false;
+
+        for (i = 0; i < 5; i++) {
+            if (hits[i].sid == 165) {
+                saw_raw = true;
+            }
+        }
+        assert_false(saw_raw);
+    }
+
+    ids_ruleset_free(rs);
+}
+
 /* ============================================================================
  * Loader
  * ============================================================================ */
@@ -793,6 +873,7 @@ int main(void)
         cmocka_unit_test(test_dsize),
         /* content */
         cmocka_unit_test(test_variable_expansion),
+        cmocka_unit_test(test_sticky_buffers),
         cmocka_unit_test(test_real_world_syntax),
         cmocka_unit_test(test_case_sensitivity),
         cmocka_unit_test(test_offset_depth),
