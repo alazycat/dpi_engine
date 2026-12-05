@@ -627,7 +627,7 @@ P2 闭环（§11）落地后重测，并顺带修了报告本身的可用性（�
 | 1 | 接缝骨架 + DNS 提供者（无状态）+ raw pass 统一 | ✅ |
 | 2 | TLS 提供者（`slot_size`/`owns_mask`/回收重置）+ 按需分配 | ✅ |
 | 3 | HTTP 提供者 | ✅ |
-| 4 | 清理残留（`struct ids_buffers` 文档、统计、旧注释） | 待做 |
+| 4 | 清理残留（统计字段、命名、注释）+ 接缝复查 | ✅ |
 
 每阶段结束时 ET Open 覆盖率必须保持不变（**39,947 / 51,841 = 77.1%**）——
 接缝重构不改变"规则集能评估什么"。
@@ -687,6 +687,21 @@ ClientHello/Certificate），不再各自交换。
 | 仅 raw | 0 |
 | 仅 `http_uri` | `slots × 2 × sizeof(ids_http_stream)` |
 | 仅 `tls.sni` | `slots × 2 × sizeof(ids_tls_stream)` |
+
+### 16.3.3 阶段 4：收尾与复查
+
+| 内容 | 说明 |
+|------|------|
+| 统计字段 | 删除遗留的 `tls_messages`；应用层统计只剩 `app_sets` / `app_pool_bytes` / `app_truncated` |
+| 命名 | `match_job.http_slot` → `stream_slot`（它一直是通用的流槽位索引，TLS 也用它） |
+| 类型一致 | `enum ids_app_proto` 与 `IDS_RULE_APP_*` 用 9 条 `_Static_assert` 钉住相等，避免两套编号漂移 |
+| 配置 | `stream_slots` 的内存注释改成两段（重组 + 应用层解析器），并说明真实总量可测 |
+| 复查发现的真实缺陷 | `urilen` 读取 URI 但**不需要** content 锚定；按需分配会因此不分配 HTTP 槽位，规则"加载成功却永不命中"。`ids_ruleset_used_buffers()` 现在对 `has_urilen` 补上 `IDS_BUF_HTTP_URI`，`test_used_buffers` 钉住 |
+
+最终形状：三个提供者（http / tls / dns）全部通过同一个接缝，
+`ids_engine.c`（626 行）只做"按枚举找提供者 → 喂字节 → 匹配 → 告警"，
+不再出现任何协议名；`struct ids_buffers`、三个翻译函数、`g_http`/`g_tls`
+全部消失。
 
 ### 16.4 阶段 1 顺带修掉的缺陷
 

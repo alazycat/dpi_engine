@@ -30,6 +30,21 @@
 #include "common/utils.h"
 #include "dpi_errno.h"
 
+/* The engine's enum and the rule-side macros are two spellings of the same
+ * numbers: ids_app_provider_for() is keyed by the macro values, and the
+ * matcher compares rule->app_proto against them. Keep them pinned. */
+_Static_assert(IDS_APP_UNKNOWN == IDS_RULE_APP_ANY,
+               "app protocol values drift");
+_Static_assert(IDS_APP_HTTP == IDS_RULE_APP_HTTP, "app protocol values drift");
+_Static_assert(IDS_APP_TLS == IDS_RULE_APP_TLS, "app protocol values drift");
+_Static_assert(IDS_APP_DNS == IDS_RULE_APP_DNS, "app protocol values drift");
+_Static_assert(IDS_APP_SMTP == IDS_RULE_APP_SMTP, "app protocol values drift");
+_Static_assert(IDS_APP_FTP == IDS_RULE_APP_FTP, "app protocol values drift");
+_Static_assert(IDS_APP_SMB == IDS_RULE_APP_SMB, "app protocol values drift");
+_Static_assert(IDS_APP_SSH == IDS_RULE_APP_SSH, "app protocol values drift");
+_Static_assert(IDS_APP_DCERPC == IDS_RULE_APP_DCERPC,
+               "app protocol values drift");
+
 /* ============================================================================
  * State
  * ============================================================================ */
@@ -409,7 +424,7 @@ struct match_job {
     bool to_server;
     const char *app_name;
     enum ids_app_proto app_proto;
-    uint32_t http_slot;     /**< Stream slot the HTTP parsers are keyed by */
+    uint32_t stream_slot;   /**< Stream slot the providers are keyed by */
     int alerts;             /**< Alerts emitted for this payload */
 };
 
@@ -483,7 +498,7 @@ static int emit_match(void *user, const struct ids_buffer_set *set)
     return 0;
 }
 
-/** Match one HTTP message's buffers; returns alerts */
+/** Match the raw bytes of one slice; returns alerts */
 static int run_match(const struct match_job *job, const uint8_t *payload,
                      size_t len, size_t stream_offset)
 {
@@ -521,11 +536,11 @@ static int stream_emit(void *user, bool from_client, const uint8_t *buf,
         void *slot;
 
         if (pool->prov->proto != job->app_proto || pool->prov->feed == NULL ||
-            job->http_slot >= pool->slots) {
+            job->stream_slot >= pool->slots) {
             continue;
         }
         slot = (uint8_t *)pool->mem +
-               ((size_t)job->http_slot * 2 + (from_client ? 0 : 1)) *
+               ((size_t)job->stream_slot * 2 + (from_client ? 0 : 1)) *
                    pool->slot_size;
         {
             int r = pool->prov->feed(slot, from_client, buf, len, new_len,
@@ -576,7 +591,7 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
     job.to_server = to_server;
     job.app_name = app_name;
     job.app_proto = app_proto;
-    job.http_slot = UINT32_MAX;
+    job.stream_slot = UINT32_MAX;
 
     g_stats.payloads_inspected++;
 
@@ -585,7 +600,7 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
          * The feed return is the number of stream bytes, the alert count
          * is collected in the job by the callback. */
         (void)ids_stream_feed(g_stream, key, to_server, tcp_seq, payload, len,
-                              stream_emit, &job, &job.http_slot);
+                              stream_emit, &job, &job.stream_slot);
         return job.alerts;
     }
 

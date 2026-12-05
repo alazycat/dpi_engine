@@ -964,6 +964,60 @@ static void test_dns_query_and_dotprefix(void **state)
     ids_ruleset_free(rs);
 }
 
+/* Which buffers the ruleset needs drives allocation: a rule that reads a
+ * buffer without anchoring a content on it (urilen) still needs it, or the
+ * module would allocate nothing and the rule could never fire. */
+static void test_used_buffers(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs, "alert tcp any any -> any any "
+                                         "(msg:\"raw\"; content:\"GET \"; "
+                                         "sid:230;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"uri\"; http_uri; "
+                                         "content:\"/x\"; sid:231;)", &stats),
+                     DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"len only\"; urilen:>10; "
+                                         "sid:232;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert tls any any -> any any "
+                                         "(msg:\"sni\"; tls.sni; "
+                                         "content:\"x\"; sid:233;)", &stats),
+                     DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 4);
+
+    {
+        uint32_t used = ids_ruleset_used_buffers(rs);
+
+        assert_true((used & (1u << IDS_BUF_RAW)) != 0);
+        assert_true((used & (1u << IDS_BUF_HTTP_URI)) != 0);  /* content */
+        assert_true((used & (1u << IDS_BUF_TLS_SNI)) != 0);
+        /* urilen alone pulls the URI buffer in as well */
+        assert_true((used & (1u << IDS_BUF_HTTP_HOST)) == 0);
+    }
+
+    ids_ruleset_free(rs);
+
+    /* A urilen-only ruleset still asks for the URI buffer */
+    rs = ids_ruleset_create();
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"len only\"; urilen:>10; "
+                                         "sid:234;)", &stats), DPI_SUCCESS);
+    {
+        uint32_t used = ids_ruleset_used_buffers(rs);
+
+        assert_true((used & (1u << IDS_BUF_HTTP_URI)) != 0);
+        assert_true((used & (1u << IDS_BUF_RAW)) == 0);
+    }
+    ids_ruleset_free(rs);
+}
+
 /* The `pcre` option: full regexes through the optional PCRE2 dependency.
  * When the engine was built without it the rule must be skipped (counted),
  * never silently never-matching - both behaviours are pinned here. */
@@ -1236,6 +1290,7 @@ int main(void)
         cmocka_unit_test(test_dotted_buffers_and_urilen),
         cmocka_unit_test(test_bsize_and_extra_buffers),
         cmocka_unit_test(test_dns_query_and_dotprefix),
+        cmocka_unit_test(test_used_buffers),
         cmocka_unit_test(test_content_keeps_quoted_spaces),
         cmocka_unit_test(test_pcre_option),
         cmocka_unit_test(test_real_world_syntax),

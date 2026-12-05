@@ -1745,6 +1745,11 @@ uint32_t ids_ruleset_used_buffers(const struct ids_ruleset *rs)
         if (rule->pcre != NULL && rule->pcre_buffer < IDS_BUF_COUNT) {
             mask |= 1u << rule->pcre_buffer;
         }
+        /* urilen reads the URI without any content being anchored on it,
+         * so the buffer is needed even when no content names it. */
+        if (rule->has_urilen) {
+            mask |= 1u << IDS_BUF_HTTP_URI;
+        }
     }
     return mask;
 }
