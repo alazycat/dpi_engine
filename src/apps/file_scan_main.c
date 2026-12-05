@@ -33,6 +33,7 @@
 #include "scan/scan_sandbox.h"
 #include "scan/scan_unpack.h"
 #include "scan/scan_yara.h"
+#include "scan/scan_ids.h"
 #include "scan/scan_output.h"
 
 /* ============================================================================
@@ -87,6 +88,7 @@ static struct {
     char restore_dir[256];      /* trust prefix for event path validation */
     char ti_blacklist[256];
     char ti_whitelist[256];
+    char ids_rules_file[256];
     char yara_rules_dir[256];
     char unpack_temp_dir[256];
     char dlp_rules[128];
@@ -135,6 +137,7 @@ static struct {
     .restore_dir = "",
     .ti_blacklist = "",
     .ti_whitelist = "",
+    .ids_rules_file = "",
     .yara_rules_dir = "",
     .unpack_temp_dir = "",
     .dlp_rules = "",
@@ -335,6 +338,7 @@ static const struct cfg_entry g_cfg_table[] = {
     FS_CFG_STR("ti_blacklist", g_app_config.ti_blacklist),
     FS_CFG_STR("ti_whitelist", g_app_config.ti_whitelist),
     FS_CFG_STR("yara_rules_dir", g_app_config.yara_rules_dir),
+    FS_CFG_STR("ids_rules_file", g_app_config.ids_rules_file),
     /* L2 unpacking (design docs/FILE_SCAN_L2_UNPACK_DESIGN.md) */
     FS_CFG_BOOL("unpack_enabled", g_app_config.unpack_enabled),
     FS_CFG_BOOL("unpack_flag_encrypted", g_app_config.unpack_flag_encrypted),
@@ -589,6 +593,25 @@ static bool path_in_restore_dir(const char *path)
     return resolved[n] == '/' || resolved[n] == '\0';
 }
 
+/* Dotted-quad IPv4 -> host byte order; 0 when absent/unparsable (the IDS
+ * stage treats 0 as "unknown" and skips address constraints). */
+static uint32_t ipv4_from_text(const char *text)
+{
+    unsigned a;
+    unsigned b;
+    unsigned c;
+    unsigned d;
+
+    if (text == NULL || text[0] == '\0') {
+        return 0;
+    }
+    if (sscanf(text, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 ||
+        a > 255 || b > 255 || c > 255 || d > 255) {
+        return 0;
+    }
+    return (a << 24) | (b << 16) | (c << 8) | d;
+}
+
 /* Tail callback: parse one restore JSONL line */
 static int on_restore_line(void *user, const char *line, size_t len)
 {
@@ -598,6 +621,13 @@ static int on_restore_line(void *user, const char *line, size_t len)
     char ct[SCAN_CONTENT_TYPE_LEN];
     char md5_hex[SCAN_MD5_HEX_LEN];
     char sha256_hex[SCAN_SHA256_HEX_LEN];
+    char src[64];
+    char dst[64];
+    char dir[16];
+    uint64_t src_port = 0;
+    uint64_t dst_port = 0;
+    uint64_t ip_proto = 0;
+    uint64_t vlan = 0;
 
     (void)user;
     (void)len;
@@ -634,6 +664,21 @@ static int on_restore_line(void *user, const char *line, size_t len)
     if (!json_str(line, "\"sha256\":\"", sha256_hex, sizeof(sha256_hex))) {
         sha256_hex[0] = '\0';
     }
+    /* Flow identity (older restore events do not carry it: that is fine,
+     * the IDS stage then only evaluates rules without header constraints) */
+    if (!json_str(line, "\"src\":\"", src, sizeof(src))) {
+        src[0] = '\0';
+    }
+    if (!json_str(line, "\"dst\":\"", dst, sizeof(dst))) {
+        dst[0] = '\0';
+    }
+    if (!json_str(line, "\"dir\":\"", dir, sizeof(dir))) {
+        dir[0] = '\0';
+    }
+    (void)json_num(line, "\"src_port\":", &src_port);
+    (void)json_num(line, "\"dst_port\":", &dst_port);
+    (void)json_num(line, "\"proto\":", &ip_proto);
+    (void)json_num(line, "\"vlan\":", &vlan);
 
     /* Defense in depth: the path must live under the restore dir */
     if (!path_in_restore_dir(path)) {
@@ -654,6 +699,13 @@ static int on_restore_line(void *user, const char *line, size_t len)
     dpi_strlcpy(item.declared_type, ct, sizeof(item.declared_type));
     dpi_strlcpy(item.md5_hex, md5_hex, sizeof(item.md5_hex));
     dpi_strlcpy(item.sha256_hex, sha256_hex, sizeof(item.sha256_hex));
+    item.src_ip = ipv4_from_text(src);
+    item.dst_ip = ipv4_from_text(dst);
+    item.src_port = (uint16_t)src_port;
+    item.dst_port = (uint16_t)dst_port;
+    item.ip_proto = (uint8_t)ip_proto;
+    item.vlan_id = (uint8_t)vlan;
+    item.direction = (strcmp(dir, "upload") == 0) ? 1 : 0;
 
     scan_queue_push(g_queue, &item);
 
@@ -926,6 +978,33 @@ static int pipeline_start(void)
                  scan_yara_rule_count());
     }
 
+    /* L1r: IDS rules over the restored (reassembled) file content. The
+     * data-plane stage only sees single payloads; this is where a content
+     * pattern split across segments is found. */
+    if (g_app_config.ids_rules_file[0] != '\0') {
+        struct scan_ids_config ids_cfg;
+
+        memset(&ids_cfg, 0, sizeof(ids_cfg));
+        ids_cfg.rules_file = g_app_config.ids_rules_file;
+        ids_cfg.max_bytes = SCAN_IDS_BYTES_DEFAULT;
+        ids_cfg.max_hits = 64;
+        ids_cfg.flag_suspicious = true;
+        ids_cfg.scan_timeout_ms = g_app_config.scan_timeout_ms;
+
+        if (scan_ids_init(&ids_cfg) != DPI_SUCCESS) {
+            LOG_WARN("IDS rule stage disabled (bad rule file)");
+        } else {
+            ret = scan_stage_register("l1r", scan_ids_run);
+            if (ret < 0) {
+                LOG_ERROR("Failed to register IDS stage: %s",
+                          dpi_strerror(ret));
+                return 1;
+            }
+            LOG_INFO("L1r IDS stage registered (%u rules)",
+                     scan_ids_rule_count());
+        }
+    }
+
     /* L2 archive unpacking joins last: the cheapest checks already ran
      * (design §2 D5) */
     if (g_app_config.unpack_enabled) {
@@ -1082,6 +1161,7 @@ static void pipeline_stop(void)
     }
     scan_output_cleanup();
     scan_yara_cleanup();
+    scan_ids_cleanup();
     scan_dlp_cleanup();
     scan_sandbox_cleanup();
     scan_repute_cleanup();

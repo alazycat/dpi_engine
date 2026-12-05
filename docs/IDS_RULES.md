@@ -123,12 +123,22 @@ compress = false
 
 | 消费点 | 状态 | 精度 |
 |--------|------|------|
-| 数据面（当前实现） | ✅ | 单段内精确；跨段漏报 |
-| 文件扫描（L1 之后加一个 stage，消费还原后的完整文件） | ⏳ 后续 | 内容完整，无漏报；但规则头只能部分评估（还原事件目前不带五元组） |
+| 数据面（包级） | ✅ | 单段内精确；跨段漏报 |
+| **文件扫描（`l1r` stage）** | ✅ | 内容完整，无漏报；规则头用还原事件里的五元组/方向评估 |
 
-文件扫描那条路要先把 5-tuple + 传输方向从 `FILE_START`（IPC 消息里已有
-`struct flow_key`）一路带到 `scan_file_ctx`，再把 `ids_ruleset_match()` 用
-「整文件一次」调用。规则集与匹配器可以直接复用，工作量集中在事件字段。
+文件扫描这条路的落地方式（阶段 30）：
+
+- `FILE_START`（IPC）本就带 `struct flow_key` 与 `direction`；`fr_main` 现在把
+  它们存进 `struct active_file`，`fr_output` 写进事件
+  （`src/src_port/dst/dst_port/proto/vlan/dir`）；
+- `file_scan_main` 把这些字段解析进 `scan_file_ctx`（缺字段的旧事件仍可用，
+  此时地址/端口约束不评估）；
+- `src/scan/scan_ids.c` 注册为 stage `l1r`（L1 YARA 之后、L2 解包之前），
+  读文件（默认上限 4 MB）后调用一次 `ids_ruleset_match()`，每条命中产出
+  `ids:<sid>` reason 并计入 `ids_hits`。
+
+注意方向语义：`dir=download` 表示文件从服务端流向客户端，因此规则的
+`->` 方向按 `to_server = false` 评估。
 
 ## 6. 与其它规则引擎的分工
 

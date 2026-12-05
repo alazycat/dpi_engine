@@ -333,6 +333,13 @@ void scan_output_scan_event(const struct scan_file_ctx *ctx,
             return;
         }
     }
+    if (result->ids_hits > 0) {
+        n += snprintf(line + n, sizeof(line) - (size_t)n,
+                      ",\"ids_hits\":%u", result->ids_hits);
+        if (n < 0 || (size_t)n >= sizeof(line)) {
+            return;
+        }
+    }
 
     n += snprintf(line + n, sizeof(line) - (size_t)n,
                   ",\"entropy\":%.2f,\"verdict\":\"%s\"",

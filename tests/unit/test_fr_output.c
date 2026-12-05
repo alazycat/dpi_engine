@@ -114,7 +114,7 @@ static void test_disabled_event_noop(void **state)
     (void)state;
 
     /* Disabled channels must ignore events without crashing */
-    fr_output_file_event(1, 2, "/tmp/x.bin", "application/pdf", 100,
+    fr_output_file_event(1, 2, NULL, 0, "/tmp/x.bin", "application/pdf", 100,
                          true, true,
                          FR_OUTPUT_REASON_END, md5, sha256);
     fr_output_flush();
@@ -145,7 +145,7 @@ static void test_complete_event_content(void **state)
     assert_non_null(strstr(path, "/file_restore_"));
     assert_non_null(strstr(path, ".jsonl"));
 
-    fr_output_file_event(42, 7, "/var/dpi/files/doc.pdf", "application/pdf",
+    fr_output_file_event(42, 7, NULL, 0, "/var/dpi/files/doc.pdf", "application/pdf",
                          2048, true, true, FR_OUTPUT_REASON_END, md5, sha256);
     fr_output_flush();
 
@@ -196,7 +196,8 @@ static void test_rotation_creates_sequenced_file(void **state)
     fr_output_set_rotation(200, false, 0);
 
     for (i = 0; i < 4; i++) {
-        fr_output_file_event((uint64_t)(100 + i), 7, "/var/dpi/files/a.bin",
+        fr_output_file_event((uint64_t)(100 + i), 7, NULL, 0,
+                             "/var/dpi/files/a.bin",
                              "application/octet-stream", 1024, true, true,
                              FR_OUTPUT_REASON_END, NULL, NULL);
     }
@@ -238,10 +239,11 @@ static void test_failed_events_no_digests(void **state)
     assert_int_equal(fr_output_init(g_test_dir), DPI_SUCCESS);
     assert_true(fr_output_get_path(path, sizeof(path)));
 
-    fr_output_file_event(9, 3, "/var/dpi/files/partial.bin", "application/zip",
+    fr_output_file_event(9, 3, NULL, 0, "/var/dpi/files/partial.bin", "application/zip",
                          512, false, false, FR_OUTPUT_REASON_TIMEOUT,
                          NULL, NULL);
-    fr_output_file_event(10, 4, NULL, NULL, 0,
+    fr_output_file_event(10, 4, NULL, 0, "",
+                         "", 0,
                          false, false, FR_OUTPUT_REASON_FLOW_EXPIRE,
                          NULL, NULL);
     fr_output_flush();
@@ -274,7 +276,7 @@ static void test_path_json_escaped(void **state)
 
     /* Filename comes from the network: quotes and backslashes must be
      * escaped so the line stays valid JSON */
-    fr_output_file_event(1, 1, "/tmp/we\"ird\\name.bin", "text/plain", 10,
+    fr_output_file_event(1, 1, NULL, 0, "/tmp/we\"ird\\name.bin", "text/plain", 10,
                          true, true, FR_OUTPUT_REASON_END, NULL, NULL);
     fr_output_flush();
 
@@ -294,7 +296,7 @@ static void test_content_type_json_escaped(void **state)
 
     /* Content type is transport-declared and may carry junk: must be
      * escaped the same way as path */
-    fr_output_file_event(2, 2, "/tmp/a.bin", "text/plain\"; charset=\"x\\y",
+    fr_output_file_event(2, 2, NULL, 0, "/tmp/a.bin", "text/plain\"; charset=\"x\\y",
                          10, true, true, FR_OUTPUT_REASON_END, NULL, NULL);
     fr_output_flush();
 
@@ -316,7 +318,7 @@ static void test_reinit_after_cleanup(void **state)
     assert_int_equal(fr_output_init(g_test_dir), DPI_SUCCESS);
     assert_true(fr_output_enabled());
 
-    fr_output_file_event(5, 5, "/tmp/a.txt", "text/plain", 3,
+    fr_output_file_event(5, 5, NULL, 0, "/tmp/a.txt", "text/plain", 3,
                          true, true, FR_OUTPUT_REASON_END, NULL, NULL);
     fr_output_flush();
 

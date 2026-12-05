@@ -79,6 +79,23 @@ assert_line() {
     return 0
 }
 
+# Pattern must not appear in the result line of this file_id
+assert_not_in_line() {
+    local file_id="$1"
+    local desc="$2"
+    local pattern="$3"
+    local line
+
+    TESTS_RUN=$((TESTS_RUN + 1))
+    line=$(grep "\"file_id\":$file_id," "$RESULT_FILE" 2>/dev/null | head -1)
+    if [[ "$line" == *"$pattern"* ]]; then
+        fail "$desc: pattern '$pattern' must not be in the line"
+        echo "      line: $line"
+    else
+        pass "$desc"
+    fi
+}
+
 assert_absent() {
     local file_id="$1"
     local desc="$2"
@@ -144,6 +161,23 @@ cp "$TEST_DIR/secrets.txt" "$RESTORE_DIR/secrets.txt"
 (cd "$TEST_DIR" && zip -q leak.zip secrets.txt)
 cp "$TEST_DIR/leak.zip" "$RESTORE_DIR/leak.zip"
 
+# 7. IDS rule match: content only present in the whole (reassembled) file,
+#    so this is exactly the case the packet-based stage cannot see
+{
+    printf 'header-marker START\n'
+    for i in $(seq 1 64); do printf 'padding-padding-padding\n'; done
+    printf 'IDS-SPLIT-MARKER tail\n'
+} > "$RESTORE_DIR/split.txt"
+I_MD5=$(md5sum "$RESTORE_DIR/split.txt" | awk '{print $1}')
+I_SHA=$(sha256sum "$RESTORE_DIR/split.txt" | awk '{print $1}')
+I_SIZE=$(stat -c %s "$RESTORE_DIR/split.txt")
+
+cat > "$TEST_DIR/ids.rules" <<'RULES'
+alert tcp any any -> any any (msg:"split marker"; content:"IDS-SPLIT-MARKER"; sid:9000100; rev:1;)
+alert tcp any any -> any 445 (msg:"wrong port"; content:"IDS-SPLIT-MARKER"; sid:9000101; rev:1;)
+alert tcp 192.0.2.0/24 any -> any any (msg:"wrong net"; content:"IDS-SPLIT-MARKER"; sid:9000102; rev:1;)
+RULES
+
 # Digests for the JSONL (must match the actual files)
 N_MD5=$(md5sum "$RESTORE_DIR/normal.bin" | awk '{print $1}')
 N_SHA=$(sha256sum "$RESTORE_DIR/normal.bin" | awk '{print $1}')
@@ -178,6 +212,7 @@ cat > "$JSONL_DIR/file_restore_20261203_120000.jsonl" << EOF
 {"ts":"2026-12-03T12:00:04","event":"complete","reason":"end","file_id":4,"flow_id":44,"path":"$RESTORE_DIR/payload.zip","content_type":"application/zip","size":$A_SIZE,"integrity_ok":true,"md5":"$A_MD5","sha256":"$A_SHA"}
 {"ts":"2026-12-03T12:00:05","event":"complete","reason":"end","file_id":5,"flow_id":55,"path":"$RESTORE_DIR/secrets.txt","content_type":"text/plain","size":$S_SIZE,"integrity_ok":true,"md5":"$S_MD5","sha256":"$S_SHA"}
 {"ts":"2026-12-03T12:00:06","event":"complete","reason":"end","file_id":6,"flow_id":66,"path":"$RESTORE_DIR/leak.zip","content_type":"application/zip","size":$L_SIZE,"integrity_ok":true,"md5":"$L_MD5","sha256":"$L_SHA"}
+{"ts":"2026-12-03T12:00:07","event":"complete","reason":"end","file_id":7,"flow_id":77,"path":"$RESTORE_DIR/split.txt","content_type":"text/plain","size":$I_SIZE,"integrity_ok":true,"md5":"$I_MD5","sha256":"$I_SHA","src":"203.0.113.9","src_port":443,"dst":"10.0.0.5","dst_port":50000,"proto":6,"vlan":0,"dir":"download"}
 {"ts":"2026-12-03T12:00:03","event":"failed","reason":"timeout","file_id":99,"flow_id":990,"path":"$RESTORE_DIR/partial.bin","content_type":"application/zip","size":100,"integrity_ok":false}
 EOF
 
@@ -201,6 +236,7 @@ entropy_high = 7.5
 magic_sample_kb = 64
 max_queue_depth = 1024
 dlp_enabled = true
+ids_rules_file = $TEST_DIR/ids.rules
 dlp_flag = true
 unpack_enabled = true
 unpack_max_depth = 3
@@ -228,7 +264,7 @@ for i in $(seq 1 50); do
         exit 1
     fi
     RESULT_FILE=$(ls "$SCAN_DIR"/scan_result_*.jsonl 2>/dev/null | head -1)
-    if [ -n "$RESULT_FILE" ] && [ "$(wc -l < "$RESULT_FILE")" -ge 8 ]; then
+    if [ -n "$RESULT_FILE" ] && [ "$(wc -l < "$RESULT_FILE")" -ge 9 ]; then
         break
     fi
     sleep 0.2
@@ -238,8 +274,8 @@ kill -TERM "$SCAN_PID" 2>/dev/null
 wait "$SCAN_PID" 2>/dev/null
 SCAN_PID=""
 
-if [ -z "$RESULT_FILE" ] || [ "$(wc -l < "$RESULT_FILE" 2>/dev/null || echo 0)" -lt 8 ]; then
-    log_error "Result JSONL never reached 8 scan events"
+if [ -z "$RESULT_FILE" ] || [ "$(wc -l < "$RESULT_FILE" 2>/dev/null || echo 0)" -lt 9 ]; then
+    log_error "Result JSONL never reached 9 scan events"
     cat "$LOG"
     exit 1
 fi
@@ -270,6 +306,15 @@ assert_line 3 "join" "\"sha256\":\"$E_SHA\""
 assert_line 2 "scanner" '"scanner":"l0"'
 
 # Failed restore events are skipped, not scanned
+# file_id 7: IDS rules over the restored file. The any/any rule fires; the
+# port-restricted and address-restricted ones must not, which proves the
+# 5-tuple from the restore event reached the rule header.
+assert_line 7 "ids split" '"ids:9000100"'
+assert_line 7 "ids split" '"ids_hits":1'
+assert_line 7 "ids split" '"verdict":"suspicious"'
+assert_not_in_line 7 "ids wrong port" 'ids:9000101'
+assert_not_in_line 7 "ids wrong net" 'ids:9000102'
+
 assert_absent 99 "failed skipped"
 
 # file_id 5: plaintext leak -- L3 adds rule reasons plus a hit count

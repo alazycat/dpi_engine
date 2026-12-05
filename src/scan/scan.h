@@ -68,6 +68,16 @@ struct scan_file_ctx {
     char sha256_hex[SCAN_SHA256_HEX_LEN];   /**< Lowercase hex ("" if absent) */
     uint32_t size;                          /**< Bytes written (restore side) */
 
+    /* Flow identity from the restore event (0 = unknown). Used by the IDS
+     * rule stage to evaluate rule headers against the originating flow. */
+    uint32_t src_ip;                        /**< Host byte order (IPv4) */
+    uint32_t dst_ip;
+    uint16_t src_port;                      /**< Host byte order */
+    uint16_t dst_port;
+    uint8_t  ip_proto;                      /**< 6/17/0 */
+    uint8_t  vlan_id;
+    uint8_t  direction;                     /**< 0 = download, 1 = upload */
+
     /* --- L2 recursive unpacking (design §4.2) ------------------------- */
     uint32_t depth;                         /**< 0 = top-level restored file */
     uint32_t sub_id;                        /**< Unique per root tree; 0 = top */
@@ -88,6 +98,7 @@ struct scan_file_result {
     char magic_name[SCAN_MAGIC_NAME_LEN];   /**< Identified type ("" if none) */
     int magic_type_id;                      /**< file_type_id_t; 0 = unknown */
     uint32_t dlp_hits;                      /**< L3 sensitive-data hits */
+    uint32_t ids_hits;                      /**< IDS rule matches */
     double entropy;                         /**< Shannon entropy 0..8 */
     uint64_t scan_us;                       /**< Wall time spent scanning */
 };

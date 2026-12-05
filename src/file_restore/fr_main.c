@@ -44,6 +44,8 @@
 struct active_file {
     uint64_t file_id;
     uint64_t flow_id;
+    struct flow_key key;        /**< From FILE_START: 5-tuple for the event */
+    uint8_t direction;          /**< 0 = download, 1 = upload */
     file_context_t *file_ctx;
     struct tcp_stream *stream;
     time_t last_activity;
@@ -221,6 +223,8 @@ static int handle_file_start(struct fr_internal_ctx *ctx,
         LOG_ERROR("%s", "Failed to allocate file entry");
         return -DPI_ENOMEM;
     }
+    memcpy(&entry->key, &msg->key, sizeof(entry->key));
+    entry->direction = msg->direction;
 
     /* Determine output directory */
     output_dir = ctx->output_dir[0] != '\0' ? ctx->output_dir : NULL;
@@ -329,7 +333,8 @@ static int handle_file_end(struct fr_internal_ctx *ctx,
     /* Structured completion record (phase 8): JSONL with digests on
      * success; failed events omit the digest fields. Content type is
      * declared at FILE_START so it is present on both paths. */
-    fr_output_file_event(msg->file_id, entry->flow_id, filepath,
+    fr_output_file_event(msg->file_id, entry->flow_id, &entry->key,
+                         entry->direction, filepath,
                          fr_file_get_content_type(entry->file_ctx), file_size,
                          success != 0, integrity_ok != 0,
                          FR_OUTPUT_REASON_END,
@@ -376,7 +381,8 @@ static int handle_flow_expire(struct fr_internal_ctx *ctx,
     LOG_WARN("File transfer interrupted by flow expiry: file_id=%lu",
              entry->file_id);
 
-    fr_output_file_event(entry->file_id, entry->flow_id,
+    fr_output_file_event(entry->file_id, entry->flow_id, &entry->key,
+                         entry->direction,
                          fr_file_path(entry->file_ctx),
                          fr_file_get_content_type(entry->file_ctx),
                          fr_file_size(entry->file_ctx),
@@ -425,6 +431,7 @@ static void check_timeouts(struct fr_internal_ctx *ctx)
                      entry->file_id, fr_file_size(entry->file_ctx));
 
             fr_output_file_event(entry->file_id, entry->flow_id,
+                                 &entry->key, entry->direction,
                                  fr_file_path(entry->file_ctx),
                                  fr_file_get_content_type(entry->file_ctx),
                                  fr_file_size(entry->file_ctx),

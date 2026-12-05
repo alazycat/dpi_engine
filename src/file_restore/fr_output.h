@@ -59,6 +59,10 @@ void fr_output_set_rotation(uint64_t rotate_bytes, bool compress,
 /**
  * @brief Record the terminal state of one file transfer as a JSONL line
  *
+ * @param key Flow 5-tuple the file travelled on (NULL = unknown); it lets
+ *        the scan stage evaluate IDS rule headers against the real flow
+ * @param direction 0 = download (server -> client), 1 = upload
+ *
  * Successful events carry MD5/SHA256 (hex); failed events omit the digest
  * fields. The path is JSON-escaped (the filename comes from the network
  * and is untrusted). No-op when disabled.
@@ -75,6 +79,7 @@ void fr_output_set_rotation(uint64_t rotate_bytes, bool compress,
  * @param sha256 SHA256 digest (may be NULL if unavailable)
  */
 void fr_output_file_event(uint64_t file_id, uint64_t flow_id,
+                          const struct flow_key *key, uint8_t direction,
                           const char *filepath, const char *content_type,
                           uint32_t size,
                           bool success, bool integrity_ok,

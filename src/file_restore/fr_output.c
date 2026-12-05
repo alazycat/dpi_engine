@@ -4,6 +4,7 @@
  * fr_output.c - File Restore Structured JSONL Output
  */
 
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -181,6 +182,7 @@ static void fr_output_rotate(void)
 }
 
 void fr_output_file_event(uint64_t file_id, uint64_t flow_id,
+                          const struct flow_key *key, uint8_t direction,
                           const char *filepath, const char *content_type,
                           uint32_t size,
                           bool success, bool integrity_ok,
@@ -249,6 +251,25 @@ void fr_output_file_event(uint64_t file_id, uint64_t flow_id,
     if (sha256_hex[0] != '\0') {
         n += snprintf(line + n, sizeof(line) - (size_t)n,
                       ",\"sha256\":\"%s\"", sha256_hex);
+        if (n < 0 || (size_t)n >= sizeof(line)) {
+            return;
+        }
+    }
+    /* Flow identity: the scan side evaluates IDS rule headers against it */
+    if (key != NULL) {
+        char src[64];
+        char dst[64];
+
+        dpi_ip_addr_str(&key->src_ip, src, sizeof(src));
+        dpi_ip_addr_str(&key->dst_ip, dst, sizeof(dst));
+        n += snprintf(line + n, sizeof(line) - (size_t)n,
+                      ",\"src\":\"%s\",\"src_port\":%u,"
+                      "\"dst\":\"%s\",\"dst_port\":%u,"
+                      "\"proto\":%u,\"vlan\":%u,\"dir\":\"%s\"",
+                      src, (unsigned)ntohs(key->src_port), dst,
+                      (unsigned)ntohs(key->dst_port),
+                      (unsigned)key->protocol, (unsigned)key->vlan_id,
+                      direction == 0 ? "download" : "upload");
         if (n < 0 || (size_t)n >= sizeof(line)) {
             return;
         }
