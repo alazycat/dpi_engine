@@ -12,6 +12,7 @@
 
 #include <string.h>
 
+#include "ids_app.h"
 #include "ids_dns.h"
 
 static uint16_t rd16(const uint8_t *p)
@@ -79,3 +80,47 @@ int ids_dns_parse(const uint8_t *buf, size_t len, struct ids_dns_msg *out,
     out->query_len = used;
     return DPI_SUCCESS;
 }
+
+/* ============================================================================
+ * App-Layer Buffer Provider
+ * ============================================================================ */
+
+/**
+ * Feed one datagram.
+ *
+ * DNS has no stream state: the whole message is here, so `slot` is unused
+ * (the provider declares slot_size == 0) and nothing is carried between
+ * calls. A malformed or non-DNS payload emits nothing - that is not an
+ * error, because not every UDP/53 packet is a question.
+ */
+static int dns_provider_feed(void *slot, bool from_client, const uint8_t *buf,
+                             size_t len, size_t new_len,
+                             ids_buffer_emit_fn emit, void *user)
+{
+    struct ids_buffer_set set;
+    struct ids_dns_msg msg;
+    uint8_t name[IDS_DNS_NAME_MAX];
+
+    (void)slot;
+    (void)from_client;
+    (void)new_len;
+
+    if (buf == NULL || len == 0 || emit == NULL) {
+        return 0;
+    }
+    if (ids_dns_parse(buf, len, &msg, name, sizeof(name)) != DPI_SUCCESS) {
+        return 0;
+    }
+    memset(&set, 0, sizeof(set));
+    ids_buffer_put(&set, IDS_BUF_DNS_QUERY, msg.query, msg.query_len);
+    return (emit(user, &set) < 0) ? -DPI_EIO : 0;
+}
+
+const struct ids_app_provider ids_dns_provider = {
+    .name = "dns",
+    .proto = IDS_RULE_APP_DNS,
+    .owns_mask = 1u << IDS_BUF_DNS_QUERY,
+    .slot_size = 0,
+    .feed = dns_provider_feed,
+    .reset = NULL,
+};

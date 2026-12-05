@@ -25,7 +25,7 @@
 #include "ids_vars.h"
 #include "ids_stream.h"
 #include "ids_http.h"
-#include "ids_dns.h"
+#include "ids_app.h"
 #include "ids_tls.h"
 #include "ids_pcre.h"
 #include "common/log.h"
@@ -347,7 +347,7 @@ struct match_job {
 /** Run the rule set over one buffer and emit at most one alert per rule */
 static int run_match_buffers(const struct match_job *job, const uint8_t *payload,
                              size_t len, size_t stream_offset,
-                             const struct ids_buffers *buffers)
+                             const struct ids_buffer_set *buffers)
 {
     struct ids_match_hit hits[IDS_MAX_ALERTS];
     struct ids_packet pkt;
@@ -401,6 +401,19 @@ static int run_match_buffers(const struct match_job *job, const uint8_t *payload
     return emitted;
 }
 
+/**
+ * Emit callback: the provider offered this message's buffers, so match them
+ * without raw (the caller's raw pass covers the same bytes exactly once).
+ */
+static int emit_match(void *user, const struct ids_buffer_set *set)
+{
+    struct match_job *job = user;
+
+    g_stats.app_sets++;
+    job->alerts += run_match_buffers(job, NULL, 0, 0, set);
+    return 0;
+}
+
 /** Match one HTTP message's buffers; returns alerts */
 static int run_match(const struct match_job *job, const uint8_t *payload,
                      size_t len, size_t stream_offset)
@@ -411,58 +424,35 @@ static int run_match(const struct match_job *job, const uint8_t *payload,
 static int match_http_message(struct match_job *job,
                               const struct ids_http_msg *msg)
 {
-    struct ids_buffers buffers;
+    struct ids_buffer_set set;
     char status[8];
 
-    memset(&buffers, 0, sizeof(buffers));
+    memset(&set, 0, sizeof(set));
     if (msg->status != 0) {
         snprintf(status, sizeof(status), "%u", (unsigned)msg->status);
-        buffers.http_stat_code = (const uint8_t *)status;
-        buffers.http_stat_code_len = strlen(status);
+        ids_buffer_put(&set, IDS_BUF_HTTP_STAT_CODE, (const uint8_t *)status,
+                       strlen(status));
     }
-    buffers.http_cookie = msg->cookie;
-    buffers.http_cookie_len = msg->cookie_len;
-    buffers.http_content_type = msg->content_type;
-    buffers.http_content_type_len = msg->content_type_len;
-    buffers.http_request_line = msg->start_line;
-    buffers.http_request_line_len = msg->start_line_len;
-    buffers.http_header_names = msg->header_names;
-    buffers.http_header_names_len = msg->header_names_len;
+    ids_buffer_put(&set, IDS_BUF_HTTP_COOKIE, msg->cookie, msg->cookie_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_CONTENT_TYPE, msg->content_type,
+                   msg->content_type_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_REQUEST_LINE, msg->start_line,
+                   msg->start_line_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_HEADER_NAMES, msg->header_names,
+                   msg->header_names_len);
     if (msg->is_request) {
-        buffers.http_method = (const uint8_t *)msg->method;
-        buffers.http_method_len = strlen(msg->method);
-        buffers.http_uri = msg->uri;
-        buffers.http_uri_len = msg->uri_len;
+        ids_buffer_put(&set, IDS_BUF_HTTP_METHOD, (const uint8_t *)msg->method,
+                       strlen(msg->method));
+        ids_buffer_put(&set, IDS_BUF_HTTP_URI, msg->uri, msg->uri_len);
     }
-    buffers.http_host = msg->host;
-    buffers.http_host_len = msg->host_len;
-    buffers.http_ua = msg->user_agent;
-    buffers.http_ua_len = msg->user_agent_len;
-    buffers.http_header = msg->header;
-    buffers.http_header_len = msg->header_len;
+    ids_buffer_put(&set, IDS_BUF_HTTP_HOST, msg->host, msg->host_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_UA, msg->user_agent,
+                   msg->user_agent_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_HEADER, msg->header, msg->header_len);
 
     /* A pass over the message: only rules whose buffer is offered run, so
      * this cannot re-report the raw-stream rules. */
-    return run_match_buffers(job, NULL, 0, 0, &buffers);
-}
-
-/** Match one DNS question's buffers; returns alerts */
-static int match_dns_message(struct match_job *job, const uint8_t *buf,
-                             size_t len)
-{
-    struct ids_dns_msg msg;
-    struct ids_buffers buffers;
-    uint8_t name[IDS_DNS_NAME_MAX];
-
-    if (ids_dns_parse(buf, len, &msg, name, sizeof(name)) != DPI_SUCCESS) {
-        return 0;
-    }
-    g_stats.dns_messages++;
-
-    memset(&buffers, 0, sizeof(buffers));
-    buffers.dns_query = msg.query;
-    buffers.dns_query_len = msg.query_len;
-    return run_match_buffers(job, NULL, 0, 0, &buffers);
+    return run_match_buffers(job, NULL, 0, 0, &set);
 }
 
 /** Match one TLS buffer set; returns alerts */
@@ -470,16 +460,15 @@ static int match_tls_message(struct match_job *job,
                              const struct ids_tls_msg *msg,
                              bool from_client)
 {
-    struct ids_buffers buffers;
+    struct ids_buffer_set set;
     struct match_job dir_job = *job;
 
-    memset(&buffers, 0, sizeof(buffers));
-    buffers.tls_sni = msg->sni;
-    buffers.tls_sni_len = msg->sni_len;
-    buffers.tls_cert_subject = msg->cert_subject;
-    buffers.tls_cert_subject_len = msg->cert_subject_len;
-    buffers.tls_cert_issuer = msg->cert_issuer;
-    buffers.tls_cert_issuer_len = msg->cert_issuer_len;
+    memset(&set, 0, sizeof(set));
+    ids_buffer_put(&set, IDS_BUF_TLS_SNI, msg->sni, msg->sni_len);
+    ids_buffer_put(&set, IDS_BUF_TLS_CERT_SUBJECT, msg->cert_subject,
+                   msg->cert_subject_len);
+    ids_buffer_put(&set, IDS_BUF_TLS_CERT_ISSUER, msg->cert_issuer,
+                   msg->cert_issuer_len);
 
     if (!from_client) {
         /* Server direction: present the flow in its own orientation */
@@ -490,7 +479,7 @@ static int match_tls_message(struct match_job *job,
         dir_job.to_server = false;
     }
     dir_job.alerts = 0;
-    return run_match_buffers(&dir_job, NULL, 0, 0, &buffers);
+    return run_match_buffers(&dir_job, NULL, 0, 0, &set);
 }
 
 struct tls_ctx {
@@ -626,12 +615,6 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
 
     g_stats.payloads_inspected++;
 
-    if (app_proto == IDS_APP_DNS) {
-        /* One DNS message per datagram: nothing to reassemble. TCP DNS
-         * (length-prefixed messages on the stream) is not handled here. */
-        return match_dns_message(&job, payload, len);
-    }
-
     if (g_stream != NULL && ip_proto == 6 && has_seq && key != NULL) {
         /* TCP: match across segment boundaries via the reassembly table.
          * The feed return is the number of stream bytes, the alert count
@@ -641,7 +624,21 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
         return job.alerts;
     }
 
-    return run_match(&job, payload, len, 0);
+    /* Datagram (or non-reassembled) path: a stateless provider parses this
+     * message in place; stateful ones need a stream slot and are skipped. */
+    {
+        const struct ids_app_provider *prov =
+            ids_app_provider_for((uint8_t)app_proto);
+
+        if (prov != NULL && prov->slot_size == 0 && prov->feed != NULL) {
+            (void)prov->feed(NULL, to_server, payload, len, len,
+                             emit_match, &job);
+        }
+    }
+
+    /* Exactly one raw pass over the bytes, whatever produced buffers above */
+    job.alerts += run_match(&job, payload, len, 0);
+    return job.alerts;
 }
 
 

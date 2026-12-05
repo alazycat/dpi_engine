@@ -1848,76 +1848,34 @@ static bool header_matches(const struct ids_rule *rule,
 }
 
 /** Bytes of one buffer, or NULL when this pass does not carry it */
+/**
+ * Resolve the buffer a content is anchored on.
+ *
+ * Raw and app buffers are mutually exclusive by construction, which is what
+ * keeps the two passes from double-reporting:
+ *  - a raw pass has no buffer set, so only raw- and header-anchored rules run;
+ *  - an app-layer pass has a set, and raw is therefore not offered at all,
+ *    even if the caller left payload/len populated.
+ * App buffers never fall back to raw: a rule only ever sees the bytes it
+ * named.
+ */
 static const uint8_t *buffer_bytes(const struct ids_packet *pkt, uint8_t which,
-                                  size_t *len)
+                                   size_t *len)
 {
-    const struct ids_buffers *b = pkt->buffers;
-
-    if (which >= IDS_BUF_COUNT) {
-        return NULL;
-    }
-    if (b == NULL) {
-        /* Packet pass: only the raw payload exists - an app buffer must not
-         * silently fall back to it, that would match the wrong bytes. */
-        if (which != IDS_BUF_RAW) {
-            *len = 0;
+    if (which == IDS_BUF_RAW) {
+        if (pkt->buffers != NULL) {
+            /* App-layer pass: the raw rules belong to the raw pass */
+            if (len != NULL) {
+                *len = 0;
+            }
             return NULL;
         }
-        *len = pkt->len;
+        if (len != NULL) {
+            *len = pkt->len;
+        }
         return pkt->payload;
     }
-    if (which == IDS_BUF_RAW) {
-        /* App-layer pass: raw is offered only when explicitly carried */
-        *len = b->raw_len;
-        return b->raw;
-    }
-    switch (which) {
-    case IDS_BUF_HTTP_URI:
-        *len = b->http_uri_len;
-        return b->http_uri;
-    case IDS_BUF_HTTP_HOST:
-        *len = b->http_host_len;
-        return b->http_host;
-    case IDS_BUF_HTTP_UA:
-        *len = b->http_ua_len;
-        return b->http_ua;
-    case IDS_BUF_HTTP_METHOD:
-        *len = b->http_method_len;
-        return b->http_method;
-    case IDS_BUF_HTTP_HEADER:
-        *len = b->http_header_len;
-        return b->http_header;
-    case IDS_BUF_HTTP_STAT_CODE:
-        *len = b->http_stat_code_len;
-        return b->http_stat_code;
-    case IDS_BUF_HTTP_COOKIE:
-        *len = b->http_cookie_len;
-        return b->http_cookie;
-    case IDS_BUF_HTTP_CONTENT_TYPE:
-        *len = b->http_content_type_len;
-        return b->http_content_type;
-    case IDS_BUF_HTTP_REQUEST_LINE:
-        *len = b->http_request_line_len;
-        return b->http_request_line;
-    case IDS_BUF_HTTP_HEADER_NAMES:
-        *len = b->http_header_names_len;
-        return b->http_header_names;
-    case IDS_BUF_DNS_QUERY:
-        *len = b->dns_query_len;
-        return b->dns_query;
-    case IDS_BUF_TLS_SNI:
-        *len = b->tls_sni_len;
-        return b->tls_sni;
-    case IDS_BUF_TLS_CERT_SUBJECT:
-        *len = b->tls_cert_subject_len;
-        return b->tls_cert_subject;
-    case IDS_BUF_TLS_CERT_ISSUER:
-        *len = b->tls_cert_issuer_len;
-        return b->tls_cert_issuer;
-    default:
-        *len = 0;
-        return NULL;
-    }
+    return ids_buffer_at(pkt->buffers, which, len);
 }
 
 /** Case-independent byte compare honouring the nocase flag */
@@ -1999,10 +1957,9 @@ static bool rule_matches(const struct ids_rule *rule,
     if (rule->has_urilen) {
         size_t uri_len;
 
-        if (pkt->buffers == NULL || pkt->buffers->http_uri == NULL) {
+        if (ids_buffer_at(pkt->buffers, IDS_BUF_HTTP_URI, &uri_len) == NULL) {
             return false;           /* cannot evaluate without the URI */
         }
-        uri_len = pkt->buffers->http_uri_len;
         if (uri_len < rule->urilen_min || uri_len > rule->urilen_max) {
             return false;
         }

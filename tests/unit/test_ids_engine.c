@@ -50,6 +50,10 @@ static int setup(void **state)
                 "content:\"bad.example\"; sid:3000;)\n");
     fprintf(fp, "alert tcp any any -> any 80 (msg:\"hit two\"; "
                 "content:\"GET /x\"; content:\"Host: evil\"; sid:1001;)\n");
+    fprintf(fp, "alert udp any any -> any 53 (msg:\"dns raw\"; "
+                "content:\"|AA BB|\"; sid:1002;)\n");
+    fprintf(fp, "alert udp any any -> any 53 (msg:\"dns q\"; dns_query; "
+                "content:\"evil\"; sid:1003;)\n");
     fclose(fp);
     return 0;
 }
@@ -152,7 +156,7 @@ static void test_alerts_and_dedup(void **state)
     ids_engine_get_stats(&stats);
     assert_int_equal(stats.alerts, 4);
     assert_int_equal(stats.alerts_suppressed, 2);
-    assert_int_equal(stats.rules_loaded, 5);
+    assert_int_equal(stats.rules_loaded, 7);   /* + 2 DNS rules (udp/53) */
 
     ids_engine_cleanup();
     alerts = read_alerts();
@@ -392,6 +396,51 @@ static size_t build_hello(uint8_t *out, const char *host)
     return 9 + pos;
 }
 
+/* The datagram path offers the provider's buffers *and* runs the raw pass
+ * over the same bytes. Before the provider seam the DNS branch returned
+ * early, so a plain content rule could never fire on a flow nDPI had
+ * labelled DNS - and neither could a dns_query rule coexist with one. */
+static void test_raw_rules_on_dns_flow(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+    struct ids_engine_stats stats;
+    struct flow_key key;
+    static const uint8_t msg[] = {
+        0xAA, 0xBB, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x04, 'e', 'v', 'i', 'l', 0x00, 0x00, 0x01, 0x00, 0x01,
+    };
+    char *alerts;
+
+    (void)state;
+
+    memset(&key, 0, sizeof(key));
+    key.src_ip.family = DPI_IP_FAMILY_IPV4;
+    key.dst_ip.family = DPI_IP_FAMILY_IPV4;
+    key.src_ip.v4 = 0x0100000Au;
+    key.dst_ip.v4 = 0x0201A8C0u;
+    key.src_port = 0x15B3u;
+    key.dst_port = 0x0035u;
+    key.protocol = 17;
+
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+    assert_int_equal(ids_engine_inspect(0, 31, &key, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 5555, 53, 17, true,
+                                        "DNS", IDS_APP_DNS, msg,
+                                        sizeof(msg)), 2);
+
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.alerts, 2);      /* raw + dns_query, no double */
+    assert_int_equal(stats.app_sets, 1);
+
+    ids_engine_cleanup();
+    alerts = read_alerts();
+    assert_non_null(alerts);
+    assert_non_null(strstr(alerts, "\"sid\":1002"));
+    assert_non_null(strstr(alerts, "\"sid\":1003"));
+    free(alerts);
+}
+
 static void test_tls_sni_across_segments(void **state)
 {
     struct ids_engine_config cfg = base_config();
@@ -449,6 +498,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_null_sink_still_counts, setup, teardown),
         cmocka_unit_test_setup_teardown(test_cross_segment_match, setup, teardown),
         cmocka_unit_test_setup_teardown(test_http_sticky_buffers, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_raw_rules_on_dns_flow, setup, teardown),
         cmocka_unit_test_setup_teardown(test_tls_sni_across_segments, setup, teardown),
     };
 

@@ -271,43 +271,41 @@ uint32_t ids_ruleset_max_anchor_len(const struct ids_ruleset *rs);
 /**
  * Buffer set for one match pass.
  *
- * A NULL pointer means "this buffer is not available in this pass": rules
- * anchored on it are skipped, which is how the raw stream pass and the
- * HTTP transaction pass stay independent (a rule is verified against
- * exactly the buffer it names).
+ * Indexed by IDS_BUF_*: `mask` says which buffers this pass offers, so a
+ * rule anchored on an absent buffer is skipped instead of being matched
+ * against the wrong bytes. IDS_BUF_RAW is never set here - the raw bytes
+ * always come from the packet itself (ids_packet.payload/len).
+ *
+ * App-layer providers (ids_app.h) fill it; the matcher reads it through
+ * ids_buffer_at().
  */
-struct ids_buffers {
-    const uint8_t *raw;
-    size_t raw_len;
-    const uint8_t *http_uri;
-    size_t http_uri_len;
-    const uint8_t *http_host;
-    size_t http_host_len;
-    const uint8_t *http_ua;
-    size_t http_ua_len;
-    const uint8_t *http_method;
-    size_t http_method_len;
-    const uint8_t *http_header;
-    size_t http_header_len;
-    const uint8_t *http_stat_code;
-    size_t http_stat_code_len;
-    const uint8_t *http_cookie;
-    size_t http_cookie_len;
-    const uint8_t *http_content_type;
-    size_t http_content_type_len;
-    const uint8_t *http_request_line;
-    size_t http_request_line_len;
-    const uint8_t *http_header_names;
-    size_t http_header_names_len;
-    const uint8_t *dns_query;
-    size_t dns_query_len;
-    const uint8_t *tls_sni;
-    size_t tls_sni_len;
-    const uint8_t *tls_cert_subject;
-    size_t tls_cert_subject_len;
-    const uint8_t *tls_cert_issuer;
-    size_t tls_cert_issuer_len;
+struct ids_buffer_set {
+    const uint8_t *buf[IDS_BUF_COUNT];
+    size_t len[IDS_BUF_COUNT];
+    uint32_t mask;
 };
+
+/**
+ * @brief Read one buffer offered by this pass
+ *
+ * @return NULL (and *len = 0) when the pass does not offer it; callers must
+ *         treat that as "cannot evaluate", never as "empty buffer"
+ */
+static inline const uint8_t *ids_buffer_at(const struct ids_buffer_set *set,
+                                           uint8_t which, size_t *len)
+{
+    if (set == NULL || which == IDS_BUF_RAW || which >= IDS_BUF_COUNT ||
+        (set->mask & (1u << which)) == 0) {
+        if (len != NULL) {
+            *len = 0;
+        }
+        return NULL;
+    }
+    if (len != NULL) {
+        *len = set->len[which];
+    }
+    return set->buf[which];
+}
 
 /** Packet/flow facts a rule is evaluated against */
 struct ids_packet {
@@ -327,8 +325,8 @@ struct ids_packet {
     uint32_t dst_ip;
     bool to_server;             /**< Direction, when known */
     bool direction_known;       /**< false: flow rules are not evaluated */
-    /** Buffers available for this pass; NULL = raw payload only */
-    const struct ids_buffers *buffers;
+    /** App-layer buffers offered by this pass; NULL = raw payload only */
+    const struct ids_buffer_set *buffers;
     /** Detected app-layer protocol (IDS_RULE_APP_*), 0 = unknown */
     uint8_t app_proto;
     /**

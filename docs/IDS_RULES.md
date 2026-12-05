@@ -591,6 +591,55 @@ P2 闭环（§11）落地后重测，并顺带修了报告本身的可用性（�
 2. `syntax` 1,139：抓样例定位。
 3. `threshold` 982、`byte_test` 453、`isdataat` 443（零头，合计约 1.9k）。
 
+## 16. 架构：应用层缓冲提供者接缝（进行中）
+
+规则能看到的每个"应用层缓冲"（`http_uri`、`dns.query`、`tls.sni`…）都由某个
+协议模块从字节流里解出来。历史上这条链路没有接缝：引擎在流回调里按协议名分支，
+三个模块各自维护槽位池与回调结构，`struct ids_buffers` 是 15 对"指针+长度"的
+扁平结构，每加一个选项就要加宽它。
+
+### 16.1 接缝
+
+```
+字节 ──▶ provider->feed() ──▶ emit(ids_buffer_set) ──▶ 匹配器
+```
+
+| 类型 | 位置 | 说明 |
+|------|------|------|
+| `struct ids_buffer_set` | `ids_rule.h` | `buf[IDS_BUF_COUNT]` + `len[]` + `mask`；由 `ids_buffer_at()` 读取 |
+| `struct ids_app_provider` | `ids_app.h` | `name` / `proto` / `owns_mask` / `slot_size` / `feed` / `reset` |
+| `ids_app_provider_for(proto)` | `ids_app.c` | 封闭表，按枚举 O(1) 查找；无提供者的协议返回 NULL |
+| `ids_buffer_put()` | `ids_app.h` | 提供者写缓冲的唯一入口；拒绝 `IDS_BUF_RAW` 与越界 id |
+
+### 16.2 不变量（由类型与访问器强制）
+
+- **raw 不属于缓冲集**：引擎拥有 raw，每个切片恰好跑一次 raw pass。
+- **应用层缓冲永不回退到 raw**：`buffer_bytes()` 在"有缓冲集"时对 raw 直接返回
+  不可用，因此一次匹配不可能同时命中 raw 规则与应用层规则（不会重复告警）。
+- **提供者不分配内存**：槽位由引擎按 `slot_size` 预分配（每流槽位 × 2 方向），
+  无状态提供者（DNS）拿到 `NULL`。
+- **槽位回收必须重置提供者状态**（阶段 2 实现）。
+
+### 16.3 分期
+
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| 1 | 接缝骨架 + DNS 提供者（无状态）+ raw pass 统一 | ✅ |
+| 2 | TLS 提供者（`slot_size`/`owns_mask`/回收重置）+ 按需分配 | 待做 |
+| 3 | HTTP 提供者 | 待做 |
+| 4 | 删除 `struct ids_buffers`、三个翻译函数、`g_http`/`g_tls` | 待做 |
+
+每阶段结束时 ET Open 覆盖率必须保持不变（**39,947 / 51,841 = 77.1%**）——
+接缝重构不改变"规则集能评估什么"。
+
+### 16.4 阶段 1 顺带修掉的缺陷
+
+`ids_engine_inspect()` 对 DNS 提前返回，而那条路径给 raw 传的是 `NULL, 0`，
+于是**任何纯 `content:` 规则在 nDPI 判定为 DNS 的流上永远不会命中**（ET 里大量
+UDP/53 规则属于这一类）。现在 DNS 走同一条"提供者 → 应用层 pass → raw pass"，
+`test_raw_rules_on_dns_flow` 钉住它（raw 规则与 `dns_query` 规则各命中一次，
+不重复）。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

@@ -72,3 +72,5 @@ credentials*.json
 # Fuzz findings (crash inputs) and fuzz build dir
 fuzz-findings/
 build-fuzz/
+# scratch files used while writing a commit message
+.commit_msg.txt

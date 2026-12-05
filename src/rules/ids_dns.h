@@ -28,6 +28,13 @@
 extern "C" {
 #endif
 
+/**
+ * App-layer buffer provider for DNS (stateless: one message per datagram).
+ * The engine looks it up by IDS_RULE_APP_DNS; ids_app.c references it.
+ */
+struct ids_app_provider;
+extern const struct ids_app_provider ids_dns_provider;
+
 #define IDS_DNS_NAME_MAX    256
 #define IDS_DNS_HDR_LEN     12
 

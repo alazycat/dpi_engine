@@ -49,6 +49,19 @@ static struct ids_packet pkt_of(const char *text)
     return pkt;
 }
 
+/** Offer one buffer to the matcher, the way a provider does */
+static void put(struct ids_buffer_set *set, enum ids_buffer id,
+                const void *buf, size_t len)
+{
+    if (buf == NULL || len == 0) {
+        return;
+    }
+    set->buf[id] = buf;
+    set->len[id] = len;
+    set->mask |= 1u << id;
+}
+
+
 /** Build a rule set from one rule and match @p payload against it */
 static int match_one(const char *rule, struct ids_packet pkt,
                      struct ids_match_hit *hit)
@@ -672,7 +685,7 @@ static void test_sticky_buffers(void **state)
     struct ids_ruleset *rs = ids_ruleset_create();
     struct ids_load_stats stats;
     struct ids_packet pkt;
-    struct ids_buffers bufs;
+    struct ids_buffer_set bufs;
     struct ids_match_hit hits[IDS_MAX_ALERTS];
     static const uint8_t uri[] = "/admin/login.php?id=1";
     static const uint8_t host[] = "evil.example";
@@ -719,16 +732,11 @@ static void test_sticky_buffers(void **state)
     /* HTTP message pass: the five buffer rules fire, the RAW one does not
      * (its buffer is not offered in this pass) */
     memset(&bufs, 0, sizeof(bufs));
-    bufs.http_uri = uri;
-    bufs.http_uri_len = sizeof(uri) - 1;
-    bufs.http_host = host;
-    bufs.http_host_len = sizeof(host) - 1;
-    bufs.http_ua = ua;
-    bufs.http_ua_len = sizeof(ua) - 1;
-    bufs.http_method = method;
-    bufs.http_method_len = sizeof(method) - 1;
-    bufs.http_header = hdr;
-    bufs.http_header_len = sizeof(hdr) - 1;
+    put(&bufs, IDS_BUF_HTTP_URI, uri, sizeof(uri) - 1);
+    put(&bufs, IDS_BUF_HTTP_HOST, host, sizeof(host) - 1);
+    put(&bufs, IDS_BUF_HTTP_UA, ua, sizeof(ua) - 1);
+    put(&bufs, IDS_BUF_HTTP_METHOD, method, sizeof(method) - 1);
+    put(&bufs, IDS_BUF_HTTP_HEADER, hdr, sizeof(hdr) - 1);
     pkt.buffers = &bufs;
     assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 5);
     {
@@ -754,7 +762,7 @@ static void test_dotted_buffers_and_urilen(void **state)
     struct ids_ruleset *rs = ids_ruleset_create();
     struct ids_load_stats stats;
     struct ids_packet pkt;
-    struct ids_buffers bufs;
+    struct ids_buffer_set bufs;
     struct ids_match_hit hits[IDS_MAX_ALERTS];
     static const uint8_t uri[] = "/a/very/long/target.php";
     static const uint8_t host[] = "evil.example";
@@ -808,20 +816,13 @@ static void test_dotted_buffers_and_urilen(void **state)
     assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
 
     memset(&bufs, 0, sizeof(bufs));
-    bufs.http_uri = uri;
-    bufs.http_uri_len = sizeof(uri) - 1;
-    bufs.http_host = host;
-    bufs.http_host_len = sizeof(host) - 1;
-    bufs.http_ua = ua;
-    bufs.http_ua_len = sizeof(ua) - 1;
-    bufs.http_method = method;
-    bufs.http_method_len = sizeof(method) - 1;
-    bufs.http_stat_code = status;
-    bufs.http_stat_code_len = sizeof(status) - 1;
-    bufs.http_cookie = cookie;
-    bufs.http_cookie_len = sizeof(cookie) - 1;
-    bufs.http_header = hdr;
-    bufs.http_header_len = sizeof(hdr) - 1;
+    put(&bufs, IDS_BUF_HTTP_URI, uri, sizeof(uri) - 1);
+    put(&bufs, IDS_BUF_HTTP_HOST, host, sizeof(host) - 1);
+    put(&bufs, IDS_BUF_HTTP_UA, ua, sizeof(ua) - 1);
+    put(&bufs, IDS_BUF_HTTP_METHOD, method, sizeof(method) - 1);
+    put(&bufs, IDS_BUF_HTTP_STAT_CODE, status, sizeof(status) - 1);
+    put(&bufs, IDS_BUF_HTTP_COOKIE, cookie, sizeof(cookie) - 1);
+    put(&bufs, IDS_BUF_HTTP_HEADER, hdr, sizeof(hdr) - 1);
 
     memset(&pkt, 0, sizeof(pkt));
     pkt.payload = hdr;
@@ -848,7 +849,7 @@ static void test_bsize_and_extra_buffers(void **state)
     struct ids_ruleset *rs = ids_ruleset_create();
     struct ids_load_stats stats;
     struct ids_packet pkt;
-    struct ids_buffers bufs;
+    struct ids_buffer_set bufs;
     struct ids_match_hit hits[IDS_MAX_ALERTS];
     static const uint8_t uri[] = "/short";
     static const uint8_t ct[] = "application/x-msdownload";
@@ -884,16 +885,11 @@ static void test_bsize_and_extra_buffers(void **state)
     assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
 
     memset(&bufs, 0, sizeof(bufs));
-    bufs.http_uri = uri;
-    bufs.http_uri_len = sizeof(uri) - 1;
-    bufs.http_content_type = ct;
-    bufs.http_content_type_len = sizeof(ct) - 1;
-    bufs.http_request_line = line;
-    bufs.http_request_line_len = sizeof(line) - 1;
-    bufs.http_header_names = names;
-    bufs.http_header_names_len = sizeof(names) - 1;
-    bufs.http_method = method;
-    bufs.http_method_len = sizeof(method) - 1;
+    put(&bufs, IDS_BUF_HTTP_URI, uri, sizeof(uri) - 1);
+    put(&bufs, IDS_BUF_HTTP_CONTENT_TYPE, ct, sizeof(ct) - 1);
+    put(&bufs, IDS_BUF_HTTP_REQUEST_LINE, line, sizeof(line) - 1);
+    put(&bufs, IDS_BUF_HTTP_HEADER_NAMES, names, sizeof(names) - 1);
+    put(&bufs, IDS_BUF_HTTP_METHOD, method, sizeof(method) - 1);
 
     memset(&pkt, 0, sizeof(pkt));
     pkt.payload = line;
@@ -919,7 +915,7 @@ static void test_dns_query_and_dotprefix(void **state)
     struct ids_ruleset *rs = ids_ruleset_create();
     struct ids_load_stats stats;
     struct ids_packet pkt;
-    struct ids_buffers bufs;
+    struct ids_buffer_set bufs;
     struct ids_match_hit hits[IDS_MAX_ALERTS];
     static const uint8_t qname[] = "not-evil.example.com";
     static const uint8_t qname2[] = "sub.evil.example.com";
@@ -940,8 +936,7 @@ static void test_dns_query_and_dotprefix(void **state)
     assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
 
     memset(&bufs, 0, sizeof(bufs));
-    bufs.dns_query = qname;
-    bufs.dns_query_len = sizeof(qname) - 1;
+    put(&bufs, IDS_BUF_DNS_QUERY, qname, sizeof(qname) - 1);
 
     memset(&pkt, 0, sizeof(pkt));
     pkt.payload = qname;
@@ -954,8 +949,7 @@ static void test_dns_query_and_dotprefix(void **state)
     assert_int_equal(hits[0].sid, 190);
 
     /* A real label boundary fires both */
-    bufs.dns_query = qname2;
-    bufs.dns_query_len = sizeof(qname2) - 1;
+    put(&bufs, IDS_BUF_DNS_QUERY, qname2, sizeof(qname2) - 1);
     assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 2);
 
     /* Same buffers on a flow that is not DNS: no rule may fire */
