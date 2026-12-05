@@ -37,6 +37,14 @@ extern "C" {
 
 /* TLS */
 #define DPI_META_TLS_CERT_FIELD_LEN     256         /**< Certificate issuer/subject */
+#define DPI_META_TLS_FINGERPRINT_LEN    33          /**< 32 hex chars + NUL (JA3/JA3S) */
+#define DPI_META_TLS_JA4_LEN            38          /**< 36 chars + NUL (JA4) */
+#define DPI_META_TLS_ALPN_LEN           32          /**< ALPN protocol id */
+
+/* meta_tls_state_t.cert_flags */
+#define DPI_TLS_CERT_SELF_SIGNED        0x01        /**< subject == issuer */
+#define DPI_TLS_CERT_EXPIRED            0x02        /**< notAfter is in the past */
+#define DPI_TLS_CERT_SHA1_KNOWN         0x04        /**< nDPI extracted the SHA1 fp */
 
 /* DNS */
 #define DPI_META_DNS_MAX_RSP_ADDRS      16          /**< Response IP address slots */
@@ -289,6 +297,17 @@ typedef struct meta_tls_state {
     uint16_t cipher_suite;          /**< Cipher suite ID */
     uint8_t tls_version;            /**< TLS version: 0x12=1.2, 0x13=1.3 */
     uint8_t validation;             /**< Certificate validation result */
+
+    /* Fingerprints (all lowercase hex, "" when not available) */
+    char ja3[DPI_META_TLS_FINGERPRINT_LEN];     /**< Client JA3 (we compute it) */
+    char ja3s[DPI_META_TLS_FINGERPRINT_LEN];    /**< Server JA3S (from nDPI) */
+    char ja4[DPI_META_TLS_JA4_LEN];             /**< Client JA4 (from nDPI) */
+    char alpn[DPI_META_TLS_ALPN_LEN];           /**< Negotiated ALPN */
+
+    /* Leaf certificate facts */
+    uint32_t cert_not_before;       /**< Unix time, 0 = unknown */
+    uint32_t cert_not_after;        /**< Unix time, 0 = unknown */
+    uint8_t cert_flags;             /**< DPI_TLS_CERT_* bits */
 } meta_tls_state_t;
 
 /* ============================================================================

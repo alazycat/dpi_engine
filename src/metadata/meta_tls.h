@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #include <ndpi/ndpi_api.h>
 
@@ -31,6 +32,29 @@ const metadata_handler_t *meta_tls_get_handler(void);
  * ============================================================================ */
 
 int meta_tls_extract(struct ndpi_flow_struct *ndpi_flow, void *output, void *state);
+
+/**
+ * @brief Incremental handler: reassemble the ClientHello and count the
+ *        server side (the certificate arrives there)
+ */
+int meta_tls_process_packet(const uint8_t *payload, uint16_t payload_len,
+                            bool is_from_client, void *state);
+
+/**
+ * @brief Build the JA3 string for one ClientHello handshake message
+ *
+ * Exposed for unit tests and fuzz targets: takes the handshake message
+ * (type byte 1 + 3-byte length + body), not the TLS record.
+ *
+ * @param msg Handshake message bytes
+ * @param len Available bytes
+ * @param out "version,ciphers,extensions,curves,point_formats"
+ * @param out_size Capacity of @p out
+ * @return DPI_SUCCESS, -DPI_EINVAL for malformed/truncated input,
+ *         -DPI_ENOMEM when the string does not fit (never a partial hash)
+ */
+int meta_tls_ja3_string(const uint8_t *msg, size_t len, char *out,
+                        size_t out_size);
 
 int meta_tls_to_json(const void *meta, char *buf, size_t size);
 

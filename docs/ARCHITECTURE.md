@@ -264,7 +264,7 @@ void dpi_flow_destroy(struct dpi_flow *flow);
 - 元数据格式化输出
 - 支持的元数据类型：
   - HTTP: URL, User-Agent, Content-Type, Host
-  - TLS: SNI, 证书信息, 加密套件
+  - TLS: SNI, 证书信息, 加密套件, JA3/JA3S/JA4 指纹, ALPN, 证书自签/过期标记
   - DNS: 查询域名, 响应IP（A/AAAA，`response_ips[]`）
   - SMTP: 发件人, 收件人
   - FTP: 用户名, 文件名

@@ -117,8 +117,10 @@ static void exercise_handler(const metadata_handler_t *handler,
 
     /* Chunk sizes come from the payload so frame splits are exercised at
      * arbitrary offsets, alternating client/server like a real flow.
-     * Batch handlers (HTTP/TLS/DNS) have no process_packet: their extract
-     * still runs below, against the zeroed nDPI flow. */
+     * Batch handlers (HTTP/DNS) have no process_packet: their extract
+     * still runs below, against the zeroed nDPI flow. TLS does have one
+     * (ClientHello reassembly + JA3), which is why the direction has to
+     * alternate for its state to settle. */
     while (handler->process_packet != NULL && off < len) {
         size_t chunk = 1 + (size_t)(data[off] % META_MAX_CHUNK);
 
