@@ -84,7 +84,7 @@ dpi_engine/
 │   │   ├── ipc_ring.c/h           # DPDK Ring实现
 │   │   └── ipc_msg.c/h            # 消息定义
 │   │
-│   ├── parser/                    # 共享载荷解析层
+│   ├── parser/                    # 共享载荷解析层（含 TLS 证书链解析）
 │   │   ├── http_parser.c/h        # HTTP 请求/响应解析、multipart、chunked 解码（阶段 9）
 │   │   └── ftp_parser.c/h         # FTP 控制行解析（RETR/STOR/PORT/227/150）
 │   │
@@ -264,7 +264,7 @@ void dpi_flow_destroy(struct dpi_flow *flow);
 - 元数据格式化输出
 - 支持的元数据类型：
   - HTTP: URL, User-Agent, Content-Type, Host
-  - TLS: SNI, 证书信息, 加密套件, JA3/JA3S/JA4 指纹, ALPN, 证书自签/过期标记
+  - TLS: SNI, 证书信息, 加密套件, JA3/JA3S/JA4 指纹, ALPN, 证书链（subject/issuer/有效期/自签标记，TLS 1.3 加密不可见）
   - DNS: 查询域名, 响应IP（A/AAAA，`response_ips[]`）
   - SMTP: 发件人, 收件人
   - FTP: 用户名, 文件名

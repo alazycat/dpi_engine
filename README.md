@@ -17,7 +17,7 @@ DPI Engine 是一个高性能的应用层协议解析引擎，专为网络流量
 | 功能 | 说明 |
 |------|------|
 | **DPI（深度包检测）** | 识别 450+ Layer-7 协议（HTTP、TLS、DNS、FTP、SMTP 等） |
-| **元数据提取** | 提取 HTTP URL、TLS SNI/证书（含 JA3/JA3S/JA4 指纹）、DNS 查询（含响应 IP）等关键信息，支持 JSONL 结构化输出 |
+| **元数据提取** | 提取 HTTP URL、TLS SNI/证书链（含 JA3/JA3S/JA4 指纹）、DNS 查询（含响应 IP）等关键信息，支持 JSONL 结构化输出 |
 | **IP 分片重组** | Per-worker IPv4/IPv6 分片重组（IPv6 遵循 RFC 5722 重叠弃整任务） |
 | **文件还原** | 独立进程重组和还原传输中的文件 |
 | **高性能 IPC** | 基于 DPDK Ring 的零拷贝进程间通信 |

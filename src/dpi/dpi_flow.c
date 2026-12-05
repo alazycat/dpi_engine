@@ -277,9 +277,10 @@ static void flow_entry_extract_metadata_buf(struct dpi_flow_entry *entry,
                                             bool is_from_client)
 {
     metadata_result_t meta;
-    /* TLS events carry SNI + issuer + subject + fingerprints; JSON
-     * escaping can double the string fields, so 1024 was tight. */
-    char json[2048];
+    /* TLS events carry SNI + fingerprint + leaf + a 3-certificate chain;
+     * JSON escaping can double the string fields, so this has to hold the
+     * worst case without truncating (to_json returns ENOMEM if it cannot). */
+    char json[4096];
     char key_str[160];
     int ret;
 

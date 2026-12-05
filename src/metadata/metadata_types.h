@@ -17,6 +17,7 @@
 
 #include "dpi_const.h"
 #include "dpi_ip_types.h"
+#include "parser/tls_cert.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -308,6 +309,10 @@ typedef struct meta_tls_state {
     uint32_t cert_not_before;       /**< Unix time, 0 = unknown */
     uint32_t cert_not_after;        /**< Unix time, 0 = unknown */
     uint8_t cert_flags;             /**< DPI_TLS_CERT_* bits */
+
+    /* Certificate chain from our own parse of the Certificate message
+     * (empty for TLS 1.3, which encrypts it). chain.cert[0] is the leaf. */
+    struct tls_cert_chain chain;
 } meta_tls_state_t;
 
 /* ============================================================================

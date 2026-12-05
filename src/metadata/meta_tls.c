@@ -42,8 +42,12 @@
 #define TLS_CONTENT_HANDSHAKE   22      /* TLS record content type */
 #define TLS_HANDSHAKE_CLIENT_HELLO 1
 
-/** ClientHello reassembly buffer: a typical CH is 200-600 bytes */
-#define TLS_CH_MAX              (4 * 1024)
+/** ClientHello reassembly buffer: 2 KiB covers a modern browser CH
+ * (Chrome with a post-quantum key share is ~1.7 KiB); larger ones simply
+ * get no JA3. The metadata state pool is sized by the largest handler
+ * state and multiplied by state_pool_size (50k by default), so this buffer
+ * is deliberately not larger. */
+#define TLS_CH_MAX              (2 * 1024)
 /** JA3 string scratch: ~200 ciphers/extensions would exceed this; we stop */
 #define TLS_JA3_STR_MAX         1200
 /** Items per JA3 list (ciphers, extensions, curves, point formats) */
@@ -60,6 +64,7 @@ struct meta_tls_flow_state {
     char ja3[DPI_META_TLS_FINGERPRINT_LEN];
     uint8_t server_payloads;
     uint32_t server_bytes;
+    struct tls_cert_stream cert;    /**< incremental Certificate scanner */
 };
 
 /* ============================================================================
@@ -388,6 +393,13 @@ int meta_tls_process_packet(const uint8_t *payload, uint16_t payload_len,
     } else {
         st->server_payloads++;
         st->server_bytes += payload_len;
+        /* Incremental: TLS 1.2 servers put the whole handshake in one
+         * multi-kilobyte record, so the certificate is never contiguous
+         * in a single packet. */
+        if (st->cert.result == TLS_CERT_SCAN_MORE) {
+            (void)tls_cert_stream_feed(&st->cert, payload, payload_len,
+                                       (uint32_t)time(NULL));
+        }
     }
     return DPI_SUCCESS;
 }
@@ -402,6 +414,11 @@ static bool tls_handshake_settled(const struct ndpi_flow_struct *ndpi_flow,
     }
     if (st == NULL) {
         return true;                    /* no state: batch mode, do not wait */
+    }
+    if (st->cert.result != TLS_CERT_SCAN_MORE) {
+        /* Certificate scanned (or provably unavailable: TLS 1.3), so the
+         * bounded wait below is not needed. */
+        return true;
     }
     if (st->server_payloads >= TLS_SERVER_WAIT_PAYLOADS) {
         return true;
@@ -483,6 +500,10 @@ int meta_tls_extract(struct ndpi_flow_struct *ndpi_flow, void *output,
                     sizeof(tls->alpn));
     }
 
+    if (st != NULL && st->cert.result == TLS_CERT_SCAN_FOUND) {
+        tls->chain = st->cert.chain;
+    }
+
     return DPI_SUCCESS;
 }
 
@@ -551,6 +572,27 @@ int meta_tls_to_json(const void *meta, char *buf, size_t size)
                        tls->cert_not_before, tls->cert_not_after,
                        tls->cert_flags);
     }
+    if (tls->chain.count > 0) {
+        int i;
+
+        off = json_add(buf, size, off, ",\"chain\":[");
+        for (i = 0; i < (int)tls->chain.count && off >= 0; i++) {
+            const struct tls_cert_entry *e = &tls->chain.cert[i];
+            char subj[256];
+            char iss[256];
+
+            dpi_json_escape(e->subject, subj, sizeof(subj));
+            dpi_json_escape(e->issuer, iss, sizeof(iss));
+            off = json_add(buf, size, off,
+                           "%s{\"subject\":\"%s\",\"issuer\":\"%s\","
+                           "\"not_before\":%u,\"not_after\":%u,"
+                           "\"flags\":%u}",
+                           (i == 0) ? "" : ",", subj, iss, e->not_before,
+                           e->not_after, e->flags);
+        }
+        off = json_add(buf, size, off, "]");
+    }
+
     off = json_add(buf, size, off, "}");
     if (off < 0) {
         buf[0] = '\0';

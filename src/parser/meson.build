@@ -5,4 +5,5 @@
 parser_sources = files(
   'http_parser.c',
   'ftp_parser.c',
+  'tls_cert.c',
 )

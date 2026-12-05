@@ -56,6 +56,7 @@ FUZZ_REPORT_STATS=1 scripts/run_fuzz.sh 0 -V
 | `tests/fuzz/fuzz_scan_dlp.c` | L3 敏感数据扫描：9 条手写扫描器 + 校验算法（身份证/Luhn/日期）+ 关键词表 |
 | `tests/fuzz/fuzz_scan_ac.c` | Aho-Corasick 自动机：模式表建表 + 扫描；除崩溃外还断言「上报命中必须真在原位」的语义不变量 |
 | `tests/fuzz/fuzz_meta.c` | 11 个协议元数据解析器（HTTP/TLS/DNS/SMTP/FTP/SSH/MySQL/PostgreSQL/Redis/Modbus/MQTT） |
+| `tests/fuzz/fuzz_tls_cert.c` | TLS Certificate 消息 + X.509 DER 链解析器：报文框架、DER 前缀、记录流按任意分片喂入；断言解析结果自洽（unparsed 不得带值、有效期不得倒挂、自签必须 subject==issuer） |
 | `tests/fuzz/fuzz_file_magic.c` | 魔数表（含非零偏移签名、掩码比较、文本/JSON 启发式、扩展名/MIME 字符串查表） |
 | `tests/fuzz/meson.build` | `-Denable_fuzz=true` 时构建 |
 | `scripts/run_fuzz.sh` | 一键配置 + 构建 + 运行 |
@@ -185,6 +186,7 @@ fuzz 进程需要 `rte_eal_init`（hugepage/root）。现由
 | 2026-12-04 | `fuzz_meta` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 490 exec/s |
 | 2026-12-04 | `fuzz_file_magic` | 20 000 | 0 crash / 0 timeout / 0 failure，~2 690 exec/s |
 | 2026-12-04 | `fuzz_scan_ac` | 20 000 | 0 crash / 0 timeout / 0 failure，~1 890 exec/s |
+| 2026-12-05 | `fuzz_tls_cert` | 5 000 | 0 crash / 0 timeout / 0 failure，~2 990 exec/s |
 
 开发期 harness 自身被 ASan 抓到 2 个缺陷（内置语料数组少一个槽位越界写；变异器 base/len 取自不同语料下标导致堆越界读），均已修复——这也是检测链路有效的证据。
 
