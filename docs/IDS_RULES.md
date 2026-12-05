@@ -345,6 +345,14 @@ sticky buffer，content 继承它。**每种缓冲一组自动机**（大小写�
 | `http_user_agent` | `User-Agent:` 值 |
 | `http_method` | 方法（GET/POST/...） |
 | `http_header` / `http_raw_header` | 整个头部块（含 CRLF） |
+| `http_stat_code` / `http.stat_code` | 响应码（3 位文本） |
+| `http_cookie` / `http.cookie` | `Cookie:` 值 |
+| `http_content_type` / `http.content_type` | `Content-Type:` 值 |
+| `http_request_line` / `http.request_line` | 起始行（不含 CRLF） |
+| `http_header_names` / `http.header_names` | 头部名列表（每项后跟 CRLF，不含冒号与值） |
+
+另外两个"作用于当前缓冲"的检查项：`urilen`（URI 长度）与 `bsize`（锚所在
+缓冲的长度），操作符与 `dsize` 相同（`N`/`>N`/`<N`/`N<>M`）。
 
 `alert http ...` 在规则头里被接受，并标记 `IDS_RULE_APP_HTTP`：这类规则**只在
 应用层 pass 里评估**（`pkt->buffers != NULL`），永远不会去扫裸字节。
@@ -375,8 +383,8 @@ sticky buffer，content 继承它。**每种缓冲一组自动机**（大小写�
 
 | 组 | 覆盖 |
 |---|---|
-| `test_ids_http`（6 例） | 请求/响应字段、逐字节分片、消息体跳过（体内含 CRLFCRLF 不会误判）、超长头部丢弃后可恢复、参数守卫 |
-| `test_ids_rule`（23 → 24 例） | `test_sticky_buffers`：raw pass 只命中 raw 规则、message pass 只命中 5 条缓冲规则；`alert http` 只在应用层 pass 评估 |
+| `test_ids_http`（6 例） | 请求/响应字段（含 Content-Type / 起始行 / 头部名列表）、逐字节分片、消息体跳过（体内含 CRLFCRLF 不会误判）、超长头部丢弃后可恢复、参数守卫 |
+| `test_ids_rule`（24 → 25 例） | `test_sticky_buffers`：raw pass 只命中 raw 规则、message pass 只命中 5 条缓冲规则；`alert http` 只在应用层 pass 评估 |
 | `test_ids_engine`（4 → 5 例） | `http_uri` 跨两段拼齐后命中 sid 2000、`http_host` 命中 sid 2001，`http_messages >= 1` |
 | `test_ids_stream`（7 例） | 回调新增 `new_len`，测试断言"调用方必须能区分新增字节与 overlap" |
 
@@ -396,9 +404,9 @@ sticky buffer，content 继承它。**每种缓冲一组自动机**（大小写�
 P2 闭环（§11）落地后重测，并顺带修了报告本身的可用性（拒绝原因表 16 → 64 项，
 之前 2.3 万条被折叠进 `other`，掩盖了真实分布）：
 
-| | 之前（P1 后） | **现在（P2 后）** |
-|---|---:|---:|
-| 可用规则 | 2,254（4.3%） | **11,219（21.6%）** |
+| | P1 后 | P2 后 | **P3a 后** |
+|---|---:|---:|---:|
+| 可用规则 | 2,254（4.3%） | 11,219（21.6%） | **12,822（24.7%）** |
 
 **关键发现**：ET Open 用的是 **Suricata 6 的点号写法**（`http.method`
 7,678、`http.uri` 5,201、`http.host` 3,268、`http.user_agent` 1,002、
@@ -411,23 +419,20 @@ P2 闭环（§11）落地后重测，并顺带修了报告本身的可用性（�
 | 拦截原因 | 条数 | 说明 |
 |---|---:|---|
 | **app-proto** | 24,208 | `alert tls`/`dns`/`smtp`/`ftp`/`smb`/`dcerpc`… —— 下一个大块 |
-| pcre | 4,545 | P2 之前只有 9 条：应用层规则通了之后才露出来 |
-| http.request_body | 2,482 | 需要消息体缓冲 |
-| bsize | 1,559 | 与 dsize 同形，作用于当前缓冲 |
-| file_data / file.data | 2,158 | 需要消息体缓冲 |
+| pcre | 4,785 | 应用层规则通了之后才露出来 |
+| http.request_body | 3,540 | 需要消息体缓冲 |
+| file_data / file.data | 2,426 | 需要消息体缓冲 |
 | syntax | 1,101 | 待查（下一步抓样例） |
-| http.header_names | 1,008 | 头部名列表缓冲 |
-| threshold | 640 | 告警降噪 |
-| http.content_type | 545 | 再一个头部字段缓冲 |
-| http.response_body | 481 | 消息体 |
-| http.request_line | 316 | 起始行缓冲 |
-| byte_test / isdataat / stream_size / byte_jump | 835 | 零头 |
+| threshold | 686 | 告警降噪 |
+| http.response_body | 510 | 消息体 |
+| byte_test / isdataat / stream_size / byte_jump | 842 | 零头 |
+| http.content_len | 103 | 另一个头部字段 |
 
 ### 12.1 由此确定的顺序
 
 | 优先级 | 工作 | 预期 |
 |---|---|---|
-| P3a | `bsize` + `http.content_type` + `http.request_line` + `http.header_names` | +3.4k（全部复用现有缓冲/匹配机构） |
+| ~~P3a~~ | ~~`bsize` + `http.content_type` + `http.request_line` + `http.header_names`~~ | ✅ 实测 +1,603（24.7%）：四项目标合计 3.4k，但其中约一半还带别的未支持选项 |
 | P3b | 消息体缓冲（`http.request_body`/`response_body`/`file_data`）：需要保留 body + chunked 解码 | +4.8k |
 | P3c | `pcre`（Hyperscan 或 PCRE2） | +4.5k |
 | P2b | **TLS / DNS 事务**（`tls_sni`、`dns_query`；证书链与 JA3 已就绪） | +24k（最大单块） |

@@ -40,6 +40,7 @@ extern "C" {
 #define IDS_HTTP_URI_MAX        (2 * 1024)
 #define IDS_HTTP_METHOD_MAX     16
 #define IDS_HTTP_VALUE_MAX      512
+#define IDS_HTTP_NAMES_MAX      2048     /**< Header-name list buffer */
 
 /** One parsed message, valid only during the callback */
 struct ids_http_msg {
@@ -54,6 +55,13 @@ struct ids_http_msg {
     size_t user_agent_len;
     const uint8_t *cookie;          /**< Cookie header value */
     size_t cookie_len;
+    const uint8_t *content_type;    /**< Content-Type header value */
+    size_t content_type_len;
+    const uint8_t *start_line;      /**< Request/response line, no CRLF */
+    size_t start_line_len;
+    /** Header names only, each followed by CRLF (Suricata http_header_names) */
+    const uint8_t *header_names;
+    size_t header_names_len;
     const uint8_t *header;          /**< Whole header block, CRLF separated */
     size_t header_len;
 };
@@ -61,6 +69,7 @@ struct ids_http_msg {
 /** Per-direction parser state (zeroed before the first feed) */
 struct ids_http_stream {
     uint8_t hdr[IDS_HTTP_HEADER_MAX];
+    uint8_t names[IDS_HTTP_NAMES_MAX];  /**< Scratch for the names buffer */
     uint32_t len;
     /* Bytes still to skip before the next message can start (body) */
     uint64_t skip;

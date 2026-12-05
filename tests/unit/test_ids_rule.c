@@ -837,6 +837,76 @@ static void test_dotted_buffers_and_urilen(void **state)
     ids_ruleset_free(rs);
 }
 
+/* bsize (length of the anchor buffer) and the three buffers added after the
+ * second coverage measurement. */
+static void test_bsize_and_extra_buffers(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_packet pkt;
+    struct ids_buffers bufs;
+    struct ids_match_hit hits[IDS_MAX_ALERTS];
+    static const uint8_t uri[] = "/short";
+    static const uint8_t ct[] = "application/x-msdownload";
+    static const uint8_t line[] = "GET /short HTTP/1.1";
+    static const uint8_t names[] = "Host\r\nUser-Agent\r\nContent-Type\r\n";
+    static const uint8_t method[] = "GET";
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    /* URI is 6 bytes: >5 fires, <5 does not */
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"b1\"; http_uri; bsize:>5; "
+                                         "content:\"short\"; sid:180;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"b2\"; http_uri; bsize:<5; "
+                                         "content:\"short\"; sid:181;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"ct\"; http.content_type; "
+                                         "content:\"msdownload\"; sid:182;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"rl\"; http.request_line; "
+                                         "content:\"GET /short\"; sid:183;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"hn\"; http.header_names; "
+                                         "content:\"Content-Type|0d 0a|\"; "
+                                         "sid:184;)", &stats), DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 5);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    memset(&bufs, 0, sizeof(bufs));
+    bufs.http_uri = uri;
+    bufs.http_uri_len = sizeof(uri) - 1;
+    bufs.http_content_type = ct;
+    bufs.http_content_type_len = sizeof(ct) - 1;
+    bufs.http_request_line = line;
+    bufs.http_request_line_len = sizeof(line) - 1;
+    bufs.http_header_names = names;
+    bufs.http_header_names_len = sizeof(names) - 1;
+    bufs.http_method = method;
+    bufs.http_method_len = sizeof(method) - 1;
+
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.payload = line;
+    pkt.len = sizeof(line) - 1;
+    pkt.buffers = &bufs;
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 4);
+    {
+        int i;
+
+        for (i = 0; i < 4; i++) {
+            assert_true(hits[i].sid != 181);    /* bsize:<5 must not fire */
+        }
+    }
+
+    ids_ruleset_free(rs);
+}
+
 /* ============================================================================
  * Loader
  * ============================================================================ */
@@ -969,6 +1039,7 @@ int main(void)
         cmocka_unit_test(test_variable_expansion),
         cmocka_unit_test(test_sticky_buffers),
         cmocka_unit_test(test_dotted_buffers_and_urilen),
+        cmocka_unit_test(test_bsize_and_extra_buffers),
         cmocka_unit_test(test_real_world_syntax),
         cmocka_unit_test(test_case_sensitivity),
         cmocka_unit_test(test_offset_depth),

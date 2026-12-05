@@ -379,6 +379,12 @@ static int match_http_message(struct match_job *job,
     }
     buffers.http_cookie = msg->cookie;
     buffers.http_cookie_len = msg->cookie_len;
+    buffers.http_content_type = msg->content_type;
+    buffers.http_content_type_len = msg->content_type_len;
+    buffers.http_request_line = msg->start_line;
+    buffers.http_request_line_len = msg->start_line_len;
+    buffers.http_header_names = msg->header_names;
+    buffers.http_header_names_len = msg->header_names_len;
     if (msg->is_request) {
         buffers.http_method = (const uint8_t *)msg->method;
         buffers.http_method_len = strlen(msg->method);

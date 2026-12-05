@@ -73,6 +73,10 @@ struct ids_rule {
     bool has_dsize;
     uint32_t dsize_min;
     uint32_t dsize_max;
+    /* bsize: length of the buffer the rule's content is anchored on */
+    bool has_bsize;
+    uint32_t bsize_min;
+    uint32_t bsize_max;
     /* urilen: length of the request URI buffer */
     bool has_urilen;
     uint32_t urilen_min;
@@ -708,6 +712,35 @@ static bool parse_dsize(const char *val, struct ids_rule *rule)
     return true;
 }
 
+static bool parse_bsize(const char *val, struct ids_rule *rule)
+{
+    const char *op = strstr(val, "<>");
+
+    rule->has_bsize = true;
+    if (op != NULL) {
+        rule->bsize_min = (uint32_t)strtoul(val, NULL, 10);
+        rule->bsize_max = (uint32_t)strtoul(op + 2, NULL, 10);
+        return rule->bsize_min <= rule->bsize_max;
+    }
+    if (val[0] == '>') {
+        rule->bsize_min = (uint32_t)strtoul(val + 1, NULL, 10) + 1;
+        rule->bsize_max = 0xFFFFFFFFu;
+        return true;
+    }
+    if (val[0] == '<') {
+        unsigned long m = strtoul(val + 1, NULL, 10);
+
+        if (m == 0) {
+            return false;
+        }
+        rule->bsize_min = 0;
+        rule->bsize_max = (uint32_t)(m - 1);
+        return true;
+    }
+    rule->bsize_min = rule->bsize_max = (uint32_t)strtoul(val, NULL, 10);
+    return true;
+}
+
 static bool parse_urilen(const char *val, struct ids_rule *rule)
 {
     const char *op = strstr(val, "<>");
@@ -949,6 +982,25 @@ static int apply_option(struct ids_rule *rule, const char *key,
     if (strcmp(key, "http_cookie") == 0 || strcmp(key, "http.cookie") == 0) {
         rule->sticky = IDS_BUF_HTTP_COOKIE;
         return 1;
+    }
+    if (strcmp(key, "http_content_type") == 0 ||
+        strcmp(key, "http.content_type") == 0) {
+        rule->sticky = IDS_BUF_HTTP_CONTENT_TYPE;
+        return 1;
+    }
+    if (strcmp(key, "http_request_line") == 0 ||
+        strcmp(key, "http.request_line") == 0) {
+        rule->sticky = IDS_BUF_HTTP_REQUEST_LINE;
+        return 1;
+    }
+    if (strcmp(key, "http_header_names") == 0 ||
+        strcmp(key, "http.header_names") == 0) {
+        rule->sticky = IDS_BUF_HTTP_HEADER_NAMES;
+        return 1;
+    }
+    if (strcmp(key, "bsize") == 0) {
+        /* Same operator set as dsize, applied to the anchor buffer */
+        return parse_bsize(val, rule) ? 1 : -1;
     }
     if (strcmp(key, "urilen") == 0) {
         /* Same operator set as dsize, applied to the URI buffer */
@@ -1662,6 +1714,15 @@ static const uint8_t *buffer_bytes(const struct ids_packet *pkt, uint8_t which,
     case IDS_BUF_HTTP_COOKIE:
         *len = b->http_cookie_len;
         return b->http_cookie;
+    case IDS_BUF_HTTP_CONTENT_TYPE:
+        *len = b->http_content_type_len;
+        return b->http_content_type;
+    case IDS_BUF_HTTP_REQUEST_LINE:
+        *len = b->http_request_line_len;
+        return b->http_request_line;
+    case IDS_BUF_HTTP_HEADER_NAMES:
+        *len = b->http_header_names_len;
+        return b->http_header_names;
     default:
         *len = 0;
         return NULL;
@@ -1718,6 +1779,21 @@ static bool rule_matches(const struct ids_rule *rule,
 
     if (rule->app_proto != IDS_RULE_APP_ANY && pkt->buffers == NULL) {
         return false;               /* needs the app-layer buffer pass */
+    }
+    if (rule->has_bsize) {
+        size_t bsize;
+        const uint8_t *bytes;
+
+        if (rule->anchor >= rule->content_count) {
+            return false;           /* bsize needs a buffer to measure */
+        }
+        bytes = buffer_bytes(pkt, rule->content[rule->anchor].buffer, &bsize);
+        if (bytes == NULL) {
+            return false;
+        }
+        if (bsize < rule->bsize_min || bsize > rule->bsize_max) {
+            return false;
+        }
     }
     if (rule->has_urilen) {
         size_t uri_len;

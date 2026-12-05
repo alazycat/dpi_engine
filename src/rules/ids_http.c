@@ -103,10 +103,12 @@ static bool content_length(const uint8_t *hdr, size_t hdr_len, uint64_t *out)
 
 /** Parse the start line and the header fields rules can address */
 static void parse_message(const uint8_t *hdr, size_t hdr_len,
-                          struct ids_http_msg *msg, uint64_t *body_len)
+                          struct ids_http_msg *msg, uint64_t *body_len,
+                          uint8_t *names, size_t names_cap)
 {
     size_t pos = 0;
     size_t line_end = 0;
+    size_t names_len = 0;
 
     memset(msg, 0, sizeof(*msg));
     msg->header = hdr;
@@ -116,6 +118,8 @@ static void parse_message(const uint8_t *hdr, size_t hdr_len,
            !(hdr[line_end] == '\r' && hdr[line_end + 1] == '\n')) {
         line_end++;
     }
+    msg->start_line = hdr;
+    msg->start_line_len = line_end;
 
     /* Request: METHOD SP target SP HTTP/x.y ; Response: HTTP/x.y SP code */
     if (hdr_len >= 5 && (memcmp(hdr, "HTTP/", 5) == 0)) {
@@ -207,11 +211,34 @@ static void parse_message(const uint8_t *hdr, size_t hdr_len,
                                "cookie")) {
                 msg->cookie = hdr + vstart;
                 msg->cookie_len = vlen;
+            } else if (name_is(hdr + line_start, colon - line_start,
+                               "content-type")) {
+                msg->content_type = hdr + vstart;
+                msg->content_type_len = vlen;
+            }
+            /* http_header_names: names only, each terminated by CRLF */
+            if (names != NULL && colon > line_start) {
+                size_t name_len = colon - line_start;
+                size_t trimmed = name_len;
+
+                while (trimmed > 0 && is_ows(hdr[line_start + trimmed - 1])) {
+                    trimmed--;
+                }
+                if (names_len + trimmed + 2 <= names_cap) {
+                    memcpy(names + names_len, hdr + line_start, trimmed);
+                    names_len += trimmed;
+                    names[names_len++] = '\r';
+                    names[names_len++] = '\n';
+                }
             }
         }
         pos += 2;
     }
 
+    if (names != NULL) {
+        msg->header_names = names;
+        msg->header_names_len = names_len;
+    }
     *body_len = 0;
     (void)content_length(hdr, hdr_len, body_len);
 }
@@ -261,7 +288,8 @@ int ids_http_feed(struct ids_http_stream *st, const uint8_t *buf, size_t len,
                 struct ids_http_msg msg;
                 uint64_t body_len = 0;
 
-                parse_message(st->hdr, st->len, &msg, &body_len);
+                parse_message(st->hdr, st->len, &msg, &body_len, st->names,
+                              sizeof(st->names));
                 st->messages++;
                 st->len = 0;
                 st->skip = body_len;

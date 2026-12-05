@@ -81,6 +81,9 @@ enum ids_buffer {
     IDS_BUF_HTTP_HEADER,    /**< Whole header block (http_header) */
     IDS_BUF_HTTP_STAT_CODE, /**< Response status digits (http_stat_code) */
     IDS_BUF_HTTP_COOKIE,    /**< Cookie header value (http_cookie) */
+    IDS_BUF_HTTP_CONTENT_TYPE, /**< Content-Type value */
+    IDS_BUF_HTTP_REQUEST_LINE, /**< Start line without CRLF */
+    IDS_BUF_HTTP_HEADER_NAMES, /**< Header names, each followed by CRLF */
     IDS_BUF_COUNT,
 };
 
@@ -271,6 +274,12 @@ struct ids_buffers {
     size_t http_stat_code_len;
     const uint8_t *http_cookie;
     size_t http_cookie_len;
+    const uint8_t *http_content_type;
+    size_t http_content_type_len;
+    const uint8_t *http_request_line;
+    size_t http_request_line_len;
+    const uint8_t *http_header_names;
+    size_t http_header_names_len;
 };
 
 /** Packet/flow facts a rule is evaluated against */

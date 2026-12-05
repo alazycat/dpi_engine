@@ -31,6 +31,9 @@ struct captured {
     char ua[256];
     unsigned status;
     size_t header_len;
+    char content_type[128];
+    char start_line[256];
+    char names[512];
 };
 
 static struct captured g_cap;
@@ -60,6 +63,20 @@ static int on_msg(void *user, const struct ids_http_msg *msg)
         c->ua[msg->user_agent_len] = '\0';
     }
     snprintf(c->method, sizeof(c->method), "%s", msg->method);
+    if (msg->content_type != NULL && msg->content_type_len < sizeof(c->content_type)) {
+        memcpy(c->content_type, msg->content_type, msg->content_type_len);
+        c->content_type[msg->content_type_len] = '\0';
+    }
+    if (msg->start_line != NULL &&
+        msg->start_line_len < sizeof(c->start_line)) {
+        memcpy(c->start_line, msg->start_line, msg->start_line_len);
+        c->start_line[msg->start_line_len] = '\0';
+    }
+    if (msg->header_names != NULL &&
+        msg->header_names_len < sizeof(c->names)) {
+        memcpy(c->names, msg->header_names, msg->header_names_len);
+        c->names[msg->header_names_len] = '\0';
+    }
     return 0;
 }
 
@@ -89,6 +106,12 @@ static void test_request_fields(void **state)
     assert_string_equal(g_cap.host, "evil.example");
     assert_string_equal(g_cap.ua, "curl/8.0");
     assert_int_equal(g_cap.status, 0);
+    assert_string_equal(g_cap.start_line, "GET /admin/login.php?id=1 HTTP/1.1");
+    /* http_header_names: names only, CRLF separated, no values (Suricata
+     * matches these with content:"User-Agent|0d 0a|", so no colon) */
+    assert_non_null(strstr(g_cap.names, "Host"));
+    assert_non_null(strstr(g_cap.names, "User-Agent"));
+    assert_null(strstr(g_cap.names, "evil.example"));
 }
 
 static void test_response_fields(void **state)
@@ -101,11 +124,14 @@ static void test_response_fields(void **state)
     memset(&g_cap, 0, sizeof(g_cap));
     feed_all(&st, "HTTP/1.1 404 Not Found\r\n"
                   "Server: nginx\r\n"
+                  "Content-Type: text/html; charset=utf-8\r\n"
                   "Host: ignored.example\r\n"
                   "\r\n", &g_cap);
     assert_int_equal(g_cap.messages, 1);
     assert_false(g_cap.is_request);
     assert_int_equal(g_cap.status, 404);
+    assert_string_equal(g_cap.start_line, "HTTP/1.1 404 Not Found");
+    assert_string_equal(g_cap.content_type, "text/html; charset=utf-8");
     assert_string_equal(g_cap.uri, "");
     /* Host is exposed for responses too (harmless, and rules may use it) */
     assert_string_equal(g_cap.host, "ignored.example");
