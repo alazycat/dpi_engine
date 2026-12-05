@@ -1413,6 +1413,29 @@ uint32_t ids_ruleset_count(const struct ids_ruleset *rs)
     return (rs == NULL) ? 0 : rs->rule_count;
 }
 
+uint32_t ids_ruleset_max_anchor_len(const struct ids_ruleset *rs)
+{
+    uint32_t longest = 0;
+    uint32_t i;
+
+    if (rs == NULL) {
+        return 0;
+    }
+    for (i = 0; i < rs->rule_count; i++) {
+        const struct ids_rule *rule = &rs->rules[i];
+        uint32_t len;
+
+        if (rule->anchor >= rule->content_count) {
+            continue;
+        }
+        len = rule->content[rule->anchor].len;
+        if (len > longest) {
+            longest = len;
+        }
+    }
+    return longest;
+}
+
 /* ============================================================================
  * Matching
  * ============================================================================ */
@@ -1579,25 +1602,30 @@ static bool rule_matches(const struct ids_rule *rule,
 
     prev_end = anchor_end;
 
-    /* Anchor modifiers: absolute window and edge constraints */
+    /* Anchor modifiers: absolute window and edge constraints.
+     * offsets are stream-relative, so translate them into buffer-relative
+     * ones using stream_offset (0 for a whole payload). */
     {
         const struct ids_content *c = &rule->content[rule->anchor];
+        size_t base = pkt->stream_offset;
         size_t start = (c->offset > 0) ? (size_t)c->offset : 0;
-        size_t end = (c->depth >= 0) ? start + (size_t)c->depth : pkt->len;
+        size_t end = (c->depth >= 0) ? start + (size_t)c->depth
+                                     : base + pkt->len;
+        size_t anchor_abs = base + prev_end;
 
-        if (prev_end > end || prev_end < start || prev_end < c->len) {
+        if (anchor_abs > end || anchor_abs < start || prev_end < c->len) {
             return false;
         }
         {
-            size_t match_start = prev_end - c->len;
+            size_t match_abs = anchor_abs - c->len;
 
-            if (match_start < start) {
+            if (match_abs < start) {
                 return false;
             }
-            if (c->startswith && match_start != 0) {
+            if (c->startswith && match_abs != 0) {
                 return false;
             }
-            if (c->endswith && prev_end != pkt->len) {
+            if (c->endswith && anchor_abs != base + pkt->len) {
                 return false;
             }
         }

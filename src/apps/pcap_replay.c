@@ -424,6 +424,11 @@ int main(int argc, char **argv)
         memset(&ids_cfg, 0, sizeof(ids_cfg));
         ids_cfg.rules_file = config_get_string("ids", "rules_file", "");
         ids_cfg.vars_file = config_get_string("ids", "vars_file", "");
+        ids_cfg.stream_enabled = config_get_bool("ids", "stream_reassembly",
+                                                 true);
+        ids_cfg.stream_slots = config_get_uint("ids", "stream_slots", 4096);
+        ids_cfg.stream_window_kb =
+            config_get_uint("ids", "stream_window_kb", 4);
         ids_cfg.backend = output_sink_backend_parse(
             config_get_string("ids", "backend", "file"));
         ids_cfg.file_prefix = config_get_string("ids", "file_prefix",

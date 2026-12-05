@@ -289,6 +289,7 @@ static void flow_entry_inspect_ids(struct dpi_flow_entry *entry,
                                     uint32_t worker_id,
                                     const struct flow_key *key,
                                     bool is_from_client,
+                                    uint32_t tcp_seq, bool has_seq,
                                     dpi_engine_ctx_t *dpi_ctx)
 {
     char app_name[64];
@@ -304,12 +305,30 @@ static void flow_entry_inspect_ids(struct dpi_flow_entry *entry,
             dpi_strlcpy(app_name, name, sizeof(app_name));
         }
     }
-    (void)ids_engine_inspect(worker_id, entry->flow_id,
-                             flow_key_v4(&key->src_ip),
-                             flow_key_v4(&key->dst_ip),
-                             ntohs(key->src_port), ntohs(key->dst_port),
-                             key->protocol, is_from_client, app_name,
-                             payload, payload_len);
+    /* The rule header is evaluated in the packet's own orientation, while
+     * the stream slot uses the canonical key so both directions share it. */
+    {
+        uint32_t src_ip;
+        uint32_t dst_ip;
+        uint16_t src_port;
+        uint16_t dst_port;
+
+        if (is_from_client) {
+            src_ip = flow_key_v4(&key->src_ip);
+            dst_ip = flow_key_v4(&key->dst_ip);
+            src_port = ntohs(key->src_port);
+            dst_port = ntohs(key->dst_port);
+        } else {
+            src_ip = flow_key_v4(&key->dst_ip);
+            dst_ip = flow_key_v4(&key->src_ip);
+            src_port = ntohs(key->dst_port);
+            dst_port = ntohs(key->src_port);
+        }
+        (void)ids_engine_inspect(worker_id, entry->flow_id, key, tcp_seq,
+                                 has_seq, src_ip, dst_ip, src_port, dst_port,
+                                 key->protocol, is_from_client, app_name,
+                                 payload, payload_len);
+    }
 }
 
 /* Phase-1 minimal metadata wiring: incremental handler state is fed per
@@ -547,8 +566,11 @@ int flow_table_process_packet_ex(flow_table_t *table,
             }
 
             if (entry->protocol_detected) {
+                /* An IP-reassembled datagram has no TCP sequence at hand:
+                 * match it as a single payload (the stream slot would treat
+                 * seq 0 as a retransmission). */
                 flow_entry_inspect_ids(entry, l4_payload, l4_len, shard_id,
-                                       &key, is_from_initiator,
+                                       &key, is_from_initiator, 0, false,
                                        table->dpi_ctx);
             }
 
@@ -645,6 +667,7 @@ int flow_table_process_packet_ex(flow_table_t *table,
             info.payload != NULL && info.payload_len > 0) {
             flow_entry_inspect_ids(entry, info.payload, info.payload_len,
                                    shard_id, &key, is_from_initiator,
+                                   info.tcp_seq, info.ip_proto == 6,
                                    table->dpi_ctx);
         }
     }

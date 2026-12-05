@@ -23,6 +23,7 @@
 #include "ids_engine.h"
 #include "ids_rule.h"
 #include "ids_vars.h"
+#include "ids_stream.h"
 #include "common/log.h"
 #include "common/utils.h"
 #include "dpi_errno.h"
@@ -39,6 +40,7 @@ struct ids_dedup_slot {
 
 static struct ids_ruleset *g_rules;
 static struct ids_vars *g_vars;
+static struct ids_stream_table *g_stream;
 static struct output_sink *g_sink;
 static struct ids_engine_stats g_stats;
 static uint32_t g_workers;
@@ -193,6 +195,37 @@ int ids_engine_init(const struct ids_engine_config *cfg)
         return -DPI_EINVAL;
     }
 
+    if (cfg->stream_enabled) {
+        struct ids_stream_config stream_cfg;
+        uint32_t anchor_len;
+
+        memset(&stream_cfg, 0, sizeof(stream_cfg));
+        stream_cfg.slots = cfg->stream_slots;
+        stream_cfg.window = (cfg->stream_window_kb > 0)
+                                ? cfg->stream_window_kb * 1024
+                                : 0;
+        /* Only the longest anchor has to be re-offered: anything shorter
+         * than that cannot span the boundary. */
+        anchor_len = ids_ruleset_max_anchor_len(g_rules);
+        stream_cfg.overlap = (anchor_len > 32) ? anchor_len : 32;
+        g_stream = ids_stream_create(&stream_cfg);
+        if (g_stream == NULL) {
+            LOG_WARN("IDS rules: cannot create the stream table, matching "
+                     "packet-by-packet only");
+        } else {
+            LOG_INFO("IDS rules: stream reassembly on (%u slots x %u KiB "
+                     "per direction ~= %u MiB)",
+                     ids_stream_slot_count(g_stream),
+                     (stream_cfg.window > 0 ? stream_cfg.window
+                                            : IDS_STREAM_WINDOW_DEFAULT) / 1024,
+                     (unsigned)((ids_stream_slot_count(g_stream) * 2ULL *
+                                 (uint64_t)(stream_cfg.window > 0
+                                                ? stream_cfg.window
+                                                : IDS_STREAM_WINDOW_DEFAULT)) /
+                                (1024ULL * 1024ULL)));
+        }
+    }
+
     g_workers = cfg->num_workers;
     g_dedup = calloc((size_t)g_workers * IDS_ENGINE_DEDUP_SLOTS,
                      sizeof(*g_dedup));
@@ -226,6 +259,8 @@ void ids_engine_cleanup(void)
     g_rules = NULL;
     ids_vars_free(g_vars);
     g_vars = NULL;
+    ids_stream_destroy(g_stream);
+    g_stream = NULL;
     output_sink_destroy(g_sink);
     g_sink = NULL;
     free(g_dedup);
@@ -240,16 +275,106 @@ bool ids_engine_enabled(void)
     return g_rules != NULL;
 }
 
-int ids_engine_inspect(uint32_t worker, uint64_t flow_id, uint32_t src_ip,
-                       uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
-                       uint8_t ip_proto, bool to_server, const char *app_name,
-                       const uint8_t *payload, size_t len)
+/* Everything a match needs, captured once per payload */
+struct match_job {
+    uint32_t worker;
+    uint64_t flow_id;
+    uint32_t src_ip;
+    uint32_t dst_ip;
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint8_t ip_proto;
+    bool to_server;
+    const char *app_name;
+    int alerts;             /**< Alerts emitted for this payload */
+};
+
+/** Run the rule set over one buffer and emit at most one alert per rule */
+static int run_match(const struct match_job *job, const uint8_t *payload,
+                     size_t len, size_t stream_offset)
 {
     struct ids_match_hit hits[IDS_MAX_ALERTS];
     struct ids_packet pkt;
     int matched;
     int i;
     int emitted = 0;
+
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.payload = payload;
+    pkt.len = len;
+    pkt.stream_offset = stream_offset;
+    pkt.ip_proto = job->ip_proto;
+    pkt.src_port = job->src_port;
+    pkt.dst_port = job->dst_port;
+    pkt.src_ip = job->src_ip;
+    pkt.dst_ip = job->dst_ip;
+    pkt.direction_known = true;
+    pkt.to_server = job->to_server;
+
+    matched = ids_ruleset_match(g_rules, &pkt, hits, IDS_MAX_ALERTS);
+    if (matched <= 0) {
+        return 0;
+    }
+    for (i = 0; i < matched; i++) {
+        char line[512];
+
+        if (!dedup_first(job->worker, job->flow_id, hits[i].sid)) {
+            g_stats.alerts_suppressed++;
+            continue;
+        }
+        if (g_sink == NULL) {
+            g_stats.alerts++;
+            emitted++;
+            continue;
+        }
+        alert_json(line, sizeof(line), job->flow_id, job->src_ip,
+                   job->dst_ip, job->src_port, job->dst_port, job->ip_proto,
+                   job->to_server, job->app_name, &hits[i]);
+        if (line[0] == '\0') {
+            continue;
+        }
+        (void)output_sink_write(g_sink, job->worker, line, strlen(line));
+        g_stats.alerts++;
+        emitted++;
+    }
+    return emitted;
+}
+
+/** Stream callback: contiguous stream bytes, with their absolute offset */
+static int stream_emit(void *user, bool from_client, const uint8_t *buf,
+                       size_t len, size_t stream_offset)
+{
+    struct match_job *job = user;
+    int alerts;
+
+    g_stats.stream_emits++;
+    if (!from_client) {
+        struct match_job reversed = *job;
+
+        /* The server direction of the same flow: swap the identity so the
+         * rule header (ports/addresses/direction) stays truthful. */
+        reversed.src_ip = job->dst_ip;
+        reversed.dst_ip = job->src_ip;
+        reversed.src_port = job->dst_port;
+        reversed.dst_port = job->src_port;
+        reversed.to_server = false;
+        alerts = run_match(&reversed, buf, len, stream_offset);
+        job->alerts += alerts;
+        return alerts;
+    }
+    alerts = run_match(job, buf, len, stream_offset);
+    job->alerts += alerts;
+    return alerts;
+}
+
+int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
+                       const struct flow_key *key, uint32_t tcp_seq,
+                       bool has_seq, uint32_t src_ip, uint32_t dst_ip,
+                       uint16_t src_port, uint16_t dst_port, uint8_t ip_proto,
+                       bool to_server, const char *app_name,
+                       const uint8_t *payload, size_t len)
+{
+    struct match_job job;
 
     if (g_rules == NULL || payload == NULL || len == 0) {
         return 0;
@@ -261,51 +386,44 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id, uint32_t src_ip,
         len = IDS_ENGINE_MAX_PAYLOAD;
     }
 
-    memset(&pkt, 0, sizeof(pkt));
-    pkt.payload = payload;
-    pkt.len = len;
-    pkt.ip_proto = ip_proto;
-    pkt.src_port = src_port;
-    pkt.dst_port = dst_port;
-    pkt.src_ip = src_ip;
-    pkt.dst_ip = dst_ip;
-    pkt.direction_known = true;
-    pkt.to_server = to_server;
+    memset(&job, 0, sizeof(job));
+    job.worker = worker;
+    job.flow_id = flow_id;
+    job.src_ip = src_ip;
+    job.dst_ip = dst_ip;
+    job.src_port = src_port;
+    job.dst_port = dst_port;
+    job.ip_proto = ip_proto;
+    job.to_server = to_server;
+    job.app_name = app_name;
 
-    matched = ids_ruleset_match(g_rules, &pkt, hits, IDS_MAX_ALERTS);
     g_stats.payloads_inspected++;
-    if (matched <= 0) {
-        return 0;
+
+    if (g_stream != NULL && ip_proto == 6 && has_seq && key != NULL) {
+        /* TCP: match across segment boundaries via the reassembly table.
+         * The feed return is the number of stream bytes, the alert count
+         * is collected in the job by the callback. */
+        (void)ids_stream_feed(g_stream, key, to_server, tcp_seq, payload, len,
+                              stream_emit, &job);
+        return job.alerts;
     }
 
-    for (i = 0; i < matched; i++) {
-        char line[512];
-
-        if (!dedup_first(worker, flow_id, hits[i].sid)) {
-            g_stats.alerts_suppressed++;
-            continue;
-        }
-        if (g_sink == NULL) {
-            g_stats.alerts++;
-            emitted++;
-            continue;
-        }
-        alert_json(line, sizeof(line), flow_id, src_ip, dst_ip, src_port,
-                   dst_port, ip_proto, to_server, app_name, &hits[i]);
-        if (line[0] == '\0') {
-            continue;
-        }
-        (void)output_sink_write(g_sink, worker, line, strlen(line));
-        g_stats.alerts++;
-        emitted++;
-    }
-    return emitted;
+    return run_match(&job, payload, len, 0);
 }
+
 
 void ids_engine_get_stats(struct ids_engine_stats *out)
 {
+    struct ids_stream_stats st;
+
     if (out == NULL) {
         return;
     }
     *out = g_stats;
+    ids_stream_get_stats(g_stream, &st);
+    out->stream_emits = st.emitted;
+    out->stream_gaps = st.gap_skips;
+    out->stream_retransmits = st.retransmits;
+    out->stream_evictions = st.evictions;
+    out->stream_no_slot = st.no_slot;
 }

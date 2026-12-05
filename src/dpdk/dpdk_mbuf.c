@@ -201,6 +201,7 @@ static int parse_ipv4(const struct rte_mbuf *mbuf, uint16_t l3_offset,
         info->dst_port = tcp_hdr->dst_port;
         info->l4_len = tcp_hdr_len;
         info->tcp_flags = tcp_hdr->tcp_flags;
+        info->tcp_seq = ntohl(tcp_hdr->sent_seq);
         info->pkt_type = DPI_PKT_IPV4_TCP;
 
         /* Calculate payload length, clamped to captured data: the claimed
@@ -457,6 +458,7 @@ static int parse_ipv6(const struct rte_mbuf *mbuf, uint16_t l3_offset,
         info->dst_port = tcp_hdr->dst_port;
         info->l4_len = tcp_hdr_len;
         info->tcp_flags = tcp_hdr->tcp_flags;
+        info->tcp_seq = ntohl(tcp_hdr->sent_seq);
         info->pkt_type = DPI_PKT_IPV6_TCP;
 
         /* Calculate payload length, clamped to captured data; the IPv6

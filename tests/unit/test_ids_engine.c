@@ -72,6 +72,7 @@ static struct ids_engine_config base_config(void)
     cfg.dir = s_dir;
     cfg.file_prefix = "alerts";
     cfg.num_workers = 1;
+    cfg.stream_enabled = false;     /* per-test opt-in */
     return cfg;
 }
 
@@ -122,21 +123,25 @@ static void test_alerts_and_dedup(void **state)
     assert_true(ids_engine_enabled());
 
     /* Same flow, same payload twice: both rules fire once, not twice */
-    assert_int_equal(ids_engine_inspect(0, 42, 0x0A000001u, 0xC0A80102u,
-                                        40000, 80, 6, true, "HTTP", payload,
-                                        sizeof(payload) - 1), 2);
-    assert_int_equal(ids_engine_inspect(0, 42, 0x0A000001u, 0xC0A80102u,
-                                        40000, 80, 6, true, "HTTP", payload,
-                                        sizeof(payload) - 1), 0);
+    assert_int_equal(ids_engine_inspect(0, 42, NULL, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 40000, 80, 6, true,
+                                        "HTTP", payload, sizeof(payload) - 1),
+                     2);
+    assert_int_equal(ids_engine_inspect(0, 42, NULL, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 40000, 80, 6, true,
+                                        "HTTP", payload, sizeof(payload) - 1),
+                     0);
     /* Another flow: the rules fire again */
-    assert_int_equal(ids_engine_inspect(0, 43, 0x0A000001u, 0xC0A80102u,
-                                        40001, 80, 6, true, "HTTP", payload,
-                                        sizeof(payload) - 1), 2);
+    assert_int_equal(ids_engine_inspect(0, 43, NULL, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 40001, 80, 6, true,
+                                        "HTTP", payload, sizeof(payload) - 1),
+                     2);
 
     /* Wrong port: no rule matches */
-    assert_int_equal(ids_engine_inspect(0, 44, 0x0A000001u, 0xC0A80102u,
-                                        40002, 443, 6, true, "HTTP", payload,
-                                        sizeof(payload) - 1), 0);
+    assert_int_equal(ids_engine_inspect(0, 44, NULL, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 40002, 443, 6, true,
+                                        "HTTP", payload, sizeof(payload) - 1),
+                     0);
 
     ids_engine_get_stats(&stats);
     assert_int_equal(stats.alerts, 4);
@@ -166,8 +171,9 @@ static void test_disabled_and_bad_config(void **state)
     cfg.rules_file = "";
     assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
     assert_false(ids_engine_enabled());
-    assert_int_equal(ids_engine_inspect(0, 1, 0, 0, 1, 80, 6, true, NULL,
-                                        (const uint8_t *)"x", 1), 0);
+    assert_int_equal(ids_engine_inspect(0, 1, NULL, 0, false, 0, 0, 1, 80, 6,
+                                        true, NULL, (const uint8_t *)"x", 1),
+                     0);
 
     /* Unreadable rule file: init fails, engine stays off */
     cfg = base_config();
@@ -196,11 +202,81 @@ static void test_null_sink_still_counts(void **state)
      * deployment can measure rule volume before wiring the channel. */
     cfg.backend = OUTPUT_BACKEND_NONE;
     assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
-    assert_int_equal(ids_engine_inspect(0, 7, 0x0A000001u, 0xC0A80102u, 1, 80,
-                                        6, true, NULL, payload,
-                                        sizeof(payload) - 1), 1);
+    assert_int_equal(ids_engine_inspect(0, 7, NULL, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 1, 80, 6, true, NULL,
+                                        payload, sizeof(payload) - 1), 1);
     ids_engine_get_stats(&stats);
     assert_int_equal(stats.alerts, 1);
+}
+
+/* The reason P0 exists: a content pattern that spans two TCP segments is
+ * invisible to packet-level matching and must be found once the stream is
+ * reassembled. Rule 1001 needs "GET /x" followed by "Host: evil"; the
+ * capture below splits "evil" across the segment boundary, so only the
+ * streamed run can see it. */
+static void test_cross_segment_match(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+    struct ids_engine_stats stats;
+    struct flow_key key;
+    static const uint8_t seg1[] = "GET /x HTTP/1.1\r\nHost: ev";
+    static const uint8_t seg2[] = "il.example\r\n\r\n";
+    char *alerts;
+
+    (void)state;
+
+    memset(&key, 0, sizeof(key));
+    key.src_ip.family = DPI_IP_FAMILY_IPV4;
+    key.dst_ip.family = DPI_IP_FAMILY_IPV4;
+    key.src_ip.v4 = 0x0100000Au;    /* 10.0.0.1, network order */
+    key.dst_ip.v4 = 0x0201A8C0u;
+    key.src_port = 0x9C40u;
+    key.dst_port = 0x0050u;
+    key.protocol = 6;
+
+    /* Packet level only: sid 1000 fires (its content fits in seg1), sid
+     * 1001 cannot, because "evil" is cut in half */
+    cfg.stream_enabled = false;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+    assert_int_equal(ids_engine_inspect(0, 5, &key, 1000, true, 0x0A000001u,
+                                        0xC0A80102u, 40000, 80, 6, true,
+                                        "HTTP", seg1, sizeof(seg1) - 1), 1);
+    assert_int_equal(ids_engine_inspect(0, 5, &key,
+                                        1000 + (uint32_t)sizeof(seg1) - 1,
+                                        true, 0x0A000001u, 0xC0A80102u,
+                                        40000, 80, 6, true, "HTTP", seg2,
+                                        sizeof(seg2) - 1), 0);
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.alerts, 1);
+    ids_engine_cleanup();
+    alerts = read_alerts();
+    assert_non_null(alerts);
+    assert_null(strstr(alerts, "\"sid\":1001"));
+    free(alerts);
+
+    /* Same payloads, reassembly on: the overlap makes the pattern
+     * contiguous and sid 1001 fires exactly once */
+    cfg.stream_enabled = true;
+    cfg.stream_slots = 16;
+    cfg.stream_window_kb = 4;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+    assert_int_equal(ids_engine_inspect(0, 5, &key, 1000, true, 0x0A000001u,
+                                        0xC0A80102u, 40000, 80, 6, true,
+                                        "HTTP", seg1, sizeof(seg1) - 1), 1);
+    assert_int_equal(ids_engine_inspect(0, 5, &key,
+                                        1000 + (uint32_t)sizeof(seg1) - 1,
+                                        true, 0x0A000001u, 0xC0A80102u,
+                                        40000, 80, 6, true, "HTTP", seg2,
+                                        sizeof(seg2) - 1), 1);
+    ids_engine_get_stats(&stats);
+    assert_true(stats.stream_emits >= 2);
+    assert_int_equal(stats.alerts, 2);
+    ids_engine_cleanup();
+
+    alerts = read_alerts();
+    assert_non_null(alerts);
+    assert_non_null(strstr(alerts, "\"sid\":1001"));
+    free(alerts);
 }
 
 int main(void)
@@ -209,6 +285,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_alerts_and_dedup, setup, teardown),
         cmocka_unit_test_setup_teardown(test_disabled_and_bad_config, setup, teardown),
         cmocka_unit_test_setup_teardown(test_null_sink_still_counts, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_cross_segment_match, setup, teardown),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

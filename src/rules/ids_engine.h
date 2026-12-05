@@ -26,6 +26,7 @@
 #include <stdint.h>
 
 #include "dpi_errno.h"
+#include "dpi_flow_types.h"
 #include "common/output_sink.h"
 
 #ifdef __cplusplus
@@ -40,6 +41,10 @@ extern "C" {
 struct ids_engine_config {
     const char *rules_file;      /**< Snort/Suricata rule file */
     const char *vars_file;       /**< var/ipvar/portvar definitions (optional) */
+    /* TCP reassembly for the matcher (docs/IDS_RULES.md §10) */
+    bool stream_enabled;         /**< Match across segments (default on) */
+    uint32_t stream_slots;       /**< Bounded flow pool (0 = default 4096) */
+    uint32_t stream_window_kb;   /**< Window per direction (0 = default 4) */
     /* Alert channel (common/output_sink) */
     enum output_backend backend;
     const char *file_prefix;     /**< Default "ids_alerts" */
@@ -55,6 +60,11 @@ struct ids_engine_config {
 
 struct ids_engine_stats {
     uint64_t payloads_inspected;
+    uint64_t stream_emits;          /**< Runs handed to the matcher */
+    uint64_t stream_gaps;           /**< Sequence gaps (abandoned) */
+    uint64_t stream_retransmits;    /**< Duplicate bytes skipped */
+    uint64_t stream_evictions;      /**< Stream slots recycled */
+    uint64_t stream_no_slot;        /**< Packet matched without a stream slot */
     uint64_t alerts;
     uint64_t alerts_suppressed;     /**< Same rule already alerted this flow */
     uint32_t rules_loaded;
@@ -80,8 +90,17 @@ bool ids_engine_enabled(void);
 /**
  * @brief Evaluate the loaded rules against one payload
  *
+ * For TCP with reassembly enabled the payload is first appended to the
+ * flow's stream slot and the matcher runs on the contiguous runs (plus
+ * overlap), so a content pattern split across segments is found. When the
+ * sequence number is unknown (IP-reassembled datagram) or the payload is
+ * not TCP, the buffer is matched as a single payload.
+ *
  * @param worker Worker slot (alert channel and dedup state)
  * @param flow_id Flow the payload belongs to (dedup key)
+ * @param key Canonical flow key (same for both directions) for the stream slot
+ * @param tcp_seq TCP sequence of payload[0]; ignored when has_seq is false
+ * @param has_seq Whether tcp_seq is meaningful
  * @param src_ip/dst_ip Host byte order (0 = unknown)
  * @param ip_proto 6/17/0
  * @param to_server true when the payload goes client -> server
@@ -90,9 +109,11 @@ bool ids_engine_enabled(void);
  * @param len Payload length
  * @return Number of alerts emitted
  */
-int ids_engine_inspect(uint32_t worker, uint64_t flow_id, uint32_t src_ip,
-                       uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
-                       uint8_t ip_proto, bool to_server, const char *app_name,
+int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
+                       const struct flow_key *key, uint32_t tcp_seq,
+                       bool has_seq, uint32_t src_ip, uint32_t dst_ip,
+                       uint16_t src_port, uint16_t dst_port, uint8_t ip_proto,
+                       bool to_server, const char *app_name,
                        const uint8_t *payload, size_t len);
 
 /** @brief Snapshot the counters */

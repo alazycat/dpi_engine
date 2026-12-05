@@ -79,6 +79,7 @@ struct dpi_pkt_info {
     uint16_t dst_port;                      /**< Destination port (network order) */
     uint16_t l4_len;                        /**< L4 header length */
     uint8_t  tcp_flags;                     /**< TCP flags (if TCP) */
+    uint32_t tcp_seq;                       /**< TCP sequence (host order, 0 if not TCP) */
 
     /* Payload info */
     const uint8_t *payload;                 /**< Application layer payload */

@@ -207,6 +207,16 @@ void ids_ruleset_free(struct ids_ruleset *rs);
 /** @brief Number of matchable rules */
 uint32_t ids_ruleset_count(const struct ids_ruleset *rs);
 
+/**
+ * @brief Longest content anchor in the rule set
+ *
+ * A streamed matcher must re-offer at least this many already-seen bytes
+ * with every contiguous run, otherwise a pattern straddling the boundary
+ * cannot be found. Measured cost: using a fixed large overlap instead of
+ * this number more than doubles per-packet work.
+ */
+uint32_t ids_ruleset_max_anchor_len(const struct ids_ruleset *rs);
+
 /* ============================================================================
  * Matching
  * ============================================================================ */
@@ -215,6 +225,13 @@ uint32_t ids_ruleset_count(const struct ids_ruleset *rs);
 struct ids_packet {
     const uint8_t *payload;
     size_t len;
+    /**
+     * Absolute offset of payload[0] inside the reassembled stream
+     * (0 for a plain packet). Rule offsets/depth are stream-relative and
+     * `startswith` only matches at stream offset 0, so a windowed stream
+     * matcher keeps the same semantics as a whole-buffer one.
+     */
+    size_t stream_offset;
     uint8_t ip_proto;           /**< 6 = TCP, 17 = UDP, 0 = unknown */
     uint16_t src_port;
     uint16_t dst_port;
