@@ -472,6 +472,117 @@ static void test_keywords_rule_disabled_without_list(void **state)
 }
 
 /* ============================================================================
+ * Shape pass (email + the three numeric rules share one pass)
+ * ============================================================================ */
+
+/* The merged pass must not lose findings that the separate scanners saw:
+ * a digit run inside an e-mail domain is still a phone number, and the
+ * e-mail is still reported. */
+static void test_shape_rules_inside_email_domain(void **state)
+{
+    struct scan_dlp_config cfg;
+    struct scan_file_result result;
+
+    (void)state;
+
+    base_config(&cfg);
+    cfg.rules = "email,phone_cn";
+    assert_int_equal(scan_dlp_init(&cfg), DPI_SUCCESS);
+
+    run_text("contact user@13812345678.com now", &result);
+    assert_true(has_reason(&result, "dlp:email"));
+    assert_true(has_reason(&result, "dlp:phone_cn"));
+    assert_int_equal(result.dlp_hits, 2);
+}
+
+/* Several shape rules in one file, one pass: every count and reason. */
+static void test_shape_rules_one_pass_counts(void **state)
+{
+    struct scan_dlp_config cfg;
+    struct scan_file_result result;
+
+    (void)state;
+
+    base_config(&cfg);
+    cfg.rules = "email,phone_cn,card,cn_id";
+    assert_int_equal(scan_dlp_init(&cfg), DPI_SUCCESS);
+
+    run_text("a@x.io b@y.io card 4111111111111111 "
+             "tel 13812345678 id 11010519491231002X", &result);
+    assert_int_equal(result.dlp_hits, 5);
+    assert_true(has_reason(&result, "dlp:email"));
+    assert_true(has_reason(&result, "dlp:card"));
+    assert_true(has_reason(&result, "dlp:phone_cn"));
+    assert_true(has_reason(&result, "dlp:cn_id"));
+}
+
+/* Regression: the pre-merge CN ID scanner initialised its lookahead index
+ * to the scan position (j = i) instead of 0, so an ID that did not start
+ * within the first 18 bytes of the buffer was never found. */
+static void test_cn_id_found_beyond_first_window(void **state)
+{
+    struct scan_dlp_config cfg;
+    struct scan_file_result result;
+
+    (void)state;
+
+    base_config(&cfg);
+    cfg.rules = "cn_id";
+    assert_int_equal(scan_dlp_init(&cfg), DPI_SUCCESS);
+
+    run_text("padding 0123456789 padding 0123456789 id 11010519491231002X",
+             &result);
+    assert_true(has_reason(&result, "dlp:cn_id"));
+    assert_int_equal(result.dlp_hits, 1);
+}
+
+/* A run longer than the longest supported shape is not a card or an ID,
+ * even when a Luhn-valid 16-digit prefix sits at its start. */
+static void test_shape_overlong_digit_run_rejected(void **state)
+{
+    struct scan_dlp_config cfg;
+    struct scan_file_result result;
+
+    (void)state;
+
+    base_config(&cfg);
+    cfg.rules = "card,phone_cn,cn_id";
+    assert_int_equal(scan_dlp_init(&cfg), DPI_SUCCESS);
+
+    run_text("41111111111111111234", &result);      /* 20 digits */
+    assert_int_equal(result.dlp_hits, 0);
+
+    /* 17 digits + an X that is not an ID check digit either */
+    run_text("41111111111111111X", &result);
+    assert_int_equal(result.dlp_hits, 0);
+}
+
+/* The per-rule counters stop at the limit, and the shared budget caps the
+ * total in rule order (email first). */
+static void test_shape_budget_is_shared(void **state)
+{
+    struct scan_dlp_config cfg;
+    struct scan_file_result result;
+    struct scan_dlp_stats stats;
+
+    (void)state;
+
+    base_config(&cfg);
+    cfg.rules = "email,phone_cn";
+    cfg.max_hits = 2;
+    assert_int_equal(scan_dlp_init(&cfg), DPI_SUCCESS);
+
+    run_text("a@x.io b@y.io c@z.io 13812345678 13899998888", &result);
+    assert_int_equal(result.dlp_hits, 2);
+    assert_true(has_reason(&result, "dlp:email"));
+    assert_false(has_reason(&result, "dlp:phone_cn"));
+
+    scan_dlp_get_stats(&stats);
+    assert_int_equal(stats.rule_hits[0], 2);        /* email */
+    assert_int_equal(stats.rule_hits[2], 0);        /* phone_cn */
+}
+
+/* ============================================================================
  * Content gates and budgets
  * ============================================================================ */
 
@@ -642,6 +753,11 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_password_literal, setup, teardown),
         cmocka_unit_test_setup_teardown(test_keywords_case_insensitive, setup, teardown),
         cmocka_unit_test_setup_teardown(test_keywords_rule_disabled_without_list, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_shape_rules_inside_email_domain, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_shape_rules_one_pass_counts, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_cn_id_found_beyond_first_window, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_shape_overlong_digit_run_rejected, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_shape_budget_is_shared, setup, teardown),
         cmocka_unit_test_setup_teardown(test_binary_content_is_skipped, setup, teardown),
         cmocka_unit_test_setup_teardown(test_magic_binary_category_short_circuits, setup, teardown),
         cmocka_unit_test_setup_teardown(test_max_hits_caps_counting, setup, teardown),

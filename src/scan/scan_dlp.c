@@ -47,6 +47,7 @@
 #define DLP_REASON_LEN      SCAN_REASON_LEN
 #define DLP_KEYWORD_REASON  40          /* room for "dlp:kw:" + term */
 #define DLP_LIT_MAX         (SCAN_DLP_KEYWORD_MAX + 16)
+#define DLP_SHAPE_POLL_STEP (64 * 1024) /* shape pass deadline granularity */
 
 /* Rule identifiers, index-aligned with stats.rule_hits */
 enum dlp_rule {
@@ -418,126 +419,220 @@ static bool luhn_ok(const uint8_t *digits, size_t len)
  * Rule Scanners
  * ============================================================================ */
 
-static size_t scan_email(const uint8_t *buf, size_t len, uint32_t limit)
+/* ============================================================================
+ * Shape Scanners (email + the three numeric rules, one pass)
+ * ============================================================================
+ *
+ * All four rules key off exactly two shapes: an '@' (email) or a maximal
+ * digit run (CN ID, CN mobile, bank card). Scanning them separately costs
+ * one full pass per rule and, worse, the numeric scanners re-tested a
+ * 16-20 byte lookahead at *every* byte position. One pass that finds the
+ * runs and then classifies each run by length does the same work in
+ * O(bytes) with no per-position lookahead.
+ *
+ * Run-length equivalence with the old per-position scanners: a maximal
+ * digit run of length L only satisfies boundary_ok() at offsets that keep
+ * it inside the run, which is impossible unless L is exactly the length
+ * the rule wants. So "L match" is exactly what "every start position must
+ * be tried" collapsed to.
+ */
+
+/* Hot-loop byte classes for the shape pass: one 256-byte table lookup
+ * instead of comparing against '@' plus two bounds tests for digits. */
+enum shape_class {
+    SHAPE_OTHER = 0,
+    SHAPE_DIGIT = 1,
+    SHAPE_AT = 2,
+};
+
+static uint8_t s_shape_class[256];
+
+static void shape_class_init(void)
 {
-    size_t hits = 0;
+    int c;
+
+    memset(s_shape_class, SHAPE_OTHER, sizeof(s_shape_class));
+    for (c = '0'; c <= '9'; c++) {
+        s_shape_class[c] = SHAPE_DIGIT;
+    }
+    s_shape_class['@'] = SHAPE_AT;
+}
+
+struct dlp_shape_hits {
+    uint32_t email;
+    uint32_t cn_id;
+    uint32_t phone_cn;
+    uint32_t card;
+    bool timed_out;
+};
+
+/** Validate one maximal digit run against every enabled numeric rule */
+static void shape_digit_run(const uint8_t *buf, size_t len, size_t start,
+                            size_t end, uint32_t limit,
+                            struct dlp_shape_hits *h)
+{
+    size_t run = end - start;
+
+    if ((s_state.enabled_mask & (1u << DLP_RULE_CN_ID)) &&
+        h->cn_id < limit) {
+        size_t id_end = end;
+        bool id_shape = (run == 18);
+
+        /* GB 11643 check digit may be 'X'/'x', i.e. 17 digits + letter */
+        if (run == 17 && end < len && (buf[end] == 'X' || buf[end] == 'x')) {
+            id_end = end + 1;
+            id_shape = true;
+        }
+        if (id_shape && boundary_ok(buf, len, start, id_end) &&
+            cn_id_date_ok(buf + start) && cn_id_checksum_ok(buf + start)) {
+            h->cn_id++;
+        }
+    }
+
+    if ((s_state.enabled_mask & (1u << DLP_RULE_PHONE_CN)) &&
+        h->phone_cn < limit && run == 11 && buf[start] == '1' &&
+        buf[start + 1] >= '3' && buf[start + 1] <= '9' &&
+        boundary_ok(buf, len, start, end)) {
+        h->phone_cn++;
+    }
+
+    if ((s_state.enabled_mask & (1u << DLP_RULE_CARD)) && h->card < limit &&
+        run >= 16 && run <= 19 && boundary_ok(buf, len, start, end) &&
+        luhn_ok(buf + start, run)) {
+        h->card++;
+    }
+}
+
+/**
+ * Validate the e-mail whose '@' sits at @p at.
+ *
+ * The local part extends left, the domain extends right; both scans are
+ * disjoint across '@' positions (the next '@' can only sit behind the end
+ * of the previous domain run), so the total work stays linear even though
+ * the pass resumes right after the '@' instead of skipping the domain.
+ * Resuming there matters: a phone number or card inside a domain is still
+ * reported, exactly as the separate scanners did.
+ */
+static bool shape_email_at(const uint8_t *buf, size_t len, size_t at)
+{
+    size_t lstart = at;
+    size_t dend = at + 1;
+    size_t dot;
+    size_t tld;
+    size_t k;
+
+    while (lstart > 0 && is_email_local(buf[lstart - 1])) {
+        lstart--;
+    }
+    while (dend < len && is_email_domain(buf[dend])) {
+        dend++;
+    }
+
+    dot = dend;
+    while (dot > at + 1 && buf[dot - 1] != '.') {
+        dot--;
+    }
+    tld = (dot > at + 1 && dot < dend) ? dend - dot : 0;
+
+    if (lstart >= at || tld < 2) {
+        return false;
+    }
+    for (k = dot; k < dend; k++) {
+        if (!is_alpha(buf[k])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * One pass over the buffer for the four shape rules.
+ *
+ * The byte loop is specialised on which half is enabled: with only the
+ * e-mail rule on, memchr() finds the '@' positions at vector speed and
+ * digit runs are never walked; with only numeric rules on, the '@' test
+ * disappears. Both halves on (the common case) walks runs and '@' together.
+ */
+static void dlp_shape_pass(const uint8_t *buf, size_t len,
+                           uint64_t deadline_us, struct dlp_shape_hits *h)
+{
+    const uint32_t limit = s_state.max_hits;
+    const uint32_t mask = s_state.enabled_mask;
+    const bool want_email = (mask & (1u << DLP_RULE_EMAIL)) != 0;
+    const bool want_digits = (mask & ((1u << DLP_RULE_CN_ID) |
+                                      (1u << DLP_RULE_PHONE_CN) |
+                                      (1u << DLP_RULE_CARD))) != 0;
+    size_t next_check = DLP_SHAPE_POLL_STEP;
     size_t i = 0;
 
-    while (i < len && hits < limit) {
-        size_t at = i;
-        size_t lstart, dend, dot;
-        size_t tld;
+    memset(h, 0, sizeof(*h));
 
-        while (at < len && buf[at] != '@') {
-            at++;
-        }
-        if (at >= len) {
-            break;
-        }
+    /* No shape rule enabled: do not walk the buffer at all (jwt-only,
+     * keyword-only and literal-only configurations land here) */
+    if (!want_email && !want_digits) {
+        return;
+    }
 
-        lstart = at;
-        while (lstart > 0 && is_email_local(buf[lstart - 1])) {
-            lstart--;
-        }
-        dend = at + 1;
-        while (dend < len && is_email_domain(buf[dend])) {
-            dend++;
-        }
+    if (want_email && !want_digits) {
+        /* E-mail only: let memchr() find the '@' positions */
+        const uint8_t *p = buf;
+        const uint8_t *end = buf + len;
 
-        dot = dend;
-        while (dot > at + 1 && buf[dot - 1] != '.') {
-            dot--;
-        }
-        tld = (dot > at + 1 && dot < dend) ? dend - dot : 0;
+        while (p < end && h->email < limit) {
+            size_t at;
 
-        if (lstart < at && tld >= 2) {
-            size_t k;
-            bool tld_alpha = true;
+            p = memchr(p, '@', (size_t)(end - p));
+            if (p == NULL) {
+                break;
+            }
+            at = (size_t)(p - buf);
+            if (shape_email_at(buf, len, at)) {
+                h->email++;
+            }
+            p++;
 
-            for (k = dot; k < dend; k++) {
-                if (!is_alpha(buf[k])) {
-                    tld_alpha = false;
-                    break;
+            if (deadline_us != 0 && at >= next_check) {
+                if (now_us() > deadline_us) {
+                    h->timed_out = true;
+                    return;
                 }
-            }
-            if (tld_alpha) {
-                hits++;
+                next_check = at + DLP_SHAPE_POLL_STEP;
             }
         }
-        i = (dend > at) ? dend : at + 1;
+        return;
     }
 
-    return hits;
-}
+    while (i < len) {
+        uint8_t cls = s_shape_class[buf[i]];
 
-static size_t scan_cn_id(const uint8_t *buf, size_t len, uint32_t limit)
-{
-    size_t hits = 0;
-    size_t i = 0;
+        if (cls == SHAPE_DIGIT) {
+            size_t start = i++;
 
-    while (i + 18 <= len && hits < limit) {
-        size_t j = i;
-
-        while (j < 18 && (is_digit(buf[i + j]) ||
-                          (j == 17 && (buf[i + j] == 'X' || buf[i + j] == 'x')))) {
-            j++;
-        }
-        if (j == 18 && boundary_ok(buf, len, i, i + 18) &&
-            cn_id_date_ok(buf + i) && cn_id_checksum_ok(buf + i)) {
-            hits++;
-            i += 18;
+            /* The byte at @c start is known to be a digit, so the walk
+             * starts at the next one (one table load per byte, not two) */
+            while (i < len && s_shape_class[buf[i]] == SHAPE_DIGIT) {
+                i++;
+            }
+            if (want_digits) {
+                shape_digit_run(buf, len, start, i, limit, h);
+            }
+            if (deadline_us != 0 && i >= next_check) {
+                if (now_us() > deadline_us) {
+                    h->timed_out = true;
+                    return;
+                }
+                next_check = i + DLP_SHAPE_POLL_STEP;
+            }
             continue;
+        }
+
+        if (cls == SHAPE_AT && want_email) {
+            if (h->email < limit && shape_email_at(buf, len, i)) {
+                h->email++;
+            }
         }
         i++;
     }
-
-    return hits;
-}
-
-static size_t scan_phone_cn(const uint8_t *buf, size_t len, uint32_t limit)
-{
-    size_t hits = 0;
-    size_t i = 0;
-
-    while (i + 11 <= len && hits < limit) {
-        size_t j = 0;
-
-        while (j < 11 && is_digit(buf[i + j])) {
-            j++;
-        }
-        if (j == 11 && buf[i] == '1' && buf[i + 1] >= '3' && buf[i + 1] <= '9' &&
-            boundary_ok(buf, len, i, i + 11)) {
-            hits++;
-            i += 11;
-            continue;
-        }
-        i++;
-    }
-
-    return hits;
-}
-
-static size_t scan_card(const uint8_t *buf, size_t len, uint32_t limit)
-{
-    size_t hits = 0;
-    size_t i = 0;
-
-    while (i + 16 <= len && hits < limit) {
-        size_t j = 0;
-
-        while (i + j < len && j <= 19 && is_digit(buf[i + j])) {
-            j++;
-        }
-        if (j >= 16 && j <= 19 && boundary_ok(buf, len, i, i + j) &&
-            luhn_ok(buf + i, j)) {
-            hits++;
-            i += j;
-            continue;
-        }
-        i++;
-    }
-
-    return hits;
 }
 
 static size_t scan_jwt(const uint8_t *buf, size_t len, uint32_t limit)
@@ -810,6 +905,7 @@ int scan_dlp_init(const struct scan_dlp_config *cfg)
     s_state.flag_suspicious = cfg->flag_suspicious;
     s_state.scan_timeout_ms = cfg->scan_timeout_ms;
 
+    shape_class_init();
     load_keywords(cfg->keywords_path);
     if (s_state.keyword_count == 0) {
         s_state.enabled_mask &= ~(1u << DLP_RULE_KEYWORD);
@@ -853,6 +949,7 @@ int scan_dlp_run(const struct scan_file_ctx *ctx,
                  struct scan_file_result *result)
 {
     struct dlp_lit_hits lit;
+    struct dlp_shape_hits shape;
     uint8_t *buf;
     uint64_t deadline_us = 0;
     size_t total = 0;
@@ -929,10 +1026,12 @@ int scan_dlp_run(const struct scan_file_ctx *ctx,
         return DPI_SUCCESS;
     }
 
-    /* All literal patterns in one pass. The pass owns its own deadline
-     * check (every SCAN_AC_POLL_STEP bytes) and its own hit budget. */
+    /* Two passes for seven rules: literal patterns through the automaton,
+     * the four shape rules (email + three numeric) through one run
+     * classifier. Each pass owns its deadline check and hit budget. */
     dlp_literal_pass(buf, total, deadline_us, &lit);
-    if (lit.timed_out) {
+    dlp_shape_pass(buf, total, deadline_us, &shape);
+    if (lit.timed_out || shape.timed_out) {
         timed_out = true;
     }
 
@@ -950,20 +1049,22 @@ int scan_dlp_run(const struct scan_file_ctx *ctx,
         }
 
         switch (rule) {
-        case DLP_RULE_EMAIL:
-            hits = scan_email(buf, total, (uint32_t)hit_budget);
-            break;
-        case DLP_RULE_CN_ID:
-            hits = scan_cn_id(buf, total, (uint32_t)hit_budget);
-            break;
-        case DLP_RULE_PHONE_CN:
-            hits = scan_phone_cn(buf, total, (uint32_t)hit_budget);
-            break;
-        case DLP_RULE_CARD:
-            hits = scan_card(buf, total, (uint32_t)hit_budget);
-            break;
         case DLP_RULE_JWT:
             hits = scan_jwt(buf, total, (uint32_t)hit_budget);
+            break;
+
+        /* Shape rules were resolved by the digit-run/e-mail pass above */
+        case DLP_RULE_EMAIL:
+            hits = shape.email;
+            break;
+        case DLP_RULE_CN_ID:
+            hits = shape.cn_id;
+            break;
+        case DLP_RULE_PHONE_CN:
+            hits = shape.phone_cn;
+            break;
+        case DLP_RULE_CARD:
+            hits = shape.card;
             break;
 
         /* Literal rules were resolved by the automaton pass above */
@@ -1010,12 +1111,18 @@ int scan_dlp_run(const struct scan_file_ctx *ctx,
             break;
         }
 
+        /* The passes count up to the full per-rule limit; the shared
+         * budget is what caps the total, so clamp here (same numbers as
+         * when each scanner was called with the remaining budget). */
+        if (hits > hit_budget) {
+            hits = hit_budget;
+        }
         if (hits > 0) {
             scan_result_add_reason(result, s_rules[rule].reason);
             s_stats.rule_hits[rule] += hits;
             result->dlp_hits += (uint32_t)hits;
             s_stats.hits_total += hits;
-            hit_budget = (hit_budget > hits) ? hit_budget - hits : 0;
+            hit_budget -= hits;
         }
         if (hit_budget == 0) {
             break;
