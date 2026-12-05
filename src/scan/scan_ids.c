@@ -24,6 +24,7 @@
 
 #include "scan_ids.h"
 #include "rules/ids_rule.h"
+#include "rules/ids_vars.h"
 #include "common/log.h"
 #include "common/utils.h"
 
@@ -31,6 +32,7 @@
 #define IDS_REASON_MAX      SCAN_REASON_LEN
 
 static struct ids_ruleset *s_rules;
+static struct ids_vars *s_vars;
 static struct scan_ids_stats s_stats;
 static uint32_t s_max_bytes;
 static uint32_t s_max_hits;
@@ -54,8 +56,22 @@ int scan_ids_init(const struct scan_ids_config *cfg)
         return DPI_SUCCESS;             /* disabled by configuration */
     }
 
+    if (cfg->vars_file != NULL && cfg->vars_file[0] != '\0') {
+        uint32_t ignored = 0;
+
+        s_vars = ids_vars_create();
+        if (s_vars != NULL &&
+            ids_vars_load_snort(s_vars, cfg->vars_file, &ignored) !=
+                DPI_SUCCESS) {
+            LOG_WARN("Scan IDS: cannot use variables from %s, continuing "
+                     "without them", cfg->vars_file);
+            ids_vars_free(s_vars);
+            s_vars = NULL;
+        }
+    }
+
     memset(&load_stats, 0, sizeof(load_stats));
-    s_rules = ids_ruleset_load(cfg->rules_file, &load_stats);
+    s_rules = ids_ruleset_load_vars(cfg->rules_file, s_vars, &load_stats);
     if (s_rules == NULL || ids_ruleset_count(s_rules) == 0) {
         LOG_ERROR("Scan IDS: nothing usable in %s (%u skipped)",
                   cfg->rules_file, load_stats.rules_skipped);
@@ -82,6 +98,8 @@ void scan_ids_cleanup(void)
 {
     ids_ruleset_free(s_rules);
     s_rules = NULL;
+    ids_vars_free(s_vars);
+    s_vars = NULL;
     memset(&s_stats, 0, sizeof(s_stats));
     s_max_bytes = 0;
     s_max_hits = 0;

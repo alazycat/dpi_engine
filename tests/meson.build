@@ -39,6 +39,7 @@ simple_test_sources = [
   'unit/test_ftp_parser.c',
   'unit/test_tls_cert.c',
   'unit/test_ids_rule.c',
+  'unit/test_ids_vars.c',
   'unit/test_ids_engine.c',
 ]
 

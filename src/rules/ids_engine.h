@@ -39,6 +39,7 @@ extern "C" {
 
 struct ids_engine_config {
     const char *rules_file;      /**< Snort/Suricata rule file */
+    const char *vars_file;       /**< var/ipvar/portvar definitions (optional) */
     /* Alert channel (common/output_sink) */
     enum output_backend backend;
     const char *file_prefix;     /**< Default "ids_alerts" */

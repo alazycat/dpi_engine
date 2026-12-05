@@ -31,6 +31,7 @@
 #include <stdint.h>
 
 #include "dpi_errno.h"
+#include "ids_vars.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,7 +45,7 @@ extern "C" {
 #define IDS_RULE_LINE_MAX       4096    /**< One rule line, after \
                                          *   backslash continuation */
 #define IDS_MAX_CONTENTS        8       /**< content options per rule */
-#define IDS_MAX_PORTS           4       /**< Port ranges per side */
+#define IDS_MAX_PORTS           96      /**< Port ranges per side ($HTTP_PORTS has 87) */
 #define IDS_MAX_ADDRS           4       /**< CIDR prefixes per side */
 #define IDS_MSG_LEN             96
 #define IDS_MAX_ALERTS          16      /**< Matches reported per packet */
@@ -137,6 +138,15 @@ struct ids_ruleset;
 struct ids_ruleset *ids_ruleset_create(void);
 
 /**
+ * @brief Attach a variable table (borrowed, must outlive the rule set)
+ *
+ * Call before adding rules: the header parser expands $NAME through this
+ * table. Without it, rules that use variables are skipped and the coverage
+ * report says so.
+ */
+void ids_ruleset_set_vars(struct ids_ruleset *rs, const struct ids_vars *vars);
+
+/**
  * @brief Add one rule line
  *
  * Accepts a complete Snort/Suricata rule (comments and blank lines are
@@ -163,6 +173,16 @@ struct ids_ruleset *ids_ruleset_load(const char *path,
                                      struct ids_load_stats *stats);
 
 /**
+ * @brief Load a rule file with variables available for header expansion
+ *
+ * @param vars Variable table (NULL = none); the rule set keeps a borrowed
+ *             pointer, so it must outlive the rule set
+ */
+struct ids_ruleset *ids_ruleset_load_vars(const char *path,
+                                          const struct ids_vars *vars,
+                                          struct ids_load_stats *stats);
+
+/**
  * @brief Parse a rule file for coverage statistics only
  *
  * Same parser and the same counters as ids_ruleset_load(), but nothing is
@@ -173,6 +193,10 @@ struct ids_ruleset *ids_ruleset_load(const char *path,
  * @return DPI_SUCCESS, or -DPI_ENOENT / -DPI_EIO when unreadable
  */
 int ids_ruleset_check(const char *path, struct ids_load_stats *stats);
+
+/** @brief Coverage check with variables (see ids_ruleset_load_vars) */
+int ids_ruleset_check_vars(const char *path, const struct ids_vars *vars,
+                           struct ids_load_stats *stats);
 
 /** @brief Build the match prefilter (called by ids_ruleset_load) */
 int ids_ruleset_build(struct ids_ruleset *rs);

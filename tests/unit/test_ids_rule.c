@@ -28,6 +28,7 @@
 #include <cmocka.h>
 
 #include "rules/ids_rule.h"
+#include "rules/ids_vars.h"
 #include "dpi_errno.h"
 
 /* ============================================================================
@@ -419,6 +420,78 @@ static void test_real_world_syntax(void **state)
                                pkt, &hit), 0);
 }
 
+/* Variables in the header must expand into the same address/port lists a
+ * literal would produce, and an undefined variable must skip the rule
+ * rather than quietly constraining nothing. */
+static void test_variable_expansion(void **state)
+{
+    struct ids_vars *vars = ids_vars_create();
+    struct ids_match_hit hits[IDS_MAX_ALERTS];
+    struct ids_ruleset *rs;
+    struct ids_load_stats stats;
+    struct ids_packet pkt;
+    static const char *const rules[] = {
+        "alert tcp $HOME_NET any -> $EXTERNAL_NET any (msg:\"v\"; "
+        "content:\"needle\"; sid:150;)",
+        "alert tcp any any -> any $HTTP_PORTS (msg:\"p\"; "
+        "content:\"needle\"; sid:151;)",
+        "alert tcp $UNDEFINED any -> any any (msg:\"u\"; "
+        "content:\"needle\"; sid:152;)",
+    };
+
+    (void)state;
+
+    assert_non_null(vars);
+    assert_int_equal(ids_vars_set(vars, "HOME_NET", "[10.0.0.0/8]", false),
+                     DPI_SUCCESS);
+    assert_int_equal(ids_vars_set(vars, "EXTERNAL_NET", "!$HOME_NET", false),
+                     DPI_SUCCESS);
+    assert_int_equal(ids_vars_set(vars, "HTTP_PORTS", "[80,8080]", true),
+                     DPI_SUCCESS);
+
+    rs = ids_ruleset_create();
+    assert_non_null(rs);
+    ids_ruleset_set_vars(rs, vars);
+    memset(&stats, 0, sizeof(stats));
+    {
+        size_t i;
+
+        for (i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+            assert_int_equal(ids_ruleset_add(rs, rules[i], &stats),
+                             DPI_SUCCESS);
+        }
+    }
+    /* The undefined variable only skips its own rule */
+    assert_int_equal(stats.rules_loaded, 2);
+    assert_int_equal(stats.rules_skipped, 1);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.payload = (const uint8_t *)"needle";
+    pkt.len = 6;
+    pkt.ip_proto = 6;
+    pkt.src_port = 40000;
+    pkt.dst_port = 8080;
+    pkt.src_ip = 0x0A000001u;       /* 10.0.0.1 -> inside $HOME_NET */
+    pkt.dst_ip = 0xC0000201u;       /* 192.0.2.1 -> inside $EXTERNAL_NET */
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 2);
+
+    /* Same payload, address now inside HOME_NET: the "-> $EXTERNAL_NET"
+     * rule must not fire (proves the negation survived expansion) */
+    pkt.dst_ip = 0x0A000002u;
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 1);
+    assert_int_equal(hits[0].sid, 151);
+
+    /* Port group: 8443 is not in [80,8080] */
+    pkt.dst_ip = 0xC0000201u;
+    pkt.dst_port = 8443;
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hits, IDS_MAX_ALERTS), 1);
+    assert_int_equal(hits[0].sid, 150);
+
+    ids_ruleset_free(rs);
+    ids_vars_free(vars);
+}
+
 /* ============================================================================
  * Content semantics
  * ============================================================================ */
@@ -719,6 +792,7 @@ int main(void)
         cmocka_unit_test(test_flow_and_direction),
         cmocka_unit_test(test_dsize),
         /* content */
+        cmocka_unit_test(test_variable_expansion),
         cmocka_unit_test(test_real_world_syntax),
         cmocka_unit_test(test_case_sensitivity),
         cmocka_unit_test(test_offset_depth),

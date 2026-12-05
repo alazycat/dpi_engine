@@ -79,6 +79,20 @@ check "-v shows the offending lines" "grep -q '\\[variable.*HOME_NET' '$OUT'"
 "$CHECK" "$WORK/ids.rules" "$WORK/ids.rules" > "$WORK/two.txt" 2>&1 || true
 check "totals section for several files" "grep -q 'Total (2 file(s))' '$WORK/two.txt'"
 
+# Variables: the same ruleset loads more once $HOME_NET is defined
+cat > "$WORK/vars.conf" <<'VARS'
+var HOME_NET [10.0.0.0/8]
+ipvar EXTERNAL_NET !$HOME_NET
+portvar HTTP_PORTS [80,8080]
+VARS
+"$CHECK" --vars "$WORK/vars.conf" "$WORK/ids.rules" > "$WORK/withvars.txt" 2>&1 \
+    || true
+check "vars are reported" "grep -q 'vars: 3 definition(s)' '$WORK/withvars.txt'"
+check "vars remove the variable blocker" \
+      "! grep -q 'skipped by variable' '$WORK/withvars.txt'"
+check "more rules load with vars" \
+      "grep -q 'loaded 4 / 9 rules' '$WORK/withvars.txt'"
+
 # Unreadable input: non-zero exit (a report needs at least one file)
 set +e
 "$CHECK" "$WORK/does-not-exist.rules" > /dev/null 2>&1

@@ -4,6 +4,7 @@
 # Snort/Suricata rule subset: parser + matcher (no I/O beyond the rule file,
 # depends only on the shared Aho-Corasick engine).
 rules_sources = files(
+  'ids_vars.c',
   'ids_rule.c',
   'ids_engine.c',
 )

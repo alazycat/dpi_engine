@@ -92,6 +92,7 @@ struct ids_ruleset {
     uint32_t cs_count;
     uint32_t *ci_rule;
     uint32_t ci_count;
+    const struct ids_vars *vars;    /**< Borrowed; NULL = no variables */
     bool built;
 };
 
@@ -162,17 +163,27 @@ static const char *skip_ws(const char *p)
     return p;
 }
 
-/** Copy a token up to whitespace, bounded */
+/** Copy a token up to whitespace, bounded; returns the SOURCE length so
+ *  callers can detect truncation (silently cutting an address list would
+ *  change what the rule matches) */
 static size_t token_copy(const char *src, char *dst, size_t size)
 {
-    size_t n = 0;
+    size_t full = 0;
 
-    while (src[n] != '\0' && src[n] != ' ' && src[n] != '\t' && n + 1 < size) {
-        dst[n] = src[n];
-        n++;
+    while (src[full] != '\0' && src[full] != ' ' && src[full] != '\t') {
+        full++;
     }
-    dst[n] = '\0';
-    return n;
+    if (size == 0) {
+        return full;
+    }
+    if (full >= size) {
+        memcpy(dst, src, size - 1);
+        dst[size - 1] = '\0';
+        return full;
+    }
+    memcpy(dst, src, full);
+    dst[full] = '\0';
+    return full;
 }
 
 /* ============================================================================
@@ -183,11 +194,12 @@ static size_t token_copy(const char *src, char *dst, size_t size)
 static bool parse_port_list(const char *text, struct ids_port_range *out,
                             uint8_t *count, bool *any, bool *negated)
 {
-    char buf[128];
+    char buf[512];
     char *tok;
     char *save = NULL;
 
-    if (token_copy(text, buf, sizeof(buf)) == 0) {
+    if (token_copy(text, buf, sizeof(buf)) == 0 ||
+        token_copy(text, buf, sizeof(buf)) >= sizeof(buf)) {
         return false;
     }
     if (buf[0] == '!') {
@@ -215,7 +227,7 @@ static bool parse_port_list(const char *text, struct ids_port_range *out,
         char *colon;
 
         if (*count >= IDS_MAX_PORTS) {
-            return false;
+            return false;               /* reported as "ports" by the caller */
         }
         colon = strchr(tok, ':');
         if (colon != NULL) {
@@ -239,14 +251,15 @@ static bool parse_port_list(const char *text, struct ids_port_range *out,
 static bool parse_addr_list(const char *text, struct ids_addr *out,
                             uint8_t *count, bool *any, bool *negated)
 {
-    char buf[256];
+    char buf[1024 - 128];
     char *body;
     char *tok;
     char *save = NULL;
     size_t len;
     bool bracket;
 
-    if (token_copy(text, buf, sizeof(buf)) == 0) {
+    if (token_copy(text, buf, sizeof(buf)) == 0 ||
+        token_copy(text, buf, sizeof(buf)) >= sizeof(buf)) {
         return false;
     }
     body = buf;
@@ -331,18 +344,72 @@ static bool is_app_proto(const char *proto)
     return false;
 }
 
+/**
+ * Expand one header token that may contain $NAME references (possibly
+ * several, e.g. "$HOME_NET" or "!$EXTERNAL_NET").
+ *
+ * @return true when every reference resolved
+ */
+static bool expand_token(const struct ids_vars *vars, const char *token,
+                         char *out, size_t out_size)
+{
+    size_t used = 0;
+    const char *p = token;
+
+    while (*p != '\0') {
+        if (*p != '$') {
+            if (used + 1 >= out_size) {
+                return false;
+            }
+            out[used++] = *p++;
+            continue;
+        }
+        {
+            const char *end = p;
+            char name[IDS_VARS_NAME_LEN];
+            char value[IDS_VARS_VAL_LEN];
+            size_t n;
+            size_t vlen;
+
+            while (*end != '\0' && *end != ',' && *end != ']' &&
+                   *end != '[' && *end != ' ' && *end != '\t') {
+                end++;
+            }
+            n = (size_t)(end - p - 1);
+            if (n == 0 || n >= sizeof(name)) {
+                return false;
+            }
+            memcpy(name, p + 1, n);
+            name[n] = '\0';
+            if (ids_vars_expand(vars, p, value, sizeof(value)) != DPI_SUCCESS) {
+                return false;
+            }
+            vlen = strlen(value);
+            if (used + vlen >= out_size) {
+                return false;
+            }
+            memcpy(out + used, value, vlen);
+            used += vlen;
+            p = end;
+        }
+    }
+    out[used] = '\0';
+    return true;
+}
+
 /** Parse the rule header into @p rule; @p rest points at the options */
 static bool parse_header(const char *text, struct ids_rule *rule,
-                         const char **rest, const char **reject)
+                         const char **rest, const char **reject,
+                         const struct ids_vars *vars)
 {
     *reject = "syntax";
     char action[16];
     char proto[16];
-    char src_addr[256];
-    char src_port[128];
+    char src_addr[1024];
+    char src_port[512];
     char dir[8];
-    char dst_addr[256];
-    char dst_port[128];
+    char dst_addr[1024];
+    char dst_port[512];
     const char *p = text;
     size_t n;
 
@@ -427,10 +494,45 @@ static bool parse_header(const char *text, struct ids_rule *rule,
         return false;
     }
 
-    /* Variables ($HOME_NET, $EXTERNAL_NET) are the single biggest reason a
-     * real ruleset does not load: name it explicitly. */
-    if (src_addr[0] == '$' || dst_addr[0] == '$' ||
-        strstr(src_addr, "$") != NULL || strstr(dst_addr, "$") != NULL) {
+    /* Variable references: expand textually, then parse the expansion
+     * exactly like a literal (that is how "[10.0.0.0/8, !10.1.0.0/16]"
+     * keeps its meaning). An undefined name is a configuration error and
+     * the rule is skipped - silently treating it as "any" would make the
+     * rule match traffic it was never meant to. */
+    if (strchr(src_addr, '$') != NULL || strchr(dst_addr, '$') != NULL ||
+        strchr(src_port, '$') != NULL || strchr(dst_port, '$') != NULL) {
+        static char exp_src_addr[1024];
+        static char exp_dst_addr[1024];
+        static char exp_src_port[512];
+        static char exp_dst_port[512];
+
+        if (vars == NULL) {
+            *reject = "variable";
+            return false;
+        }
+        if (expand_token(vars, src_addr, exp_src_addr, sizeof(exp_src_addr)) &&
+            expand_token(vars, dst_addr, exp_dst_addr, sizeof(exp_dst_addr)) &&
+            expand_token(vars, src_port, exp_src_port, sizeof(exp_src_port)) &&
+            expand_token(vars, dst_port, exp_dst_port, sizeof(exp_dst_port))) {
+            if (strlen(exp_src_addr) >= sizeof(src_addr) ||
+                strlen(exp_dst_addr) >= sizeof(dst_addr) ||
+                strlen(exp_src_port) >= sizeof(src_port) ||
+                strlen(exp_dst_port) >= sizeof(dst_port)) {
+                *reject = "variable";
+                return false;
+            }
+            snprintf(src_addr, sizeof(src_addr), "%s", exp_src_addr);
+            snprintf(dst_addr, sizeof(dst_addr), "%s", exp_dst_addr);
+            snprintf(src_port, sizeof(src_port), "%s", exp_src_port);
+            snprintf(dst_port, sizeof(dst_port), "%s", exp_dst_port);
+        } else {
+            *reject = "variable";
+            return false;
+        }
+    }
+
+    /* A plain "$VAR" that is not a variable (e.g. a mis-typed name) */
+    if (strchr(src_addr, '$') != NULL || strchr(dst_addr, '$') != NULL) {
         *reject = "variable";
         return false;
     }
@@ -438,11 +540,14 @@ static bool parse_header(const char *text, struct ids_rule *rule,
     if (!parse_addr_list(src_addr, rule->src, &rule->src_count,
                          &rule->src_any, &rule->src_negated) ||
         !parse_addr_list(dst_addr, rule->dst, &rule->dst_count,
-                         &rule->dst_any, &rule->dst_negated) ||
-        !parse_port_list(src_port, rule->sport, &rule->sport_count,
+                         &rule->dst_any, &rule->dst_negated)) {
+        return false;
+    }
+    if (!parse_port_list(src_port, rule->sport, &rule->sport_count,
                          &rule->sport_any, &rule->sport_negated) ||
         !parse_port_list(dst_port, rule->dport, &rule->dport_count,
                          &rule->dport_any, &rule->dport_negated)) {
+        *reject = "ports";
         return false;
     }
 
@@ -603,9 +708,10 @@ static bool parse_flow(const char *val, struct ids_rule *rule)
     rule->has_flow = true;
     for (tok = strtok_r(buf, ",", &save); tok != NULL;
          tok = strtok_r(NULL, ",", &save)) {
-        if (strcmp(tok, "to_server") == 0) {
+        if (strcmp(tok, "to_server") == 0 || strcmp(tok, "from_client") == 0) {
             rule->flow_to_server = true;
-        } else if (strcmp(tok, "from_server") == 0) {
+        } else if (strcmp(tok, "from_server") == 0 ||
+                   strcmp(tok, "to_client") == 0) {
             rule->flow_from_server = true;
         } else if (strncmp(tok, "established", 11) == 0) {
             /* Accepted but not enforced: the engine sees packets, not TCP
@@ -976,6 +1082,7 @@ void ids_ruleset_free(struct ids_ruleset *rs)
  *         been recorded in @p stats.
  */
 static bool parse_rule(struct ids_rule *rule, const char *line,
+                       const struct ids_vars *rs_vars,
                        struct ids_load_stats *stats)
 {
     const char *rest;
@@ -996,7 +1103,7 @@ static bool parse_rule(struct ids_rule *rule, const char *line,
     rule->anchor = 0xFF;
     rule->severity = IDS_SEV_INFO;
 
-    ok = parse_header(line, rule, &rest, &reject);
+    ok = parse_header(line, rule, &rest, &reject, rs_vars);
     if (!ok) {
         reject_reason(stats, reject != NULL ? reject : "syntax");
     } else {
@@ -1020,6 +1127,13 @@ static bool parse_rule(struct ids_rule *rule, const char *line,
     return true;
 }
 
+void ids_ruleset_set_vars(struct ids_ruleset *rs, const struct ids_vars *vars)
+{
+    if (rs != NULL && !rs->built) {
+        rs->vars = vars;
+    }
+}
+
 int ids_ruleset_add(struct ids_ruleset *rs, const char *line,
                     struct ids_load_stats *stats)
 {
@@ -1037,7 +1151,7 @@ int ids_ruleset_add(struct ids_ruleset *rs, const char *line,
         }
         return -DPI_ENOMEM;
     }
-    if (!parse_rule(&rule, line, stats)) {
+    if (!parse_rule(&rule, line, rs->vars, stats)) {
         return DPI_SUCCESS;
     }
 
@@ -1159,7 +1273,8 @@ out:
     return ret;
 }
 
-int ids_ruleset_check(const char *path, struct ids_load_stats *stats)
+static int check_file(const char *path, const struct ids_vars *vars,
+                      struct ids_load_stats *stats)
 {
     FILE *fp;
     char line[IDS_RULE_LINE_MAX];
@@ -1193,12 +1308,12 @@ int ids_ruleset_check(const char *path, struct ids_load_stats *stats)
                                  joined[len + extra - 1] == '\r')) {
                 joined[len + --extra] = '\0';
             }
-            if (parse_rule(&rule, joined, stats)) {
+            if (parse_rule(&rule, joined, vars, stats)) {
                 rule_free(&rule);
             }
             continue;
         }
-        if (parse_rule(&rule, line, stats)) {
+        if (parse_rule(&rule, line, vars, stats)) {
             rule_free(&rule);
         }
     }
@@ -1206,7 +1321,19 @@ int ids_ruleset_check(const char *path, struct ids_load_stats *stats)
     return DPI_SUCCESS;
 }
 
-struct ids_ruleset *ids_ruleset_load(const char *path,
+int ids_ruleset_check(const char *path, struct ids_load_stats *stats)
+{
+    return check_file(path, NULL, stats);
+}
+
+int ids_ruleset_check_vars(const char *path, const struct ids_vars *vars,
+                           struct ids_load_stats *stats)
+{
+    return check_file(path, vars, stats);
+}
+
+static struct ids_ruleset *load_file(const char *path,
+                                     const struct ids_vars *vars,
                                      struct ids_load_stats *stats)
 {
     struct ids_ruleset *rs;
@@ -1226,6 +1353,7 @@ struct ids_ruleset *ids_ruleset_load(const char *path,
         fclose(fp);
         return NULL;
     }
+    rs->vars = vars;
 
     while (fgets(line, sizeof(line), fp) != NULL) {
         size_t len = strlen(line);
@@ -1265,6 +1393,19 @@ struct ids_ruleset *ids_ruleset_load(const char *path,
         return NULL;
     }
     return rs;
+}
+
+struct ids_ruleset *ids_ruleset_load(const char *path,
+                                     struct ids_load_stats *stats)
+{
+    return load_file(path, NULL, stats);
+}
+
+struct ids_ruleset *ids_ruleset_load_vars(const char *path,
+                                          const struct ids_vars *vars,
+                                          struct ids_load_stats *stats)
+{
+    return load_file(path, vars, stats);
 }
 
 uint32_t ids_ruleset_count(const struct ids_ruleset *rs)

@@ -433,6 +433,7 @@ int main(int argc, char **argv)
 
         memset(&ids_cfg, 0, sizeof(ids_cfg));
         ids_cfg.rules_file = config_get_string("ids", "rules_file", "");
+        ids_cfg.vars_file = config_get_string("ids", "vars_file", "");
         ids_cfg.backend = output_sink_backend_parse(backend_name);
         ids_cfg.file_prefix = config_get_string("ids", "file_prefix",
                                                 "ids_alerts");

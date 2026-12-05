@@ -22,6 +22,7 @@
 
 #include "ids_engine.h"
 #include "ids_rule.h"
+#include "ids_vars.h"
 #include "common/log.h"
 #include "common/utils.h"
 #include "dpi_errno.h"
@@ -37,6 +38,7 @@ struct ids_dedup_slot {
 };
 
 static struct ids_ruleset *g_rules;
+static struct ids_vars *g_vars;
 static struct output_sink *g_sink;
 static struct ids_engine_stats g_stats;
 static uint32_t g_workers;
@@ -165,8 +167,24 @@ int ids_engine_init(const struct ids_engine_config *cfg)
         return -DPI_EINVAL;
     }
 
+    if (cfg->vars_file != NULL && cfg->vars_file[0] != '\0') {
+        uint32_t ignored = 0;
+
+        g_vars = ids_vars_create();
+        if (g_vars == NULL) {
+            return -DPI_ENOMEM;
+        }
+        if (ids_vars_load_snort(g_vars, cfg->vars_file, &ignored) !=
+            DPI_SUCCESS) {
+            LOG_WARN("IDS rules: cannot use variables from %s, continuing "
+                     "without them", cfg->vars_file);
+            ids_vars_free(g_vars);
+            g_vars = NULL;
+        }
+    }
+
     memset(&load_stats, 0, sizeof(load_stats));
-    g_rules = ids_ruleset_load(cfg->rules_file, &load_stats);
+    g_rules = ids_ruleset_load_vars(cfg->rules_file, g_vars, &load_stats);
     if (g_rules == NULL || ids_ruleset_count(g_rules) == 0) {
         LOG_ERROR("IDS rules: nothing usable in %s (%u skipped)",
                   cfg->rules_file, load_stats.rules_skipped);
@@ -193,9 +211,9 @@ int ids_engine_init(const struct ids_engine_config *cfg)
     g_stats.options_ignored = load_stats.options_ignored;
 
     LOG_INFO("IDS rules: %u loaded, %u skipped, %u option(s) ignored, "
-             "channel=%s%s%s",
+             "%u variable(s), channel=%s%s%s",
              load_stats.rules_loaded, load_stats.rules_skipped,
-             load_stats.options_ignored,
+             load_stats.options_ignored, g_vars != NULL ? g_vars->count : 0,
              output_sink_backend_name(cfg->backend),
              g_sink != NULL ? " -> " : "",
              (g_sink != NULL && cfg->dir != NULL) ? cfg->dir : "");
@@ -206,6 +224,8 @@ void ids_engine_cleanup(void)
 {
     ids_ruleset_free(g_rules);
     g_rules = NULL;
+    ids_vars_free(g_vars);
+    g_vars = NULL;
     output_sink_destroy(g_sink);
     g_sink = NULL;
     free(g_dedup);

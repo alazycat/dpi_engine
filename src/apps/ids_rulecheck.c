@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "rules/ids_rule.h"
+#include "rules/ids_vars.h"
 #include "dpi_errno.h"
 
 #define MAX_FILES    16
@@ -38,6 +39,7 @@ struct totals {
 
 static bool verbose;
 static unsigned max_examples = MAX_EXAMPLES;
+static struct ids_vars *g_vars;         /**< --vars / --yaml */
 
 /** Merge one file's skip reasons into the running total */
 static void merge_reasons(struct ids_load_stats *sum,
@@ -73,7 +75,7 @@ static void report_file(const char *path, struct totals *t)
     memset(&st, 0, sizeof(st));
     /* Parse-only: a production ruleset is far bigger than one engine
      * instance holds, and the report is about the file, not the instance. */
-    if (ids_ruleset_check(path, &st) != DPI_SUCCESS) {
+    if (ids_ruleset_check_vars(path, g_vars, &st) != DPI_SUCCESS) {
         printf("  %s: unreadable or empty\n", path);
         t->files_unreadable++;
         return;
@@ -163,15 +165,52 @@ int main(int argc, char **argv)
             verbose = true;
             continue;
         }
+        if (strcmp(argv[i], "--vars") == 0 && i + 1 < argc) {
+            uint32_t ignored = 0;
+
+            if (!g_vars) {
+                g_vars = ids_vars_create();
+            }
+            if (!g_vars ||
+                ids_vars_load_snort(g_vars, argv[++i], &ignored) !=
+                    DPI_SUCCESS) {
+                fprintf(stderr, "cannot load snort-style vars from %s\n",
+                        argv[i]);
+                return 1;
+            }
+            printf("vars: %u definition(s) from %s (%u line(s) ignored)\n",
+                   g_vars->count, argv[i], ignored);
+            continue;
+        }
+        if (strcmp(argv[i], "--yaml") == 0 && i + 1 < argc) {
+            uint32_t ignored = 0;
+
+            if (!g_vars) {
+                g_vars = ids_vars_create();
+            }
+            if (!g_vars ||
+                ids_vars_load_yaml(g_vars, argv[++i], &ignored) !=
+                    DPI_SUCCESS) {
+                fprintf(stderr, "cannot load address-groups/port-groups "
+                                "from %s\n", argv[i]);
+                return 1;
+            }
+            printf("vars: %u definition(s) from %s (%u line(s) ignored)\n",
+                   g_vars->count, argv[i], ignored);
+            continue;
+        }
         if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
             max_examples = (unsigned)strtoul(argv[++i], NULL, 10);
             continue;
         }
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("usage: %s [-v] [-n max-examples] <rules-file>...\n",
-                   argv[0]);
+            printf("usage: %s [-v] [-n max-examples] [--vars FILE] "
+                   "[--yaml FILE] <rules-file>...\n", argv[0]);
             printf("  report how much of a Snort/Suricata ruleset the engine "
                    "can enforce\n");
+            printf("  --vars FILE  snort-style var/ipvar/portvar definitions\n");
+            printf("  --yaml FILE  suricata.yaml (address-groups, "
+                   "port-groups)\n");
             return 0;
         }
         if (argv[i][0] == '-') {
@@ -222,5 +261,6 @@ int main(int argc, char **argv)
     if (t.files_unreadable > 0) {
         printf("\n%u file(s) unreadable\n", t.files_unreadable);
     }
+    ids_vars_free(g_vars);
     return 0;
 }

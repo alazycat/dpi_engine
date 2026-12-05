@@ -37,6 +37,7 @@ extern "C" {
 
 struct scan_ids_config {
     const char *rules_file;     /**< NULL/"" = stage not registered */
+    const char *vars_file;      /**< var/ipvar/portvar definitions (optional) */
     uint32_t max_bytes;         /**< Per-file read cap (default 4 MB) */
     uint32_t max_hits;          /**< Stop after this many matches (default 64) */
     bool flag_suspicious;       /**< Matches raise SUSPICIOUS (default true) */

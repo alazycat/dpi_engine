@@ -154,11 +154,13 @@ compress = false
 
 | 项 | 结果 |
 |----|------|
-| `test_ids_rule`（21 例） | 解析（十六进制 content、修饰符、classtype/priority、`!` 地址/端口取反、未知/不支持选项必须整条跳过、注释与续行）、匹配（大小写敏感 vs nocase、`offset`/`depth`、`distance`/`within` 边界、`startswith`/`endswith`、取反 content、`flow`、`dsize`、`<>` 反向、无 content 规则、每规则每 payload 只报一次、多规则）、装载器（文件、跳过计数、错误路径） |
+| `test_ids_rule`（22 例） | 解析（十六进制 content、修饰符、classtype/priority、`!` 地址/端口取反、未知/不支持选项必须整条跳过、注释与续行）、匹配（大小写敏感 vs nocase、`offset`/`depth`、`distance`/`within` 边界、`startswith`/`endswith`、取反 content、`flow`、`dsize`、`<>` 反向、无 content 规则、每规则每 payload 只报一次、多规则）、装载器（文件、跳过计数、错误路径） |
 | `fuzz_ids_rule` | 输入切成「规则行 + payload」，断言：接受的规则必须可匹配、拒绝的规则不得进目录、命中必须有 sid；6000 输入 0 crash / 0 timeout / 0 failure |
 | 集成 | `[ids]` + `pcap_replay`：3 条流 → sid 9000001 命中 3 次（每流一次）、不应命中的规则 0 次、PCRE 规则被记为 skipped |
 | `integration_ids_coverage`（11 项） | `ids_rulecheck` 的计数、每类拦截原因命名、`-v` 原文示例、多文件汇总、不可读输入退出码 |
-| `test_scan_ids`（4 例） | 文件级 stage：命中/端口与网段受限规则不得误命中/字节上限/开关 |
+| `test_scan_ids`（5 例） | 文件级 stage：命中/端口与网段受限规则不得误命中/字节上限/开关/变量文件 |
+| `test_ids_vars`（4 例） | 表读写、展开与嵌套/环引用、snort.conf 与 suricata.yaml 解析、无定义即报错 |
+| `integration_ids_coverage`（14 项） | 含 `--vars` 前后对比：变量消失、可用规则从 3 增到 4 |
 | 全量 | 见提交说明（测试组 52） |
 
 ## 7.1 实测覆盖率（ET Open, suricata-6.0）
@@ -218,6 +220,56 @@ IDS ruleset coverage
   `IDS_MAX_RULES`）；超限时报告会提示"实例只装得下前 N 条"；
 - `-v` 打印前 N 条被拒规则原文及原因，直接可行动；
 - 退出码：能读到至少一个文件就 0（这是报告），全部读不到才 1。
+
+## 9. 变量（$HOME_NET 等）
+
+规则头部里的变量按**文本**保存、按**文本**展开，然后交给与字面量完全相同的
+地址/端口解析器处理——所以 `[10.0.0.0/8, !10.1.0.0/16]` 的含义与写在规则里
+一模一样。支持：
+
+| 来源 | 支持范围 |
+|------|----------|
+| snort.conf 风格 | `var NAME VALUE`、`ipvar NAME VALUE`、`portvar NAME VALUE`；`#` 注释；其余指令计为 ignored |
+| suricata.yaml | 只读 `address-groups:` 与 `port-groups:` 两个 map 的一行标量（不实现完整 YAML 解析，零依赖）；同一或更浅缩进的键结束该块 |
+| 规则用法 | `$NAME`、`!$NAME`、`${NAME}`，以及嵌套（`$EXTERNAL_NET: "!$HOME_NET"`），深度上限 4，环引用按错误终止 |
+
+**未定义变量不会被当成 `any`**：规则整条跳过并计入 `variable` 原因——把地址
+约束静默丢掉会让规则命中它本不该命中的流量。
+
+运行时接线：`[ids] vars_file` / `[scan] ids_vars_file`；变量表缺失或读不了
+只告警并继续（规则里用变量的会被跳过，报告里看得见）。示例文件：
+`config/ids_vars.conf.example`。
+
+### 9.1 实测：变量带来的覆盖率变化（ET Open, suricata-6.0）
+
+| | 无变量 | 有变量 |
+|---|---:|---:|
+| 可用规则 | 95（0.2%） | **2,254（4.3%）** |
+| `variable` 拦截 | 3,994 | **0** |
+| `syntax` 拦截 | 268 | **0** |
+| 下一个瓶颈 | — | `app-proto` 47,693（92%） |
+
+同一份规则集，加上 25 条变量定义后可用规则 **×24**。变量清零后，原本被
+头部挡住的规则进入选项阶段，暴露出下一层瓶颈（这也是"测量驱动"的意义）：
+
+| 选项 | 条数 |
+|---|---:|
+| pcre | 621 |
+| byte_test | 298 |
+| threshold | 285 |
+| byte_jump | 99 |
+| isdataat | 82 |
+| itype | 40 |
+| flags / content / 其他（计数表溢出） | 26 / 14 / 405 |
+
+顺带修掉的三个真实缺口（都在 ET 实测中暴露）：
+
+1. **`flow:...,to_client` / `from_client`**（Suricata 别名）此前被拒 → 现在
+   映射到 from_server / to_server；
+2. **`IDS_MAX_PORTS` 4 → 96**：`$HTTP_PORTS` 有 87 项，原来一展开就整条跳过
+   （超限现在报 `ports` 原因，不再混进 `syntax`）；
+3. `token_copy` 静默截断 → 现在返回源长度，地址/端口列表被截断时**拒绝**规则
+   （静默截断会改变规则语义）。
 
 ## 8. 后续
 

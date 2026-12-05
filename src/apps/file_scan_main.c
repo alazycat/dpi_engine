@@ -89,6 +89,7 @@ static struct {
     char ti_blacklist[256];
     char ti_whitelist[256];
     char ids_rules_file[256];
+    char ids_vars_file[256];
     char yara_rules_dir[256];
     char unpack_temp_dir[256];
     char dlp_rules[128];
@@ -138,6 +139,7 @@ static struct {
     .ti_blacklist = "",
     .ti_whitelist = "",
     .ids_rules_file = "",
+    .ids_vars_file = "",
     .yara_rules_dir = "",
     .unpack_temp_dir = "",
     .dlp_rules = "",
@@ -339,6 +341,7 @@ static const struct cfg_entry g_cfg_table[] = {
     FS_CFG_STR("ti_whitelist", g_app_config.ti_whitelist),
     FS_CFG_STR("yara_rules_dir", g_app_config.yara_rules_dir),
     FS_CFG_STR("ids_rules_file", g_app_config.ids_rules_file),
+    FS_CFG_STR("ids_vars_file", g_app_config.ids_vars_file),
     /* L2 unpacking (design docs/FILE_SCAN_L2_UNPACK_DESIGN.md) */
     FS_CFG_BOOL("unpack_enabled", g_app_config.unpack_enabled),
     FS_CFG_BOOL("unpack_flag_encrypted", g_app_config.unpack_flag_encrypted),
@@ -986,6 +989,7 @@ static int pipeline_start(void)
 
         memset(&ids_cfg, 0, sizeof(ids_cfg));
         ids_cfg.rules_file = g_app_config.ids_rules_file;
+        ids_cfg.vars_file = g_app_config.ids_vars_file;
         ids_cfg.max_bytes = SCAN_IDS_BYTES_DEFAULT;
         ids_cfg.max_hits = 64;
         ids_cfg.flag_suspicious = true;

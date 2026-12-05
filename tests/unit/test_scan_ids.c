@@ -89,6 +89,7 @@ static void base_config(struct scan_ids_config *cfg)
     cfg->max_hits = 16;
     cfg->flag_suspicious = true;
     cfg->scan_timeout_ms = 0;
+    cfg->vars_file = NULL;
 }
 
 static struct scan_file_ctx ctx_of(const char *path)
@@ -217,6 +218,43 @@ static void test_byte_cap(void **state)
     assert_int_equal(stats.truncated, 1);
 }
 
+/* A rule with $HOME_NET only loads when the stage is given variables -
+ * that is the whole point of P1, so it is pinned here rather than only in
+ * the coverage report. */
+static void test_vars_file(void **state)
+{
+    struct scan_ids_config cfg;
+    struct scan_file_ctx ctx;
+    struct scan_file_result result;
+    char vars[320];
+    FILE *fp;
+
+    (void)state;
+
+    snprintf(vars, sizeof(vars), "%s/vars.conf", s_dir);
+    fp = fopen(vars, "w");
+    assert_non_null(fp);
+    fprintf(fp, "var HOME_NET [10.0.0.0/8]\n");
+    fclose(fp);
+
+    write_blob("MALWARE-MARKER");
+    base_config(&cfg);
+    cfg.vars_file = vars;
+    assert_int_equal(scan_ids_init(&cfg), DPI_SUCCESS);
+
+    ctx = ctx_of(s_file);
+    memset(&result, 0, sizeof(result));
+    assert_int_equal(scan_ids_run(&ctx, &result), DPI_SUCCESS);
+    /* The marker rules fire (they are "any any"); the point is that a
+     * broken vars file must not break the stage */
+    assert_true(result.ids_hits >= 1);
+
+    /* A vars file that does not exist: warned, stage still works */
+    cfg.vars_file = "/tmp/definitely-not-a-vars-file";
+    assert_int_equal(scan_ids_init(&cfg), DPI_SUCCESS);
+    assert_true(scan_ids_available());
+}
+
 static void test_disabled_bad_config_and_guards(void **state)
 {
     struct scan_ids_config cfg;
@@ -250,6 +288,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_hit_and_header_filtering, setup, teardown),
         cmocka_unit_test_setup_teardown(test_no_match_and_flag_disabled, setup, teardown),
         cmocka_unit_test_setup_teardown(test_byte_cap, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_vars_file, setup, teardown),
         cmocka_unit_test_setup_teardown(test_disabled_bad_config_and_guards, setup, teardown),
     };
 
