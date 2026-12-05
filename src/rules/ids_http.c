@@ -216,6 +216,26 @@ static void parse_message(const uint8_t *hdr, size_t hdr_len,
                                "content-type")) {
                 msg->content_type = hdr + vstart;
                 msg->content_type_len = vlen;
+            } else if (name_is(hdr + line_start, colon - line_start,
+                               "accept")) {
+                msg->accept = hdr + vstart;
+                msg->accept_len = vlen;
+            } else if (name_is(hdr + line_start, colon - line_start,
+                               "accept-language")) {
+                msg->accept_lang = hdr + vstart;
+                msg->accept_lang_len = vlen;
+            } else if (name_is(hdr + line_start, colon - line_start,
+                               "referer")) {
+                msg->referer = hdr + vstart;
+                msg->referer_len = vlen;
+            } else if (name_is(hdr + line_start, colon - line_start,
+                               "connection")) {
+                msg->connection = hdr + vstart;
+                msg->connection_len = vlen;
+            } else if (name_is(hdr + line_start, colon - line_start,
+                               "content-length")) {
+                msg->content_len = hdr + vstart;
+                msg->content_len_len = vlen;
             }
             /* http_header_names: names only, each terminated by CRLF */
             if (names != NULL && colon > line_start) {
@@ -337,6 +357,15 @@ static int http_buffer_cb(void *user, const struct ids_http_msg *msg)
     ids_buffer_put(&set, IDS_BUF_HTTP_COOKIE, msg->cookie, msg->cookie_len);
     ids_buffer_put(&set, IDS_BUF_HTTP_CONTENT_TYPE, msg->content_type,
                    msg->content_type_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_ACCEPT, msg->accept, msg->accept_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_ACCEPT_LANG, msg->accept_lang,
+                   msg->accept_lang_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_REFERER, msg->referer,
+                   msg->referer_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_CONNECTION, msg->connection,
+                   msg->connection_len);
+    ids_buffer_put(&set, IDS_BUF_HTTP_CONTENT_LEN, msg->content_len,
+                   msg->content_len_len);
     ids_buffer_put(&set, IDS_BUF_HTTP_REQUEST_LINE, msg->start_line,
                    msg->start_line_len);
     ids_buffer_put(&set, IDS_BUF_HTTP_HEADER_NAMES, msg->header_names,
@@ -400,6 +429,11 @@ const struct ids_app_provider ids_http_provider = {
     .name = "http",
     .proto = IDS_RULE_APP_HTTP,
     .owns_mask = (1u << IDS_BUF_HTTP_URI) | (1u << IDS_BUF_HTTP_HOST) |
+                 (1u << IDS_BUF_HTTP_ACCEPT) |
+                 (1u << IDS_BUF_HTTP_ACCEPT_LANG) |
+                 (1u << IDS_BUF_HTTP_REFERER) |
+                 (1u << IDS_BUF_HTTP_CONNECTION) |
+                 (1u << IDS_BUF_HTTP_CONTENT_LEN) |
                  (1u << IDS_BUF_HTTP_UA) | (1u << IDS_BUF_HTTP_METHOD) |
                  (1u << IDS_BUF_HTTP_HEADER) | (1u << IDS_BUF_HTTP_STAT_CODE) |
                  (1u << IDS_BUF_HTTP_COOKIE) |

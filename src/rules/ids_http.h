@@ -65,6 +65,16 @@ struct ids_http_msg {
     size_t cookie_len;
     const uint8_t *content_type;    /**< Content-Type header value */
     size_t content_type_len;
+    const uint8_t *accept;          /**< Accept header value */
+    size_t accept_len;
+    const uint8_t *accept_lang;     /**< Accept-Language header value */
+    size_t accept_lang_len;
+    const uint8_t *referer;         /**< Referer header value */
+    size_t referer_len;
+    const uint8_t *connection;      /**< Connection header value */
+    size_t connection_len;
+    const uint8_t *content_len;     /**< Content-Length header value (text) */
+    size_t content_len_len;
     const uint8_t *start_line;      /**< Request/response line, no CRLF */
     size_t start_line_len;
     /** Header names only, each followed by CRLF (Suricata http_header_names) */

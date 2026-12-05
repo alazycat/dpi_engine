@@ -116,7 +116,7 @@ static void report_file(const char *path, struct totals *t)
 }
 
 /** -v: print the first N rule lines that fail to load */
-static void print_examples(const char *path)
+static void print_examples(const char *path, const struct ids_vars *vars)
 {
     FILE *fp = fopen(path, "r");
     char line[IDS_RULE_LINE_MAX];
@@ -135,6 +135,9 @@ static void print_examples(const char *path)
         if (fake == NULL) {
             break;
         }
+        /* Same variables as the real load, or every rule looks broken */
+        ids_ruleset_set_vars(fake, vars);
+        ids_ruleset_set_vars(fake, vars);
         (void)ids_ruleset_add(fake, line, &one);
         ids_ruleset_free(fake);
         if (one.rules_skipped == 0 || one.rejected_count == 0) {
@@ -233,7 +236,7 @@ int main(int argc, char **argv)
     for (i = 0; i < file_count; i++) {
         report_file(files[i], &t);
         if (verbose) {
-            print_examples(files[i]);
+            print_examples(files[i], g_vars);
         }
     }
 

@@ -239,6 +239,41 @@ static int capture_http(void *user, const struct ids_buffer_set *set)
     return 0;
 }
 
+/* The extra header value buffers are extracted from the same header block */
+static void test_extra_header_values(void **state)
+{
+    struct ids_http_stream *st;
+    struct captured_http cap;
+    static const uint8_t req[] =
+        "GET /x HTTP/1.1\r\n"
+        "Host: evil.example\r\n"
+        "Accept: application/json, text/plain\r\n"
+        "Accept-Language: en-US\r\n"
+        "Referer: http://evil.example/\r\n"
+        "Connection: keep-alive\r\n"
+        "Content-Length: 4321\r\n\r\n";
+
+    (void)state;
+
+    st = calloc(1, sizeof(*st));
+    assert_non_null(st);
+    memset(&cap, 0, sizeof(cap));
+    assert_int_equal(ids_http_provider.feed(st, true, req, sizeof(req) - 1,
+                                            sizeof(req) - 1, capture_http,
+                                            &cap), 0);
+    assert_int_equal(cap.count, 1);
+
+    assert_memory_equal(cap.set.buf[IDS_BUF_HTTP_ACCEPT], "application/json",
+                        strlen("application/json"));
+    assert_memory_equal(cap.set.buf[IDS_BUF_HTTP_ACCEPT_LANG], "en-US", 5);
+    assert_memory_equal(cap.set.buf[IDS_BUF_HTTP_REFERER],
+                        "http://evil.example/", strlen("http://evil.example/"));
+    assert_memory_equal(cap.set.buf[IDS_BUF_HTTP_CONNECTION], "keep-alive", 10);
+    assert_memory_equal(cap.set.buf[IDS_BUF_HTTP_CONTENT_LEN], "4321", 4);
+
+    free(st);
+}
+
 static void test_provider_emits_buffers(void **state)
 {
     struct ids_http_stream *st;
@@ -303,6 +338,7 @@ int main(void)
         cmocka_unit_test(test_body_is_skipped),
         cmocka_unit_test(test_unterminated_header_is_dropped),
         cmocka_unit_test(test_guards),
+        cmocka_unit_test(test_extra_header_values),
         cmocka_unit_test(test_provider_emits_buffers),
     };
 

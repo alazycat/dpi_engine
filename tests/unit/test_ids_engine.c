@@ -562,6 +562,48 @@ static void test_need_driven_allocation(void **state)
     ids_engine_cleanup();
 }
 
+/* threshold is applied where alerts are emitted: the rule counts across
+ * flows (by_src here), not per flow like the dedup ring. */
+static void test_threshold_limits_alerts(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+    struct ids_engine_stats stats;
+    char path[320];
+    FILE *fp;
+    int i;
+
+    (void)state;
+
+    snprintf(path, sizeof(path), "%s/thr.rules", s_dir);
+    fp = fopen(path, "w");
+    assert_non_null(fp);
+    fprintf(fp, "alert tcp any any -> any any (msg:\"lim\"; content:\"xyz\"; "
+                "threshold: type limit,track by_src,count 2,seconds 60; "
+                "sid:5000;)\n");
+    fclose(fp);
+    cfg.rules_file = path;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.rules_loaded, 1);    /* the rule must load */
+
+    /* Four alerts on four flows, same source: the first two pass, the rest
+     * are held back by the limit */
+    for (i = 0; i < 4; i++) {
+        int expect = (i < 2) ? 1 : 0;
+
+        assert_int_equal(ids_engine_inspect(0, 600 + (uint64_t)i, NULL, 0,
+                                            false, 0x0A000009u, 0xC0A80102u,
+                                            40000, 80, 6, true, "HTTP",
+                                            IDS_APP_UNKNOWN,
+                                            (const uint8_t *)"xyz", 3), expect);
+    }
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.rules_loaded, 1);
+    assert_int_equal(stats.alerts, 2);
+    assert_int_equal(stats.alerts_thresholded, 2);
+    ids_engine_cleanup();
+}
+
 static void test_tls_sni_across_segments(void **state)
 {
     struct ids_engine_config cfg = base_config();
@@ -621,6 +663,8 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_cross_segment_match, setup, teardown),
         cmocka_unit_test_setup_teardown(test_http_sticky_buffers, setup, teardown),
         cmocka_unit_test_setup_teardown(test_raw_rules_on_dns_flow, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_threshold_limits_alerts, setup,
+                                        teardown),
         cmocka_unit_test_setup_teardown(test_slot_reuse_drops_provider_state,
                                         setup, teardown),
         cmocka_unit_test_setup_teardown(test_need_driven_allocation, setup,

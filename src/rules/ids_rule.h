@@ -46,7 +46,10 @@ extern "C" {
                                          *   backslash continuation */
 #define IDS_MAX_CONTENTS        32      /**< content options per rule (ET: 25) */
 #define IDS_MAX_PORTS           96      /**< Port ranges per side ($HTTP_PORTS has 87) */
-#define IDS_MAX_ADDRS           4       /**< CIDR prefixes per side */
+#define IDS_MAX_ADDRS           24      /**< CIDR prefixes per side after
+                                         *   variable expansion: ET writes
+                                         *   [$HOME_NET,$HTTP_SERVERS] and a
+                                         *   list var expands to several */
 #define IDS_MSG_LEN             96
 #define IDS_MAX_ALERTS          16      /**< Matches reported per packet */
 
@@ -98,6 +101,11 @@ enum ids_buffer {
     IDS_BUF_HTTP_CONTENT_TYPE, /**< Content-Type value */
     IDS_BUF_HTTP_REQUEST_LINE, /**< Start line without CRLF */
     IDS_BUF_HTTP_HEADER_NAMES, /**< Header names, each followed by CRLF */
+    IDS_BUF_HTTP_ACCEPT,    /**< Accept header value */
+    IDS_BUF_HTTP_ACCEPT_LANG, /**< Accept-Language value */
+    IDS_BUF_HTTP_REFERER,   /**< Referer value */
+    IDS_BUF_HTTP_CONNECTION, /**< Connection value */
+    IDS_BUF_HTTP_CONTENT_LEN, /**< Content-Length value (text) */
     IDS_BUF_DNS_QUERY,      /**< DNS QNAME, dots as separators (dns.query) */
     IDS_BUF_TLS_SNI,        /**< ClientHello server name (tls_sni) */
     IDS_BUF_TLS_CERT_SUBJECT, /**< Leaf certificate subject */
@@ -175,12 +183,36 @@ struct ids_content {
 struct ids_port_range {
     uint16_t lo;
     uint16_t hi;
+    bool negated;           /**< Written as "[!80,...]": match everything else */
 };
 
 /** IPv4 CIDR prefix */
 struct ids_addr {
     uint32_t net;           /**< Host byte order */
     uint8_t bits;           /**< Prefix length */
+    bool negated;           /**< Written as "[!10.0.0.0/8,...]" */
+};
+
+/** Alert-rate policy of one rule (Snort/Suricata `threshold`) */
+enum ids_thr_type {
+    IDS_THR_LIMIT = 0,      /**< At most `count` alerts per window */
+    IDS_THR_THRESHOLD,      /**< One alert every `count` events */
+    IDS_THR_BOTH,           /**< First event only, then quiet */
+};
+
+/** What the counter is keyed on */
+enum ids_thr_track {
+    IDS_THR_BY_SRC = 0,
+    IDS_THR_BY_DST,
+    IDS_THR_BY_BOTH,
+    IDS_THR_BY_RULE,        /**< One counter for the whole rule */
+};
+
+struct ids_threshold {
+    uint8_t type;               /**< enum ids_thr_type */
+    uint8_t track;              /**< enum ids_thr_track */
+    uint32_t count;
+    uint32_t seconds;
 };
 
 struct ids_match_hit {
@@ -188,6 +220,8 @@ struct ids_match_hit {
     uint32_t rev;
     uint8_t severity;
     const char *msg;        /**< Points into the rule set (stable) */
+    /** Alert-rate policy, NULL when the rule has none (the common case) */
+    const struct ids_threshold *threshold;
 };
 
 /** Distinct skip reasons kept per rule set (then folded into "other") */

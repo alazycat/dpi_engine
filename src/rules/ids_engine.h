@@ -88,6 +88,7 @@ struct ids_engine_stats {
     uint64_t app_pool_bytes;        /**< provider slot state actually allocated */
     uint64_t alerts;
     uint64_t alerts_suppressed;     /**< Same rule already alerted this flow */
+    uint64_t alerts_thresholded;    /**< Held back by threshold/detection_filter */
     uint32_t rules_loaded;
     uint32_t rules_skipped;
     uint32_t options_ignored;

@@ -1163,6 +1163,166 @@ static void test_byte_jump(void **state)
     ids_ruleset_free(rs);
 }
 
+/* Address/port lists carry per-entry negation ("[!10.0.0.0/8,$HOME]"): the
+ * negated entries exclude, the positive ones select. */
+static void test_negated_list_entries(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_match_hit hit;
+    struct ids_packet p;
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp 10.0.0.1 any -> 1.2.3.4 [!80,443] (msg:\"np\"; "
+        "content:\"x\"; sid:280;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp [!10.0.0.1,10.0.0.2] any -> any any (msg:\"na\"; "
+        "content:\"x\"; sid:281;)", &stats), DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 2);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    memset(&p, 0, sizeof(p));
+    p.payload = (const uint8_t *)"x";
+    p.len = 1;
+    p.ip_proto = 6;
+    p.direction_known = true;
+    p.to_server = true;
+    p.src_ip = 0x0A000001u;             /* 10.0.0.1 */
+    p.dst_ip = 0x01020304u;             /* 1.2.3.4 */
+    p.src_port = 1234;
+    /* Port 80 is a negated entry for 280, and 10.0.0.1 is negated for 281:
+     * neither rule can fire here. */
+    p.dst_port = 80;
+    assert_int_equal(ids_ruleset_match(rs, &p, &hit, 2), 0);
+
+    /* A positive entry selects (the list is "443, but not 80"): port 443
+     * matches 280, while 281 still excludes the source. */
+    p.dst_port = 443;
+    assert_int_equal(ids_ruleset_match(rs, &p, &hit, 2), 1);
+    assert_int_equal(hit.sid, 280);
+
+    /* A positive entry of 281 (10.0.0.2), which is not the negated one */
+    p.src_ip = 0x0A000002u;
+    assert_int_equal(ids_ruleset_match(rs, &p, &hit, 2), 1);
+    assert_int_equal(hit.sid, 281);
+
+    ids_ruleset_free(rs);
+}
+
+/* threshold/detection_filter: parsed into the rule, applied by the engine */
+static void test_threshold_option(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_match_hit hit[2];
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"lim\"; content:\"x\"; "
+        "threshold: type limit,track by_src,count 5,seconds 30; sid:290;)",
+        &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"thr\"; content:\"x\"; "
+        "threshold: type threshold,track by_dst,count 3,seconds 10; sid:291;)",
+        &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"bad\"; content:\"x\"; "
+        "threshold: type sideways,track by_src,count 5; sid:292;)", &stats),
+        DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 2);   /* the third is rejected */
+    assert_int_equal(stats.rules_skipped, 1);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    {
+        struct ids_packet p = pkt_of("x");
+
+        int n = ids_ruleset_match(rs, &p, hit, 2);
+        const struct ids_threshold *lim = NULL;
+        const struct ids_threshold *thr = NULL;
+        int k;
+
+        assert_int_equal(n, 2);
+        /* Hits come in automaton order, not sid order */
+        for (k = 0; k < n; k++) {
+            if (hit[k].sid == 290) {
+                lim = hit[k].threshold;
+            } else if (hit[k].sid == 291) {
+                thr = hit[k].threshold;
+            }
+        }
+        assert_non_null(lim);
+        assert_non_null(thr);
+        assert_int_equal(lim->type, IDS_THR_LIMIT);
+        assert_int_equal(lim->count, 5);
+        assert_int_equal(lim->seconds, 30);
+        assert_int_equal(lim->track, IDS_THR_BY_SRC);
+        assert_int_equal(thr->type, IDS_THR_THRESHOLD);
+        assert_int_equal(thr->track, IDS_THR_BY_DST);
+    }
+    ids_ruleset_free(rs);
+}
+
+/* The extra HTTP header value buffers are selectable and independent: a rule
+ * only sees the header it names. */
+static void test_http_header_buffers(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_packet pkt;
+    struct ids_buffer_set bufs;
+    struct ids_match_hit hit[4];
+    static const uint8_t accept[] = "application/json";
+    static const uint8_t referer[] = "http://evil.example/";
+    static const uint8_t conn[] = "keep-alive";
+    static const uint8_t clen[] = "1234";
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"acc\"; http.accept; "
+                                         "content:\"json\"; sid:300;)", &stats),
+                     DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"ref\"; http.referer; "
+                                         "content:\"evil\"; sid:301;)", &stats),
+                     DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"con\"; http.connection; "
+                                         "content:\"keep-alive\"; sid:302;)",
+                                     &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs, "alert http any any -> any any "
+                                         "(msg:\"cl\"; http.content_len; "
+                                         "content:\"1234\"; sid:303;)", &stats),
+                     DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 4);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    memset(&pkt, 0, sizeof(pkt));
+    memset(&bufs, 0, sizeof(bufs));
+    put(&bufs, IDS_BUF_HTTP_ACCEPT, accept, sizeof(accept) - 1);
+    put(&bufs, IDS_BUF_HTTP_REFERER, referer, sizeof(referer) - 1);
+    put(&bufs, IDS_BUF_HTTP_CONNECTION, conn, sizeof(conn) - 1);
+    put(&bufs, IDS_BUF_HTTP_CONTENT_LEN, clen, sizeof(clen) - 1);
+    pkt.buffers = &bufs;
+    pkt.app_proto = IDS_RULE_APP_HTTP;
+
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hit, 4), 4);
+
+    /* Only Accept offered: just that one rule can fire */
+    memset(&bufs, 0, sizeof(bufs));
+    put(&bufs, IDS_BUF_HTTP_ACCEPT, accept, sizeof(accept) - 1);
+    assert_int_equal(ids_ruleset_match(rs, &pkt, hit, 4), 1);
+    assert_int_equal(hit[0].sid, 300);
+
+    ids_ruleset_free(rs);
+}
+
 /* tls.certs: the leaf certificate bytes are a buffer of their own, so a
  * rule can match the DER header or an OID inside it. */
 static void test_tls_certs_buffer(void **state)
@@ -1528,6 +1688,9 @@ int main(void)
         cmocka_unit_test(test_dotted_buffers_and_urilen),
         cmocka_unit_test(test_bsize_and_extra_buffers),
         cmocka_unit_test(test_dns_query_and_dotprefix),
+        cmocka_unit_test(test_negated_list_entries),
+        cmocka_unit_test(test_threshold_option),
+        cmocka_unit_test(test_http_header_buffers),
         cmocka_unit_test(test_byte_jump),
         cmocka_unit_test(test_tls_certs_buffer),
         cmocka_unit_test(test_isdataat),

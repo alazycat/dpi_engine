@@ -78,6 +78,25 @@ static struct output_sink *g_sink;
 static struct ids_engine_stats g_stats;
 static uint32_t g_workers;
 static struct ids_dedup_slot *g_dedup;      /**< workers x slots */
+
+/**
+ * threshold/detection_filter counters.
+ *
+ * One entry per (rule, track key) with a window start and a count. The table
+ * is a fixed array with a rolling insert: rules that carry a threshold are a
+ * minority, and a missing entry only means the window restarts.
+ */
+#define IDS_THRESHOLD_SLOTS 2048
+
+struct ids_thr_slot {
+    uint64_t key;               /**< sid ^ track key; 0 = free */
+    uint64_t window_start_ms;
+    uint32_t count;
+    bool used;
+};
+
+static struct ids_thr_slot g_thresholds[IDS_THRESHOLD_SLOTS];
+static uint32_t g_thr_next;
 static uint32_t g_dedup_next;
 
 /* ============================================================================
@@ -400,6 +419,8 @@ void ids_engine_cleanup(void)
         free(g_pcre_scratch);
         g_pcre_scratch = NULL;
     }
+    memset(g_thresholds, 0, sizeof(g_thresholds));
+    g_thr_next = 0;
     free(g_dedup);
     g_dedup = NULL;
     g_workers = 0;
@@ -434,6 +455,88 @@ struct match_job {
 };
 
 /** Run the rule set over one buffer and emit at most one alert per rule */
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+/** Key the counter the way the rule asked (by_src/by_dst/by_both/by_rule) */
+static uint64_t thr_key(const struct ids_threshold *thr,
+                        const struct match_job *job)
+{
+    uint64_t k = (uint64_t)job->src_ip << 32 | job->dst_ip;
+
+    switch (thr->track) {
+    case IDS_THR_BY_SRC:
+        k = job->src_ip;
+        break;
+    case IDS_THR_BY_DST:
+        k = job->dst_ip;
+        break;
+    case IDS_THR_BY_BOTH:
+        k = ((uint64_t)job->src_ip << 32) | job->dst_ip;
+        break;
+    default:
+        k = 0;
+        break;
+    }
+    return k;
+}
+
+/**
+ * Should this alert be emitted, given the rule's threshold policy?
+ *
+ * - limit:     at most `count` alerts per window
+ * - threshold: one alert every `count` events
+ * - both:      only the first event of a window
+ */
+static bool threshold_allows(const struct ids_threshold *thr,
+                             const struct match_job *job, uint32_t sid)
+{
+    uint64_t now = now_ms();
+    uint64_t key = ((uint64_t)sid << 20) ^ thr_key(thr, job);
+    uint32_t i;
+    struct ids_thr_slot *slot = NULL;
+
+    if (key == 0) {
+        key = 1;                /* 0 means "free entry" */
+    }
+    for (i = 0; i < IDS_THRESHOLD_SLOTS; i++) {
+        struct ids_thr_slot *s = &g_thresholds[i];
+
+        if (s->used && s->key == key) {
+            slot = s;
+            break;
+        }
+    }
+    if (slot == NULL) {
+        slot = &g_thresholds[g_thr_next % IDS_THRESHOLD_SLOTS];
+        g_thr_next++;
+        slot->used = true;
+        slot->key = key;
+        slot->count = 0;
+        slot->window_start_ms = now;
+    } else if (now - slot->window_start_ms >=
+               (uint64_t)thr->seconds * 1000ull) {
+        slot->window_start_ms = now;
+        slot->count = 0;
+    }
+
+    slot->count++;
+    switch (thr->type) {
+    case IDS_THR_LIMIT:
+        return slot->count <= thr->count;
+    case IDS_THR_THRESHOLD:
+        return (slot->count % thr->count) == 0;
+    case IDS_THR_BOTH:
+    default:
+        return slot->count == 1;
+    }
+}
+
 static int run_match_buffers(const struct match_job *job, const uint8_t *payload,
                              size_t len, size_t stream_offset,
                              const struct ids_buffer_set *buffers)
@@ -473,6 +576,11 @@ static int run_match_buffers(const struct match_job *job, const uint8_t *payload
 
         if (!dedup_first(job->worker, job->flow_id, hits[i].sid)) {
             g_stats.alerts_suppressed++;
+            continue;
+        }
+            if (hits[i].threshold != NULL &&
+            !threshold_allows(hits[i].threshold, job, hits[i].sid)) {
+            g_stats.alerts_thresholded++;
             continue;
         }
         if (g_sink == NULL) {

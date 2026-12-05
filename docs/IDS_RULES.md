@@ -795,6 +795,57 @@ NULL 当成内存不足 —— **整个规则集加载失败**。这正是"支�
 `syntax` 1,139、`threshold` 1,019、`http.response_body` 513、`byte_jump` 126、
 `http.content_len` 124。
 
+## 19. 零头清理：变量列表、threshold、HTTP 头缓冲（实测 83.6%）
+
+一轮清掉四类"零头"，共 **+1,848**。
+
+### 19.1 度量工具本身的 bug（先修）
+
+`ids_rulecheck -v` 为每条规则单独建临时 ruleset 复跑，却**没有传入变量表**，
+于是 51,636 行都被记成 `[variable]`——采样完全失真。修好后才能看出真实原因。
+
+### 19.2 变量列表展开的内存上限（+587）
+
+`IDS_MAX_ADDRS` 是 **4**，而 `[$HOME_NET,$HTTP_SERVERS]` 展开成 **6** 个前缀
+（`HOME_NET` 本身是 3 项的通配列表）。提到 24（8 个列表变量）。
+同时支持列表内**逐项取反**：`[!224.0.0.1,$EXTERNAL_NET]` 与
+`[$EXTERNAL_NET,!255.255.255.255]` 都是"在正项里、且不在负项里"的语义，
+`[$HOME_NET,...]` 的嵌套方括号在解析时摊平。
+
+### 19.3 `threshold` / `detection_filter`（+1,016）
+
+`type <limit|threshold|both>` × `track <by_src|by_dst|by_both|by_rule>` ×
+`count N, seconds S`。计数在**引擎**（跨流的告警速率），不在匹配器：
+命中的 `ids_match_hit` 带 `const struct ids_threshold *`（多数规则是 NULL），
+引擎用 2048 条固定表按 `(sid, track key)` 计数，新统计项
+`alerts_thresholded`。未知的 `type`/`track`/键名 → 整条拒绝。
+
+### 19.4 HTTP 扩展头缓冲（+245）
+
+`http.accept` / `http.accept_lang` / `http.referer` / `http.connection` /
+`http.content_len` 五个缓冲：解析器在遍历头块时直接记录指针+长度
+（头块本身已保留，零拷贝），provider 按 `owns_mask` 输出。
+
+### 19.5 实测
+
+| 项目 | 前 | 后 |
+|------|----|----|
+| 可用规则 | 41,470（80.0%） | **43,318（83.6%）** |
+| `syntax` | 1,139 | 0 |
+| `threshold` | 1,019 | 0 |
+| `http.accept`/`referer`/… | ~500 | 0 |
+
+剩余：`http.request_body` 4,319、`file.data`+`file_data` 2,473、
+`http.response_body` 571、`byte_test` 134、`byte_jump` 130、`sid` 103（规则内
+变量出现在 sid 位置等极端写法）——**除消息体外只剩零头**。
+
+### 19.6 顺带发现的债务（未处理）
+
+`struct ids_rule` 里的定长数组按最坏情况付费：`sport[96]`+`dport[96]` ≈
+**1,152 B/规则**，`src[24]`+`dst[24]` ≈ 384 B/规则。43,318 条规则约
+**66 MiB**，而绝大多数规则只用 1–2 个端口范围。把它们改成和 `content`
+一样的按需分配，可以省下大部分；这是独立的一轮工作。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

@@ -83,6 +83,9 @@ struct ids_rule {
     bool has_urilen;
     uint32_t urilen_min;
     uint32_t urilen_max;
+    /* threshold/detection_filter: alert-rate policy */
+    bool has_threshold;
+    struct ids_threshold threshold;
     /* stream_size: bytes seen in one direction of the stream so far */
     bool has_stream_size;
     uint8_t stream_size_dir;        /**< 0 = client, 1 = server, 2 = both */
@@ -228,6 +231,29 @@ static size_t token_copy(const char *src, char *dst, size_t size)
  * ============================================================================ */
 
 /** Parse "80", "1000:2000", ":1024", "1024:" or a comma separated list */
+/**
+ * Trim the brackets a nested list leaves behind.
+ *
+ * A variable may expand to a list (`var HOME_NET [a,b]`), so
+ * `[$HOME_NET,$OTHER]` becomes `[[a,b],[c]]`. The outer pair is removed by
+ * the list parser; this flattens the members.
+ */
+static char *unbracket(char *tok)
+{
+    while (*tok == '[' || *tok == ' ' || *tok == '\t') {
+        tok++;
+    }
+    {
+        size_t n = strlen(tok);
+
+        while (n > 0 && (tok[n - 1] == ']' || tok[n - 1] == ' ' ||
+                         tok[n - 1] == '\t')) {
+            tok[--n] = '\0';
+        }
+    }
+    return tok;
+}
+
 static bool parse_port_list(const char *text, struct ids_port_range *out,
                             uint8_t *count, bool *any, bool *negated)
 {
@@ -262,7 +288,15 @@ static bool parse_port_list(const char *text, struct ids_port_range *out,
         unsigned long lo = 0;
         unsigned long hi = 0;
         char *colon;
+        bool entry_negated = false;
 
+        tok = unbracket(tok);
+        /* Suricata allows "[!80,443]": that entry is excluded, the list is
+         * still an OR of the remaining ones. */
+        if (tok[0] == '!') {
+            entry_negated = true;
+            tok++;
+        }
         if (*count >= IDS_MAX_PORTS) {
             return false;               /* reported as "ports" by the caller */
         }
@@ -279,6 +313,7 @@ static bool parse_port_list(const char *text, struct ids_port_range *out,
         }
         out[*count].lo = (uint16_t)lo;
         out[*count].hi = (uint16_t)hi;
+        out[*count].negated = entry_negated;
         (*count)++;
     }
     return *count > 0;
@@ -327,8 +362,17 @@ static bool parse_addr_list(const char *text, struct ids_addr *out,
             unsigned d;
             unsigned bits;
         } ip;
-        char *slash = strchr(tok, '/');
+        char *slash;
+        bool entry_negated = false;
 
+        tok = unbracket(tok);
+        /* "[!10.0.0.0/8,192.168.0.0/16]": that entry is excluded, the list
+         * stays an OR over the rest. */
+        if (tok[0] == '!') {
+            entry_negated = true;
+            tok++;
+        }
+        slash = strchr(tok, '/');
         if (*count >= IDS_MAX_ADDRS) {
             return false;
         }
@@ -347,6 +391,7 @@ static bool parse_addr_list(const char *text, struct ids_addr *out,
         out[*count].net = ((uint32_t)ip.a << 24) | ((uint32_t)ip.b << 16) |
                           ((uint32_t)ip.c << 8) | ip.d;
         out[*count].bits = (uint8_t)ip.bits;
+        out[*count].negated = entry_negated;
         /* Normalise the network part so the mask compare is a plain == */
         if (ip.bits == 0) {
             out[*count].net = 0;
@@ -725,7 +770,7 @@ static bool option_unsupported(const char *key)
         "tls_store", "ja3_hash", "ja3_string", "ja4_hash", "dns_query",
         "ssh_proto", "ssh_banner", "ip_proto", "sameip",
         "byte_extract", "pkt_data",
-        "replace", "resp_", "tag", "detection_filter", "threshold",
+        "replace", "resp_", "tag",
     };
     size_t i;
 
@@ -1299,6 +1344,102 @@ static int parse_byte_jump(struct ids_rule *rule, const char *val, size_t len)
     return 1;
 }
 
+/**
+ * Parse `threshold: type <limit|threshold|both>, track <by_src|by_dst|
+ * by_both|by_rule>, count N[, seconds S]` (and the `detection_filter` alias,
+ * which uses the same words with `track` defaulting to by_src).
+ *
+ * The counting itself is the engine's job: it sees alerts across flows,
+ * while the matcher only sees one message.
+ */
+static int parse_threshold(struct ids_rule *rule, const char *val, size_t len,
+                           bool is_filter)
+{
+    char buf[160];
+    char *save = NULL;
+    char *tok;
+
+    while (len > 0 && (val[0] == ' ' || val[0] == '\t')) {
+        val++;
+        len--;
+    }
+    while (len > 0 && (val[len - 1] == ' ' || val[len - 1] == '\t' ||
+                       val[len - 1] == '"')) {
+        len--;
+    }
+    if (len == 0 || len >= sizeof(buf)) {
+        return -1;
+    }
+    memcpy(buf, val, len);
+    buf[len] = '\0';
+
+    memset(&rule->threshold, 0, sizeof(rule->threshold));
+    rule->threshold.type = IDS_THR_LIMIT;
+    rule->threshold.track = is_filter ? IDS_THR_BY_SRC : IDS_THR_BY_SRC;
+    rule->threshold.seconds = 60;
+
+    /* Fields come as "type limit" / "count 10" - the key and value alternate
+     * with a space, but some rules write "count 10,seconds 60". */
+    for (tok = strtok_r(buf, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        char key[32];
+        char value[32];
+        int n = 0;
+
+        while (*tok == ' ') {
+            tok++;
+        }
+        if (sscanf(tok, "%31s %31s", key, value) != 2) {
+            return -1;
+        }
+        if (strcmp(key, "type") == 0) {
+            if (strcmp(value, "limit") == 0) {
+                rule->threshold.type = IDS_THR_LIMIT;
+            } else if (strcmp(value, "threshold") == 0) {
+                rule->threshold.type = IDS_THR_THRESHOLD;
+            } else if (strcmp(value, "both") == 0) {
+                rule->threshold.type = IDS_THR_BOTH;
+            } else {
+                return -1;
+            }
+        } else if (strcmp(key, "track") == 0) {
+            if (strcmp(value, "by_src") == 0) {
+                rule->threshold.track = IDS_THR_BY_SRC;
+            } else if (strcmp(value, "by_dst") == 0) {
+                rule->threshold.track = IDS_THR_BY_DST;
+            } else if (strcmp(value, "by_both") == 0) {
+                rule->threshold.track = IDS_THR_BY_BOTH;
+            } else if (strcmp(value, "by_rule") == 0) {
+                rule->threshold.track = IDS_THR_BY_RULE;
+            } else {
+                return -1;
+            }
+        } else if (strcmp(key, "count") == 0) {
+            uint32_t v;
+
+            if (!parse_u32(value, &v) || v == 0) {
+                return -1;
+            }
+            rule->threshold.count = v;
+        } else if (strcmp(key, "seconds") == 0) {
+            uint32_t v;
+
+            if (!parse_u32(value, &v) || v == 0) {
+                return -1;
+            }
+            rule->threshold.seconds = v;
+        } else {
+            return -1;          /* unknown key: do not guess */
+        }
+        n++;
+    }
+    if (rule->threshold.count == 0) {
+        return -1;
+    }
+    rule->has_threshold = true;
+    return 1;
+}
+
 static bool parse_bsize(const char *val, struct ids_rule *rule)
 {
     const char *op = strstr(val, "<>");
@@ -1650,6 +1791,12 @@ static int apply_option(struct ids_rule *rule, const char *key,
         rule->sticky = IDS_BUF_HTTP_HEADER_NAMES;
         return 1;
     }
+    if (strcmp(key, "threshold") == 0) {
+        return parse_threshold(rule, val, val_len, false);
+    }
+    if (strcmp(key, "detection_filter") == 0) {
+        return parse_threshold(rule, val, val_len, true);
+    }
     if (strcmp(key, "byte_jump") == 0) {
         return parse_byte_jump(rule, val, val_len);
     }
@@ -1661,6 +1808,29 @@ static int apply_option(struct ids_rule *rule, const char *key,
     }
     if (strcmp(key, "byte_test") == 0) {
         return parse_byte_test(rule, val, val_len);
+    }
+    if (strcmp(key, "http_accept") == 0 || strcmp(key, "http.accept") == 0) {
+        rule->sticky = IDS_BUF_HTTP_ACCEPT;
+        return 1;
+    }
+    if (strcmp(key, "http_accept_lang") == 0 ||
+        strcmp(key, "http.accept_lang") == 0) {
+        rule->sticky = IDS_BUF_HTTP_ACCEPT_LANG;
+        return 1;
+    }
+    if (strcmp(key, "http_referer") == 0 || strcmp(key, "http.referer") == 0) {
+        rule->sticky = IDS_BUF_HTTP_REFERER;
+        return 1;
+    }
+    if (strcmp(key, "http_connection") == 0 ||
+        strcmp(key, "http.connection") == 0) {
+        rule->sticky = IDS_BUF_HTTP_CONNECTION;
+        return 1;
+    }
+    if (strcmp(key, "http_content_len") == 0 ||
+        strcmp(key, "http.content_len") == 0) {
+        rule->sticky = IDS_BUF_HTTP_CONTENT_LEN;
+        return 1;
     }
     if (strcmp(key, "bsize") == 0) {
         /* Same operator set as dsize, applied to the anchor buffer */
@@ -2290,32 +2460,58 @@ uint32_t ids_ruleset_max_anchor_len(const struct ids_ruleset *rs)
  * Matching
  * ============================================================================ */
 
+/** Address list match with per-entry negation (see port_in_list) */
 static bool addr_in_list(uint32_t ip, const struct ids_addr *list, uint8_t count)
 {
     uint8_t i;
+    bool has_positive = false;
+    bool positive_hit = false;
 
     for (i = 0; i < count; i++) {
         uint32_t mask = (list[i].bits == 0) ? 0
                                             : (0xFFFFFFFFu << (32 - list[i].bits));
+        bool inside = ((ip & mask) == list[i].net);
 
-        if ((ip & mask) == list[i].net) {
-            return true;
+        if (list[i].negated) {
+            if (inside) {
+                return false;
+            }
+        } else {
+            has_positive = true;
+            if (inside) {
+                positive_hit = true;
+            }
         }
     }
-    return false;
+    return has_positive ? positive_hit : true;
 }
 
+/**
+ * Port list match with per-entry negation: a value inside a negated entry
+ * fails, otherwise any positive entry (or no positive entry at all) matches.
+ */
 static bool port_in_list(uint16_t port, const struct ids_port_range *list,
                          uint8_t count)
 {
     uint8_t i;
+    bool has_positive = false;
+    bool positive_hit = false;
 
     for (i = 0; i < count; i++) {
-        if (port >= list[i].lo && port <= list[i].hi) {
-            return true;
+        bool inside = (port >= list[i].lo && port <= list[i].hi);
+
+        if (list[i].negated) {
+            if (inside) {
+                return false;
+            }
+        } else {
+            has_positive = true;
+            if (inside) {
+                positive_hit = true;
+            }
         }
     }
-    return false;
+    return has_positive ? positive_hit : true;
 }
 
 /** Header/flow/dsize checks that do not depend on the payload */
@@ -2833,6 +3029,8 @@ static void report(struct match_ctx *m, uint32_t rule_idx,
     m->out[m->found].rev = rule->rev;
     m->out[m->found].severity = rule->severity;
     m->out[m->found].msg = rule->msg;
+    m->out[m->found].threshold =
+        rule->has_threshold ? &rule->threshold : NULL;
     m->found++;
 }
 
