@@ -301,19 +301,36 @@ static int emit_run(struct ids_stream_table *table, struct stream_dir *d,
 }
 
 /** Handle one contiguous payload; returns bytes emitted */
-static int feed_contiguous(struct ids_stream_table *table, struct stream_dir *d,
-                           bool from_client, const uint8_t *payload, size_t len,
-                           ids_stream_emit_fn emit, void *user)
+static void view_update(struct ids_stream_view *view,
+                        const struct stream_slot *slot)
 {
+    if (view == NULL) {
+        return;
+    }
+    view->client_bytes = slot->dir[0].end_abs;
+    view->server_bytes = slot->dir[1].end_abs;
+}
+
+static int feed_contiguous(struct ids_stream_table *table,
+                           struct stream_slot *slot, bool from_client,
+                           const uint8_t *payload, size_t len,
+                           ids_stream_emit_fn emit, void *user,
+                           struct ids_stream_view *view)
+{
+    struct stream_dir *d = &slot->dir[from_client ? 0 : 1];
+
     window_append(table, d, payload, len);
     d->next_seq += (uint32_t)len;
+    /* Totals include this run: a rule may ask stream_size about the very
+     * bytes it is looking at */
+    view_update(view, slot);
     return emit_run(table, d, from_client, len, emit, user);
 }
 
 int ids_stream_feed(struct ids_stream_table *table, const struct flow_key *key,
                     bool from_client, uint32_t seq, const uint8_t *payload,
                     size_t len, ids_stream_emit_fn emit, void *user,
-                    uint32_t *out_slot)
+                    uint32_t *out_slot, struct ids_stream_view *view)
 {
     struct stream_slot *slot;
     struct stream_dir *d;
@@ -345,15 +362,15 @@ int ids_stream_feed(struct ids_stream_table *table, const struct flow_key *key,
     }
 
     if (seq == d->next_seq) {
-        emitted += feed_contiguous(table, d, from_client, payload, len, emit,
-                                   user);
+        emitted += feed_contiguous(table, slot, from_client, payload, len,
+                                   emit, user, view);
         /* A held out-of-order segment may now be contiguous */
         if (d->ooo_valid && d->ooo_seq == d->next_seq) {
             uint32_t ooo_len = d->ooo_len;
 
             d->ooo_valid = false;
-            emitted += feed_contiguous(table, d, from_client, d->ooo, ooo_len,
-                                       emit, user);
+            emitted += feed_contiguous(table, slot, from_client, d->ooo,
+                                       ooo_len, emit, user, view);
         }
         return emitted;
     }
@@ -369,8 +386,8 @@ int ids_stream_feed(struct ids_stream_table *table, const struct flow_key *key,
             if (skip >= len) {
                 return 0;
             }
-            emitted += feed_contiguous(table, d, from_client, payload + skip,
-                                       len - skip, emit, user);
+            emitted += feed_contiguous(table, slot, from_client, payload + skip,
+                                       len - skip, emit, user, view);
             return emitted;
         }
 
@@ -397,23 +414,23 @@ int ids_stream_feed(struct ids_stream_table *table, const struct flow_key *key,
             uint32_t ooo_len = d->ooo_len;
 
             d->ooo_valid = false;
-            emitted += feed_contiguous(table, d, from_client, d->ooo, ooo_len,
-                                       emit, user);
+            emitted += feed_contiguous(table, slot, from_client, d->ooo,
+                                       ooo_len, emit, user, view);
         }
         /* Now the current packet is either contiguous or a new gap */
         {
             int32_t again = (int32_t)(seq - d->next_seq);
 
             if (again == 0) {
-                emitted += feed_contiguous(table, d, from_client, payload, len,
-                                           emit, user);
+                emitted += feed_contiguous(table, slot, from_client, payload,
+                                           len, emit, user, view);
             } else if (again < 0) {
                 uint32_t skip = (uint32_t)(-again);
 
                 if (skip < len) {
-                    emitted += feed_contiguous(table, d, from_client,
+                    emitted += feed_contiguous(table, slot, from_client,
                                                payload + skip, len - skip,
-                                               emit, user);
+                                               emit, user, view);
                 }
             } else {
                 table->stats.ooo_dropped++;

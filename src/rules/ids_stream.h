@@ -44,6 +44,17 @@ extern "C" {
 #define IDS_STREAM_WINDOW_MAX       (64 * 1024)
 #define IDS_STREAM_OOO_MAX          1536        /**< One held segment */
 
+/**
+ * Per-direction stream totals, kept up to date while a payload is fed.
+ *
+ * Filled before every emit callback, so a rule evaluated on the emitted
+ * bytes sees the byte count *including* those bytes (stream_size).
+ */
+struct ids_stream_view {
+    uint64_t client_bytes;      /**< Bytes seen client -> server so far */
+    uint64_t server_bytes;      /**< Bytes seen server -> client so far */
+};
+
 struct ids_stream_config {
     uint32_t slots;             /**< 0 = default */
     uint32_t window;            /**< Bytes kept per direction (0 = default) */
@@ -98,6 +109,7 @@ void ids_stream_destroy(struct ids_stream_table *table);
  * @param len Payload length
  * @param emit Callback for contiguous runs
  * @param user Callback context
+ * @param view     Optional: per-direction totals, updated before each emit
  * @param out_slot Optional: index of the flow's slot in the table (lets a
  *        caller key its own per-slot state, e.g. HTTP parsers, to the same
  *        slot), or UINT32_MAX when the flow has no slot
@@ -109,7 +121,7 @@ void ids_stream_destroy(struct ids_stream_table *table);
 int ids_stream_feed(struct ids_stream_table *table, const struct flow_key *key,
                     bool from_client, uint32_t seq, const uint8_t *payload,
                     size_t len, ids_stream_emit_fn emit, void *user,
-                    uint32_t *out_slot);
+                    uint32_t *out_slot, struct ids_stream_view *view);
 
 /**
  * @brief Observe slot creation and recycling

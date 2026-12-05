@@ -144,9 +144,9 @@ static void test_parse_unsupported_rules_are_skipped(void **state)
     struct ids_ruleset *rs = ids_ruleset_create();
     struct ids_load_stats stats;
     const char *const bad[] = {
-        /* Binary matcher we do not implement */
-        "alert tcp any any -> any any (msg:\"byte\"; content:\"a\"; "
-        "byte_jump:1,0; sid:10;)",
+        /* Rewrite action: IPS-only, out of scope for a bypass sensor */
+        "alert tcp any any -> any any (msg:\"replace\"; content:\"a\"; "
+        "replace:\"a\",\"b\"; sid:10;)",
         /* Protocol buffer we do not implement (bodies are not kept) */
         "alert tcp any any -> any any (msg:\"body\"; http_client_body; "
         "content:\"/admin\"; sid:11;)",
@@ -222,13 +222,13 @@ static void test_reject_reasons(void **state)
     uint32_t i;
     bool saw_variable = false;
     bool saw_app_proto = false;
-    bool saw_byte_jump = false;
+    bool saw_replace = false;
     bool saw_sid = false;
     static const char *const rules[] = {
         "alert tcp $HOME_NET any -> $EXTERNAL_NET any (msg:\"v\"; "
         "content:\"a\"; sid:1;)",
         "alert ntp any any -> any any (msg:\"h\"; content:\"a\"; sid:2;)",
-        "alert tcp any any -> any any (msg:\"b\"; byte_jump:1,0; "
+        "alert tcp any any -> any any (msg:\"b\"; replace:\"a\",\"b\"; "
         "sid:3;)",
         "alert tcp any any -> any any (msg:\"nodid\"; content:\"a\";)",
         "not a rule at all",
@@ -248,12 +248,12 @@ static void test_reject_reasons(void **state)
     for (i = 0; i < st.rejected_count; i++) {
         if (strcmp(st.rejected[i].name, "variable") == 0) saw_variable = true;
         if (strcmp(st.rejected[i].name, "app-proto") == 0) saw_app_proto = true;
-        if (strcmp(st.rejected[i].name, "byte_jump") == 0) saw_byte_jump = true;
+        if (strcmp(st.rejected[i].name, "replace") == 0) saw_replace = true;
         if (strcmp(st.rejected[i].name, "sid") == 0) saw_sid = true;
     }
     assert_true(saw_variable);
     assert_true(saw_app_proto);
-    assert_true(saw_byte_jump);
+    assert_true(saw_replace);
     assert_true(saw_sid);
     /* Sorted by descending count: at least one bucket has two entries is
      * not guaranteed here, but the sort must keep the sum intact */
@@ -1088,6 +1088,81 @@ static void test_byte_test(void **state)
     ids_ruleset_free(rs);
 }
 
+/* byte_jump: read a length and move the cursor, so a following content with
+ * distance:0 starts where the jump landed. This is how the RPC rules in ET
+ * walk a stub (jump, jump, then match). */
+static void test_byte_jump(void **state)
+{
+    struct ids_ruleset *rs = ids_ruleset_create();
+    struct ids_load_stats stats;
+    struct ids_match_hit hit[3];
+    /* anchor | value(2 bytes) | skipped | 'Z' */
+    static const uint8_t jumped[] = { 0x00, 0x01, 0x00, 0x02, 0xAA, 0xBB, 'Z' };
+    static const uint8_t aligned[] = { 0x00, 0x01, 0x00, 0x02, 0xAA, 0xBB,
+                                       0xCC, 0xDD, 'Z' };
+    static const uint8_t no_tail[] = { 0x00, 0x01, 0x00, 0x02, 0xAA, 0xBB };
+    static const uint8_t two_jumps[] = { 0x00, 0x01, 0x00, 0x02, 0xAA, 0xBB,
+                                         0x00, 0x02, 0xCC, 0xDD, 'Z' };
+    struct ids_packet p;
+
+    (void)state;
+
+    memset(&stats, 0, sizeof(stats));
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"jump\"; content:\"|00 01|\"; "
+        "byte_jump:2,0,relative; content:\"Z\"; distance:0; sid:270;)",
+        &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"align\"; "
+        "content:\"|00 01|\"; byte_jump:2,0,relative,align; "
+        "content:\"Z\"; distance:0; sid:271;)", &stats), DPI_SUCCESS);
+    assert_int_equal(ids_ruleset_add(rs,
+        "alert tcp any any -> any any (msg:\"two\"; content:\"|00 01|\"; "
+        "byte_jump:2,0,relative; byte_jump:2,0,relative; content:\"Z\"; "
+        "distance:0; sid:272;)", &stats), DPI_SUCCESS);
+    assert_int_equal(stats.rules_loaded, 3);
+    assert_int_equal(ids_ruleset_build(rs), DPI_SUCCESS);
+
+    memset(&p, 0, sizeof(p));
+    p.payload = jumped;
+    p.len = sizeof(jumped);
+    assert_int_equal(ids_ruleset_match(rs, &p, hit, 3), 1);
+    assert_int_equal(hit[0].sid, 270);
+
+    /* align rounds the 2-byte value up to 4: the same payload misses */
+    assert_int_equal(ids_ruleset_match(rs, &p, hit, 3), 1);
+    p.payload = aligned;                 /* 'Z' at the aligned position */
+    p.len = sizeof(aligned);
+    assert_int_equal(ids_ruleset_match(rs, &p, hit, 3), 2); /* 270 + 271 */
+
+    /* Two jumps in sequence: first to 6, read 2 bytes there, then to 10.
+     * `distance:0` searches *forward* from the cursor (Suricata semantics),
+     * so the single-jump rules reach the same 'Z' - all three match, and
+     * the point here is that the two-jump rule lands exactly on it. */
+    p.payload = two_jumps;
+    p.len = sizeof(two_jumps);
+    {
+        int n = ids_ruleset_match(rs, &p, hit, 3);
+        bool saw_two = false;
+        int k;
+
+        assert_int_equal(n, 3);
+        for (k = 0; k < n; k++) {
+            if (hit[k].sid == 272) {
+                saw_two = true;
+            }
+        }
+        assert_true(saw_two);
+    }
+
+    /* No bytes where the jump lands: no match, no read past the end */
+    p.payload = no_tail;
+    p.len = sizeof(no_tail);
+    assert_int_equal(ids_ruleset_match(rs, &p, hit, 3), 0);
+
+    ids_ruleset_free(rs);
+}
+
 /* tls.certs: the leaf certificate bytes are a buffer of their own, so a
  * rule can match the DER header or an OID inside it. */
 static void test_tls_certs_buffer(void **state)
@@ -1351,8 +1426,8 @@ static void test_load_file(void **state)
     fprintf(fp, "alert tcp any any -> any any (msg:\"split\"; \\\n");
     fprintf(fp, "content:\"HTTP/1.1\"; sid:201;)\n");
     /* Unsupported rule must be counted, not fatal */
-    fprintf(fp, "alert tcp any any -> any any (msg:\"byte\"; "
-                "byte_jump:1,0; sid:202;)\n");
+    fprintf(fp, "alert tcp any any -> any any (msg:\"rep\"; "
+                "replace:\"a\",\"b\"; sid:202;)\n");
     fclose(fp);
 
     memset(&stats, 0, sizeof(stats));
@@ -1453,6 +1528,7 @@ int main(void)
         cmocka_unit_test(test_dotted_buffers_and_urilen),
         cmocka_unit_test(test_bsize_and_extra_buffers),
         cmocka_unit_test(test_dns_query_and_dotprefix),
+        cmocka_unit_test(test_byte_jump),
         cmocka_unit_test(test_tls_certs_buffer),
         cmocka_unit_test(test_isdataat),
         cmocka_unit_test(test_byte_test),

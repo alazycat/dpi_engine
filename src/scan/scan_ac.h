@@ -98,6 +98,16 @@ uint32_t scan_ac_pattern_count(const struct scan_ac *ac);
  *                cleared otherwise (may be NULL)
  * @return Number of matches reported before any abort
  */
+/**
+ * @brief Build from binary patterns with explicit lengths
+ *
+ * Rule anchors are binary (a pattern may start with a NUL byte), so they
+ * cannot go through the C-string form.
+ */
+struct scan_ac *scan_ac_build_bin(const uint8_t *const *patterns,
+                                  const size_t *lens, size_t count,
+                                  bool ignore_case);
+
 size_t scan_ac_scan(const struct scan_ac *ac, const uint8_t *buf, size_t len,
                     const struct scan_ac_hooks *hooks, bool *aborted);
 

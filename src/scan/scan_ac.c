@@ -136,8 +136,16 @@ static uint32_t ac_add_child(struct scan_ac *ac, uint32_t parent, uint16_t sym)
     return node;
 }
 
-struct scan_ac *scan_ac_build_ex(const char *const *patterns,
-                                 size_t count, bool ignore_case)
+/**
+ * Build an automaton from explicit (bytes, length) patterns.
+ *
+ * The length-aware form exists because rule anchors are binary: a pattern
+ * like "|00 01 86 A0|" starts with a NUL, which a C-string interface would
+ * read as an empty pattern.
+ */
+static struct scan_ac *ac_build(const uint8_t *const *patterns,
+                                const size_t *lens, size_t count,
+                                bool ignore_case)
 {
     struct scan_ac *ac = NULL;
     uint16_t rank[256];
@@ -158,13 +166,10 @@ struct scan_ac *scan_ac_build_ex(const char *const *patterns,
         size_t len;
         size_t k;
 
-        if (patterns[i] == NULL) {
+        if (patterns[i] == NULL || lens[i] == 0) {
             return NULL;
         }
-        len = strlen(patterns[i]);
-        if (len == 0) {
-            return NULL;
-        }
+        len = lens[i];
         total += len;
         for (k = 0; k < len; k++) {
             uint8_t c = (uint8_t)patterns[i][k];
@@ -214,18 +219,18 @@ struct scan_ac *scan_ac_build_ex(const char *const *patterns,
 
     /* --- Trie ------------------------------------------------------- */
     for (i = 0; i < count; i++) {
-        const char *pat = patterns[i];
+        const uint8_t *pat = patterns[i];
         uint32_t node = 0;
+        size_t k;
 
-        while (*pat != '\0') {
-            uint16_t sym = ac->map[(uint8_t)*pat];
+        for (k = 0; k < lens[i]; k++) {
+            uint16_t sym = ac->map[pat[k]];
             uint32_t child = ac_trie_child(ac, node, sym);
 
             if (child == AC_NO_NODE) {
                 child = ac_add_child(ac, node, sym);
             }
             node = child;
-            pat++;
         }
         ac->out_next[i] = ac->nodes[node].out;
         ac->nodes[node].out = (uint32_t)i;
@@ -307,6 +312,38 @@ fail:
     free(queue);
     scan_ac_free(ac);
     return NULL;
+}
+
+struct scan_ac *scan_ac_build_ex(const char *const *patterns, size_t count,
+                                 bool ignore_case)
+{
+    size_t *lens;
+    size_t i;
+    struct scan_ac *ac;
+
+    if (patterns == NULL || count == 0) {
+        return NULL;
+    }
+    lens = calloc(count, sizeof(*lens));
+    if (lens == NULL) {
+        return NULL;
+    }
+    for (i = 0; i < count; i++) {
+        lens[i] = (patterns[i] != NULL) ? strlen(patterns[i]) : 0;
+    }
+    ac = ac_build((const uint8_t *const *)patterns, lens, count, ignore_case);
+    free(lens);
+    return ac;
+}
+
+struct scan_ac *scan_ac_build_bin(const uint8_t *const *patterns,
+                                  const size_t *lens, size_t count,
+                                  bool ignore_case)
+{
+    if (patterns == NULL || lens == NULL) {
+        return NULL;
+    }
+    return ac_build(patterns, lens, count, ignore_case);
 }
 
 struct scan_ac *scan_ac_build(const char *const *patterns, size_t count)

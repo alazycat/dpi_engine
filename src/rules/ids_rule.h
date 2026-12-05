@@ -44,7 +44,7 @@ extern "C" {
 #define IDS_MAX_RULES           8192    /**< Rules per rule set */
 #define IDS_RULE_LINE_MAX       4096    /**< One rule line, after \
                                          *   backslash continuation */
-#define IDS_MAX_CONTENTS        8       /**< content options per rule */
+#define IDS_MAX_CONTENTS        32      /**< content options per rule (ET: 25) */
 #define IDS_MAX_PORTS           96      /**< Port ranges per side ($HTTP_PORTS has 87) */
 #define IDS_MAX_ADDRS           4       /**< CIDR prefixes per side */
 #define IDS_MSG_LEN             96
@@ -115,6 +115,7 @@ enum ids_byte_test_op {
     IDS_BT_GE,
     IDS_BT_AND,
     IDS_BT_XOR,
+    IDS_BT_NE,
 };
 
 #define IDS_MAX_BYTE_TEST       4   /**< per rule */
@@ -133,6 +134,26 @@ struct ids_byte_test {
     uint8_t str[IDS_BYTE_TEST_STR_MAX];
     uint8_t str_len;
 };
+
+/**
+ * One `byte_jump` option: read a value and move the cursor past it.
+ *
+ * Position matters - a jump changes where the next `distance`-relative
+ * content starts - so `after` records how many contents had been parsed
+ * when the jump appeared.
+ */
+struct ids_byte_jump {
+    uint8_t bytes;              /**< 1..4 bytes holding the jump length */
+    bool relative;              /**< read the value relative to the cursor */
+    bool little;                /**< little endian (default: big) */
+    bool align;                 /**< round the value up to 4 bytes */
+    bool from_beginning;        /**< value counts from the buffer start */
+    uint8_t multiplier;
+    int32_t offset;
+    uint8_t after;              /**< contents parsed when the jump appeared */
+};
+
+#define IDS_MAX_BYTE_JUMP       4
 
 /** One `content` option with its sticky modifiers */
 struct ids_content {
@@ -366,6 +387,10 @@ struct ids_packet {
     const struct ids_buffer_set *buffers;
     /** Detected app-layer protocol (IDS_RULE_APP_*), 0 = unknown */
     uint8_t app_proto;
+    /** Per-direction stream totals so far (stream_size); false = unknown */
+    bool stream_sizes_known;
+    uint64_t stream_client_bytes;
+    uint64_t stream_server_bytes;
     /**
      * Per-worker PCRE2 match scratch (ids_pcre_scratch_new()). Required only
      * when the rule set contains `pcre` rules; NULL makes those rules

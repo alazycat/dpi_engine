@@ -743,6 +743,58 @@ P3c 之后的第二大零头：`byte_test` 453、`isdataat` 443、`tls.certs` 44
   2 方向 ≈ +16 MiB），按需分配只在有 `tls.certs` 规则时才付。
 - TLS 1.3 证书加密，`tls.certs` 同样不可用（与 `tls_cert_subject` 一致）。
 
+## 18. 二进制锚、byte_jump 与 stream_size（实测 80.0%）
+
+三项一起清掉，覆盖率第一次过 80%。
+
+### 18.1 内容数量上限（+159）
+
+`IDS_MAX_CONTENTS` 是 **8**，而 ET 有 774 条规则超过 8 个 content（最多 **25**）。
+固定数组还意味着"每条规则都按最坏情况付费"（40k 条 × 32 × ~44 B ≈ 39 MiB）。
+改成**按需分配**：`struct ids_rule.content` 是 `realloc` 出来的指针，`IDS_MAX_CONTENTS`
+提到 32——上限提高而内存反而下降。
+
+### 18.2 `stream_size`（+84）
+
+`stream_size:<client|server|both>,<op>,<N>` 是**流统计**而非模式：`ids_stream`
+新增 `struct ids_stream_view`，在每次 emit 之前把两个方向的累计字节数写进去
+（含当前这段），引擎放进 packet 后由规则比较。没有重组流（UDP/无 slot）时该选项
+不可评估 → 规则不匹配，语义上是"没有流"。
+
+### 18.3 `byte_jump`（+361，剩 126）
+
+`byte_jump:<bytes>,<offset>[,relative][,big|little][,align][,multiplier N][,from_beginning]`
+读一个长度并**移动游标**，因此它必须与 content 链**按书写顺序**交错执行，
+而不是像 isdataat/pcre 那样放在链尾。实现：每个 jump 记录"写入时已解析多少个
+content"（`after`），走链时在处理 content *i* 之前应用所有 `after == i` 的 jump。
+游标落在"读到的字节末尾 + 值"，`align` 向上取 4 字节对齐，`multiplier` 缩放。
+`from_end`/`string`/`oct`/`dce` 未实现 → 整条拒绝（剩 126 条属于这类）。
+
+### 18.4 顺带修掉的**阻断级缺陷**
+
+`scan_ac` 是 `strlen` 接口，二进制锚（`content:"|00 01 86 A0|"`，RPC 规则全这种）
+会被当成**空模式**：`scan_ac_build_ex` 返回 NULL，而 `ids_ruleset_build` 把这个
+NULL 当成内存不足 —— **整个规则集加载失败**。这正是"支持 byte_jump 后 RPC 规则
+进入 build"才暴露的。
+
+修法：`scan_ac` 增加长度感知的 `scan_ac_build_bin(patterns, lens, ...)`，
+`ids_ruleset_build` 保留锚长度并用它构建；`scan_ac_build_ex` 保留（扫描 DLP 关键词
+仍在用）。顺带把 `ret = -DPI_ENOMEM`（`DPI_ENOMEM` 本身是负数，取负变成 **+1001**）
+改成 `ret = DPI_ENOMEM`。
+
+### 18.5 实测
+
+| 项目 | 前 | 后 |
+|------|----|----|
+| 可用规则 | 39,947（77.1%） | **41,470（80.0%）** |
+| `content` 拒绝 | 181 | 0 |
+| `stream_size` | 193 | 0 |
+| `byte_jump` | 419→522 | 126 |
+
+本轮 **+1,523**。剩余：`http.request_body` 3,801、`file.data`+`file_data` 2,443、
+`syntax` 1,139、`threshold` 1,019、`http.response_body` 513、`byte_jump` 126、
+`http.content_len` 124。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

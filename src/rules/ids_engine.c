@@ -425,6 +425,11 @@ struct match_job {
     const char *app_name;
     enum ids_app_proto app_proto;
     uint32_t stream_slot;   /**< Stream slot the providers are keyed by */
+    /* Per-direction stream totals (stream_size). The stream table updates
+     * this by reference while it feeds, so an emit callback sees totals
+     * that include the bytes it is matching. */
+    bool sizes_known;
+    struct ids_stream_view sizes;
     int alerts;             /**< Alerts emitted for this payload */
 };
 
@@ -452,6 +457,9 @@ static int run_match_buffers(const struct match_job *job, const uint8_t *payload
     pkt.to_server = job->to_server;
     pkt.buffers = buffers;
     pkt.app_proto = (uint8_t)job->app_proto;
+    pkt.stream_sizes_known = job->sizes_known;
+    pkt.stream_client_bytes = job->sizes.client_bytes;
+    pkt.stream_server_bytes = job->sizes.server_bytes;
     if (g_pcre_scratch != NULL && job->worker < g_workers) {
         pkt.regex_scratch = g_pcre_scratch[job->worker];
     }
@@ -596,11 +604,13 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
     g_stats.payloads_inspected++;
 
     if (g_stream != NULL && ip_proto == 6 && has_seq && key != NULL) {
+        job.sizes_known = true;
         /* TCP: match across segment boundaries via the reassembly table.
          * The feed return is the number of stream bytes, the alert count
          * is collected in the job by the callback. */
         (void)ids_stream_feed(g_stream, key, to_server, tcp_seq, payload, len,
-                              stream_emit, &job, &job.stream_slot);
+                              stream_emit, &job, &job.stream_slot,
+                              &job.sizes);
         return job.alerts;
     }
 

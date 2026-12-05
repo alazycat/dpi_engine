@@ -421,6 +421,55 @@ static void test_many_patterns_all_found(void **state)
  * Test Group
  * ============================================================================ */
 
+/* Rule anchors are binary: a pattern may start with a NUL byte, which the
+ * C-string form cannot express (strlen says 0). The length-aware form has to
+ * match it like any other byte. */
+static void test_binary_patterns(void **state)
+{
+    static const uint8_t p0[] = { 0x00, 0x01, 0x86, 0xA0 };
+    static const uint8_t p1[] = { 'e', 'v', 'i', 'l', 0x00 };
+    static const uint8_t *const pats[] = { p0, p1 };
+    static const size_t lens[] = { sizeof(p0), sizeof(p1) };
+    static const uint8_t hay[] = { 'x', 0x00, 0x01, 0x86, 0xA0, 'y' };
+    static const uint8_t hay2[] = { 'z', 'e', 'v', 'i', 'l', 0x00, 'z' };
+    struct collector c;
+    struct scan_ac_hooks hooks;
+    struct scan_ac *ac;
+
+    (void)state;
+
+    ac = scan_ac_build_bin(pats, lens, 2, false);
+    assert_non_null(ac);
+    hooks.on_match = collect;
+    hooks.on_poll = poll_count;
+    hooks.user = &c;
+
+    memset(&c, 0, sizeof(c));
+    assert_int_equal(scan_ac_scan(ac, hay, sizeof(hay), &hooks, &c.aborted),
+                     1);
+    assert_true(saw(&c, 0, 5));         /* ends right after the pattern */
+
+    memset(&c, 0, sizeof(c));
+    assert_int_equal(scan_ac_scan(ac, hay2, sizeof(hay2), &hooks, &c.aborted),
+                     1);
+    assert_true(saw(&c, 1, 6));
+
+    scan_ac_free(ac);
+
+    /* The C-string form still works for text patterns */
+    {
+        static const char *const txt[] = { "admin", "login" };
+        struct scan_ac *t = scan_ac_build_ex(txt, 2, false);
+
+        assert_non_null(t);
+        memset(&c, 0, sizeof(c));
+        assert_int_equal(scan_ac_scan(t, (const uint8_t *)"x/login", 7, &hooks,
+                                      &c.aborted), 1);
+        assert_true(saw(&c, 1, 7));     /* "login" ends at the last byte */
+        scan_ac_free(t);
+    }
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -436,6 +485,7 @@ int main(void)
         cmocka_unit_test(test_match_callback_aborts),
         cmocka_unit_test(test_poll_aborts_large_buffer),
         cmocka_unit_test(test_many_patterns_all_found),
+        cmocka_unit_test(test_binary_patterns),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

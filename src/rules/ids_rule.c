@@ -24,6 +24,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "ids_rule.h"
@@ -82,6 +83,14 @@ struct ids_rule {
     bool has_urilen;
     uint32_t urilen_min;
     uint32_t urilen_max;
+    /* stream_size: bytes seen in one direction of the stream so far */
+    bool has_stream_size;
+    uint8_t stream_size_dir;        /**< 0 = client, 1 = server, 2 = both */
+    uint8_t stream_size_op;
+    uint32_t stream_size_value;
+    /* byte_jump: move the cursor (ordered with the contents) */
+    uint8_t byte_jump_count;
+    struct ids_byte_jump byte_jump[IDS_MAX_BYTE_JUMP];
     /* isdataat: how many bytes must remain (relative to the last content) */
     bool has_isdataat;
     bool isdataat_negated;
@@ -101,7 +110,10 @@ struct ids_rule {
     /* contents */
     uint8_t content_count;
     uint8_t anchor;                 /**< index of the anchored content */
-    struct ids_content content[IDS_MAX_CONTENTS];
+    /* Contents are allocated per rule: rules carry 1 content or 25, and a
+     * fixed array in every rule would pay for the worst case 40k times. */
+    struct ids_content *content;
+    uint8_t content_cap;
 };
 
 struct ids_ruleset {
@@ -711,8 +723,8 @@ static bool option_unsupported(const char *key)
         "base64_decode", "tls_sni", "tls_cert_subject", "tls_cert_issuer",
         "tls_cert_serial", "tls_cert_fingerprint", "tls_version",
         "tls_store", "ja3_hash", "ja3_string", "ja4_hash", "dns_query",
-        "ssh_proto", "ssh_banner", "ip_proto", "sameip", "stream_size",
-        "byte_jump", "byte_extract", "pkt_data",
+        "ssh_proto", "ssh_banner", "ip_proto", "sameip",
+        "byte_extract", "pkt_data",
         "replace", "resp_", "tag", "detection_filter", "threshold",
     };
     size_t i;
@@ -848,6 +860,38 @@ static int parse_pcre(struct ids_rule *rule, const char *val, size_t val_len)
     }
     rule->pcre_buffer = rule->sticky;
     return 1;
+}
+
+/** stream_size: compare the bytes seen in a direction so far */
+static bool stream_size_ok(const struct ids_rule *rule,
+                           const struct ids_packet *pkt)
+{
+    uint64_t v;
+
+    if (!rule->has_stream_size) {
+        return true;
+    }
+    if (!pkt->stream_sizes_known) {
+        return false;           /* no reassembled flow: not evaluable */
+    }
+    if (rule->stream_size_dir == 0) {
+        v = pkt->stream_client_bytes;
+    } else if (rule->stream_size_dir == 1) {
+        v = pkt->stream_server_bytes;
+    } else {
+        v = (pkt->stream_client_bytes > pkt->stream_server_bytes)
+                ? pkt->stream_client_bytes
+                : pkt->stream_server_bytes;
+    }
+    switch (rule->stream_size_op) {
+    case IDS_BT_EQ: return v == rule->stream_size_value;
+    case IDS_BT_NE: return v != rule->stream_size_value;
+    case IDS_BT_LT: return v < rule->stream_size_value;
+    case IDS_BT_GT: return v > rule->stream_size_value;
+    case IDS_BT_LE: return v <= rule->stream_size_value;
+    case IDS_BT_GE: return v >= rule->stream_size_value;
+    default:        return false;
+    }
 }
 
 /**
@@ -1066,6 +1110,195 @@ static int parse_byte_test(struct ids_rule *rule, const char *val, size_t len)
     return 1;
 }
 
+/** Parse an unsigned value in base 10 or 16 ("0x..") */
+static bool parse_value(const char *s, uint32_t *out)
+{
+    unsigned long v;
+
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        v = strtoul(s + 2, NULL, 16);
+    } else {
+        v = strtoul(s, NULL, 10);
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+/**
+ * Parse `stream_size:<client|server|both>,<op>,<bytes>`.
+ *
+ * A flow statistic, not a pattern: the engine passes the totals seen in
+ * each direction and this compares them. Rules that use it only fire on
+ * reassembled TCP flows, where those totals exist.
+ */
+static int parse_stream_size(struct ids_rule *rule, const char *val,
+                             size_t len)
+{
+    char buf[64];
+    char *save = NULL;
+    char *tok;
+    uint32_t v;
+    int field = 0;
+
+    while (len > 0 && (val[0] == ' ' || val[0] == '\t')) {
+        val++;
+        len--;
+    }
+    while (len > 0 && (val[len - 1] == ' ' || val[len - 1] == '\t' ||
+                       val[len - 1] == '"')) {
+        len--;
+    }
+    if (len == 0 || len >= sizeof(buf)) {
+        return -1;
+    }
+    memcpy(buf, val, len);
+    buf[len] = '\0';
+
+    while ((tok = strtok_r(field == 0 ? buf : NULL, ",", &save)) != NULL) {
+        while (*tok == ' ') {
+            tok++;
+        }
+        switch (field) {
+        case 0:
+            if (strcmp(tok, "client") == 0) {
+                rule->stream_size_dir = 0;
+            } else if (strcmp(tok, "server") == 0) {
+                rule->stream_size_dir = 1;
+            } else if (strcmp(tok, "both") == 0) {
+                rule->stream_size_dir = 2;
+            } else {
+                return -1;
+            }
+            break;
+        case 1:
+            if (strcmp(tok, "=") == 0) {
+                rule->stream_size_op = IDS_BT_EQ;
+            } else if (strcmp(tok, "<") == 0) {
+                rule->stream_size_op = IDS_BT_LT;
+            } else if (strcmp(tok, ">") == 0) {
+                rule->stream_size_op = IDS_BT_GT;
+            } else if (strcmp(tok, "<=") == 0) {
+                rule->stream_size_op = IDS_BT_LE;
+            } else if (strcmp(tok, ">=") == 0) {
+                rule->stream_size_op = IDS_BT_GE;
+            } else if (strcmp(tok, "!=") == 0) {
+                rule->stream_size_op = IDS_BT_NE;
+            } else {
+                return -1;
+            }
+            break;
+        case 2:
+            if (!parse_u32(tok, &v) && !parse_value(tok, &v)) {
+                return -1;
+            }
+            rule->stream_size_value = v;
+            break;
+        default:
+            return -1;
+        }
+        field++;
+    }
+    if (field != 3) {
+        return -1;
+    }
+    rule->has_stream_size = true;
+    return 1;
+}
+
+/**
+ * Parse `byte_jump:<bytes>,<offset>[,relative][,big|little][,align]
+ * [,multiplier N][,from_beginning]`.
+ *
+ * The value read is the distance to skip: the cursor ends at the end of the
+ * read data plus that value, and later `distance:0` contents start there.
+ * `from_end`, `string`, `oct` and `dce` are not implemented and reject the
+ * rule.
+ */
+static int parse_byte_jump(struct ids_rule *rule, const char *val, size_t len)
+{
+    char buf[128];
+    char *save = NULL;
+    char *tok;
+    char *fields[10];
+    int nfields = 0;
+    struct ids_byte_jump *j;
+    uint32_t bytes;
+    int i;
+
+    while (len > 0 && (val[0] == ' ' || val[0] == '\t')) {
+        val++;
+        len--;
+    }
+    while (len > 0 && (val[len - 1] == ' ' || val[len - 1] == '\t' ||
+                       val[len - 1] == '"')) {
+        len--;
+    }
+    if (len == 0 || len >= sizeof(buf) ||
+        rule->byte_jump_count >= IDS_MAX_BYTE_JUMP) {
+        return -1;
+    }
+    memcpy(buf, val, len);
+    buf[len] = '\0';
+
+    for (tok = strtok_r(buf, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        while (*tok == ' ') {
+            tok++;
+        }
+        if (nfields >= (int)(sizeof(fields) / sizeof(fields[0]))) {
+            return -1;
+        }
+        fields[nfields++] = tok;
+    }
+    if (nfields < 2) {
+        return -1;              /* bytes and offset are required */
+    }
+
+    j = &rule->byte_jump[rule->byte_jump_count];
+    memset(j, 0, sizeof(*j));
+    j->multiplier = 1;
+
+    if (!parse_u32(fields[0], &bytes) || bytes < 1 || bytes > 4) {
+        return -1;
+    }
+    j->bytes = (uint8_t)bytes;
+    j->offset = (int32_t)strtol(fields[1], NULL, 10);
+
+    for (i = 2; i < nfields; i++) {
+        const char *f = fields[i];
+
+        if (strcmp(f, "relative") == 0) {
+            j->relative = true;
+        } else if (strcmp(f, "big") == 0) {
+            j->little = false;
+        } else if (strcmp(f, "little") == 0) {
+            j->little = true;
+        } else if (strcmp(f, "align") == 0) {
+            j->align = true;
+        } else if (strcmp(f, "from_beginning") == 0) {
+            j->from_beginning = true;
+        } else if (strncmp(f, "multiplier", 10) == 0) {
+            const char *num = f + 10;
+            long m;
+
+            while (*num == ' ') {
+                num++;
+            }
+            m = strtol(num, NULL, 10);
+            if (m < 1 || m > 255) {
+                return -1;
+            }
+            j->multiplier = (uint8_t)m;
+        } else {
+            return -1;          /* from_end, string, oct, dce, ... */
+        }
+    }
+    /* Position in the option order: which content this jump follows */
+    j->after = rule->content_count;
+    rule->byte_jump_count++;
+    return 1;
+}
+
 static bool parse_bsize(const char *val, struct ids_rule *rule)
 {
     const char *op = strstr(val, "<>");
@@ -1215,6 +1448,22 @@ static int apply_option(struct ids_rule *rule, const char *key,
         if (rule->content_count >= IDS_MAX_CONTENTS) {
             return -1;
         }
+        if (rule->content_count == rule->content_cap) {
+            uint32_t cap = rule->content_cap ? rule->content_cap * 2u : 2u;
+            struct ids_content *grown;
+
+            if (cap > IDS_MAX_CONTENTS) {
+                cap = IDS_MAX_CONTENTS;
+            }
+            grown = realloc(rule->content, cap * sizeof(*grown));
+            if (grown == NULL) {
+                return -1;
+            }
+            memset(grown + rule->content_cap, 0,
+                   (cap - rule->content_cap) * sizeof(*grown));
+            rule->content = grown;
+            rule->content_cap = (uint8_t)cap;
+        }
         while (len > 0 && (val[0] == ' ' || val[0] == '\t')) {
             val++;
             len--;
@@ -1263,6 +1512,9 @@ static int apply_option(struct ids_rule *rule, const char *key,
         c->buffer = rule->sticky;
         c->dotprefix = rule->pending_dotprefix;
         rule->pending_dotprefix = false;
+        /* The anchor is the *first* positive content, so the chain runs in
+         * option order from there - which is what byte_jump needs (a jump
+         * moves the cursor for the contents written after it). */
         if (!negated && rule->anchor == 0xFF) {
             rule->anchor = rule->content_count;
         }
@@ -1397,6 +1649,12 @@ static int apply_option(struct ids_rule *rule, const char *key,
         strcmp(key, "http.header_names") == 0) {
         rule->sticky = IDS_BUF_HTTP_HEADER_NAMES;
         return 1;
+    }
+    if (strcmp(key, "byte_jump") == 0) {
+        return parse_byte_jump(rule, val, val_len);
+    }
+    if (strcmp(key, "stream_size") == 0) {
+        return parse_stream_size(rule, val, val_len);
     }
     if (strcmp(key, "isdataat") == 0) {
         return parse_isdataat(rule, val, val_len);
@@ -1594,6 +1852,8 @@ static void rule_free(struct ids_rule *rule)
     for (i = 0; i < rule->content_count; i++) {
         free(rule->content[i].bytes);
     }
+    free(rule->content);
+    rule->content = NULL;
     ids_pcre_free(rule->pcre);
     rule->pcre = NULL;
     memset(rule, 0, sizeof(*rule));
@@ -1727,7 +1987,8 @@ int ids_ruleset_add(struct ids_ruleset *rs, const char *line,
 
 int ids_ruleset_build(struct ids_ruleset *rs)
 {
-    const char **pat[IDS_BUF_COUNT][2];
+    const uint8_t **pat[IDS_BUF_COUNT][2];
+    size_t *plen[IDS_BUF_COUNT][2];
     uint32_t count[IDS_BUF_COUNT][2];
     uint32_t i;
     unsigned b;
@@ -1748,9 +2009,11 @@ int ids_ruleset_build(struct ids_ruleset *rs)
     for (b = 0; b < IDS_BUF_COUNT; b++) {
         for (c = 0; c < 2; c++) {
             pat[b][c] = calloc(rs->rule_count, sizeof(*pat[b][c]));
+            plen[b][c] = calloc(rs->rule_count, sizeof(*plen[b][c]));
             rs->rule_of[b][c] = calloc(rs->rule_count,
                                        sizeof(*rs->rule_of[b][c]));
-            if (pat[b][c] == NULL || rs->rule_of[b][c] == NULL) {
+            if (pat[b][c] == NULL || plen[b][c] == NULL ||
+                rs->rule_of[b][c] == NULL) {
                 ret = -DPI_ENOMEM;
                 goto out;
             }
@@ -1775,14 +2038,19 @@ int ids_ruleset_build(struct ids_ruleset *rs)
         mode = ac->nocase ? 1u : 0u;
         copy = malloc((size_t)ac->len + 1);
         if (copy == NULL) {
-            ret = -DPI_ENOMEM;
+            ret = DPI_ENOMEM;
             goto out;
         }
         memcpy(copy, ac->bytes, ac->len);
-        copy[ac->len] = '\0';
-        pat[ac->buffer][mode][count[ac->buffer][mode]] = copy;
-        rs->rule_of[ac->buffer][mode][count[ac->buffer][mode]] = i;
-        count[ac->buffer][mode]++;
+        copy[ac->len] = '\0';   /* not a string terminator: a guard byte */
+        {
+            uint32_t slot = count[ac->buffer][mode];
+
+            pat[ac->buffer][mode][slot] = (const uint8_t *)copy;
+            plen[ac->buffer][mode][slot] = ac->len;
+            rs->rule_of[ac->buffer][mode][slot] = i;
+            count[ac->buffer][mode]++;
+        }
     }
 
     for (b = 0; b < IDS_BUF_COUNT; b++) {
@@ -1791,9 +2059,10 @@ int ids_ruleset_build(struct ids_ruleset *rs)
             if (count[b][c] == 0) {
                 continue;
             }
-            rs->ac[b][c] = scan_ac_build_ex(pat[b][c], count[b][c], c == 1);
+            rs->ac[b][c] = scan_ac_build_bin(pat[b][c], plen[b][c],
+                                             count[b][c], c == 1);
             if (rs->ac[b][c] == NULL) {
-                ret = -DPI_ENOMEM;
+                ret = DPI_ENOMEM;
                 goto out;
             }
         }
@@ -1805,10 +2074,11 @@ out:
         for (c = 0; c < 2; c++) {
             if (pat[b][c] != NULL) {
                 for (i = 0; i < count[b][c]; i++) {
-                    free((char *)pat[b][c][i]);
+                    free((void *)pat[b][c][i]);
                 }
             }
             free(pat[b][c]);
+            free(plen[b][c]);
         }
     }
     if (ret != DPI_SUCCESS) {
@@ -2221,6 +2491,45 @@ static bool byte_test_ok(const struct ids_byte_test *bt, const uint8_t *buf,
     return bt->negate ? !ok : ok;
 }
 
+/**
+ * byte_jump: read a value and move the cursor.
+ *
+ * The cursor ends at the end of the bytes that held the value plus that
+ * value, which is where a following `distance:0` content starts. `align`
+ * rounds the value up to a 4-byte boundary, `multiplier` scales it, and
+ * `from_beginning` makes it absolute instead of a skip.
+ */
+static bool apply_jump(const struct ids_byte_jump *j, const uint8_t *buf,
+                       size_t buf_len, size_t *cursor)
+{
+    int64_t base = j->relative ? (int64_t)*cursor : 0;
+    int64_t pos = base + j->offset;
+    uint32_t v;
+    int64_t next;
+
+    if (pos < 0 || (uint64_t)pos + j->bytes > (uint64_t)buf_len) {
+        return false;
+    }
+    {
+        struct ids_byte_test read = { 0 };
+
+        read.bytes = j->bytes;
+        read.little = j->little;
+        v = byte_test_read(&read, buf, (size_t)pos);
+    }
+    if (j->align) {
+        v = (v + 3u) & ~3u;
+    }
+    v *= j->multiplier;
+    next = j->from_beginning ? (int64_t)v
+                             : pos + j->bytes + (int64_t)v;
+    if (next < 0 || (uint64_t)next > (uint64_t)buf_len) {
+        return false;
+    }
+    *cursor = (size_t)next;
+    return true;
+}
+
 /** Case-independent byte compare honouring the nocase flag */
 static bool bytes_equal(const uint8_t *a, const uint8_t *b, size_t len,
                         bool nocase)
@@ -2281,6 +2590,9 @@ static bool rule_matches(const struct ids_rule *rule,
     if (rule->app_proto != IDS_RULE_APP_ANY &&
         pkt->app_proto != rule->app_proto) {
         return false;               /* flow was not detected as that app */
+    }
+    if (!stream_size_ok(rule, pkt)) {
+        return false;           /* flow-level condition, like dsize */
     }
     if (rule->has_bsize) {
         size_t bsize;
@@ -2386,9 +2698,31 @@ static bool rule_matches(const struct ids_rule *rule,
         }
     }
 
-    /* Contents after the anchor: sequential, honouring distance/within */
-    for (idx = (uint8_t)(rule->anchor + 1); idx < rule->content_count; idx++) {
-        const struct ids_content *c = &rule->content[idx];
+    /* Contents after the anchor: sequential, honouring distance/within.
+     * byte_jump moves the cursor between them, which is why the walk is
+     * indexed and jumps are applied before each content. */
+    for (idx = (uint8_t)(rule->anchor + 1); idx <= rule->content_count; idx++) {
+        const struct ids_content *c;
+
+        if (rule->byte_jump_count > 0) {
+            uint8_t k;
+
+            for (k = 0; k < rule->byte_jump_count; k++) {
+                /* `after` counts the contents parsed before the jump, so a
+                 * jump between content i and i+1 has after == i+1 and is
+                 * applied right before content i+1 is searched */
+                if (rule->byte_jump[k].after != (uint8_t)idx) {
+                    continue;
+                }
+                if (!apply_jump(&rule->byte_jump[k], buf, buf_len, &prev_end)) {
+                    return false;
+                }
+            }
+        }
+        if (idx >= rule->content_count) {
+            break;
+        }
+        c = &rule->content[idx];
         size_t start;
         size_t end;
         long pos;
