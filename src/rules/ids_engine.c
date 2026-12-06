@@ -69,6 +69,10 @@ struct ids_engine_gen {
     struct ids_stream_table *stream;
     struct ids_app_pool *pools;
     uint32_t pool_count;
+    /* Chains interrupted by a segment boundary, per slot x direction */
+    struct ids_chain_pending *pending;
+    uint32_t *pending_count;
+    uint32_t slots;
     uint64_t epoch;
 };
 
@@ -222,6 +226,17 @@ static void slot_reused(void *user, uint32_t slot)
     if (gen == NULL) {
         return;
     }
+    /* Chains that belonged to the previous flow must not continue into the
+     * next one */
+    if (gen->pending != NULL && gen->pending_count != NULL &&
+        slot < gen->slots) {
+        size_t slot_dir = (size_t)slot * 2u;
+
+        memset(&gen->pending[slot_dir * IDS_CHAIN_PENDING], 0,
+               2u * IDS_CHAIN_PENDING * sizeof(*gen->pending));
+        gen->pending_count[slot_dir] = 0;
+        gen->pending_count[slot_dir + 1u] = 0;
+    }
     for (i = 0; i < gen->pool_count; i++) {
         struct ids_app_pool *pool = &gen->pools[i];
         uint32_t d;
@@ -359,6 +374,19 @@ static struct ids_engine_gen *build_generation(struct ids_load_stats *out_stats)
                      gen->pool_count);
         }
         /* A recycled slot must not hand its parser state to the next flow */
+        gen->slots = ids_stream_slot_count(gen->stream);
+        gen->pending = calloc((size_t)gen->slots * 2u * IDS_CHAIN_PENDING,
+                              sizeof(*gen->pending));
+        gen->pending_count = calloc((size_t)gen->slots * 2u,
+                                    sizeof(*gen->pending_count));
+        if (gen->pending == NULL || gen->pending_count == NULL) {
+            LOG_WARN("IDS rules: no memory for chain continuations, chains "
+                     "wider than the re-offer window will miss");
+            free(gen->pending);
+            free(gen->pending_count);
+            gen->pending = NULL;
+            gen->pending_count = NULL;
+        }
         ids_stream_set_slot_listener(gen->stream, slot_reused, gen);
         LOG_INFO("IDS rules: stream reassembly on (%u slots x %u KiB per "
                  "direction ~= %u MiB)", ids_stream_slot_count(gen->stream),
@@ -383,6 +411,8 @@ static void free_generation(struct ids_engine_gen *gen)
     }
     ids_ruleset_free(gen->rules);
     ids_stream_destroy(gen->stream);
+    free(gen->pending);
+    free(gen->pending_count);
     if (gen->pools != NULL) {
         for (i = 0; i < gen->pool_count; i++) {
             free(gen->pools[i].mem);
@@ -733,6 +763,15 @@ static int run_match_buffers(const struct match_job *job, const uint8_t *payload
     pkt.to_server = job->to_server;
     pkt.buffers = buffers;
     pkt.app_proto = (uint8_t)job->app_proto;
+    if (buffers == NULL && g_gen != NULL && g_gen->pending != NULL &&
+        job->stream_slot != UINT32_MAX && job->stream_slot < g_gen->slots) {
+        size_t slot_dir = (size_t)job->stream_slot * 2u +
+                          (job->to_server ? 0u : 1u);
+
+        pkt.pending = &g_gen->pending[slot_dir * IDS_CHAIN_PENDING];
+        pkt.pending_cap = IDS_CHAIN_PENDING;
+        pkt.pending_count = &g_gen->pending_count[slot_dir];
+    }
     pkt.stream_sizes_known = job->sizes_known;
     pkt.stream_client_bytes = job->sizes.client_bytes;
     pkt.stream_server_bytes = job->sizes.server_bytes;
@@ -845,6 +884,9 @@ static int stream_emit(void *user, bool from_client, const uint8_t *buf,
         }
     }
 
+    /* The slot is only known after the feed, so refresh it here: the raw
+     * pass keys its chain-continuation table on it. */
+    oriented.stream_slot = job->stream_slot;
     alerts = run_match(&oriented, buf, len, stream_offset);
     job->alerts += oriented.alerts + alerts;
     return alerts;

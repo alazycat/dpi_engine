@@ -412,6 +412,25 @@ static inline const uint8_t *ids_buffer_at(const struct ids_buffer_set *set,
     return set->buf[which];
 }
 
+/**
+ * A content chain interrupted by a segment boundary.
+ *
+ * The stream re-offers only `overlap` bytes, so a chain whose next content is
+ * further away than that cannot be found again from the bytes alone: the
+ * anchor's absolute position and the window's absolute end are remembered
+ * instead. One entry per rule, per flow, per direction.
+ */
+struct ids_chain_pending {
+    uint32_t rule_idx;
+    uint8_t content_idx;    /**< next positive content to look for */
+    uint8_t buffer;         /**< buffer the chain lives in */
+    uint64_t cursor_abs;    /**< absolute offset to resume the search from */
+    uint64_t end_abs;       /**< absolute window end, 0 = unbounded */
+};
+
+/** Pending chains tracked per flow and direction */
+#define IDS_CHAIN_PENDING       16
+
 /** Packet/flow facts a rule is evaluated against */
 struct ids_packet {
     const uint8_t *payload;
@@ -434,6 +453,10 @@ struct ids_packet {
     const struct ids_buffer_set *buffers;
     /** Detected app-layer protocol (IDS_RULE_APP_*), 0 = unknown */
     uint8_t app_proto;
+    /** Continuation table for chains spanning segments (NULL outside streams) */
+    struct ids_chain_pending *pending;
+    uint32_t *pending_count;
+    uint32_t pending_cap;
     /** Per-direction stream totals so far (stream_size); false = unknown */
     bool stream_sizes_known;
     uint64_t stream_client_bytes;

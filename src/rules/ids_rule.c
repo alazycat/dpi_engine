@@ -2860,9 +2860,40 @@ static long find_in_buf(const uint8_t *buf, size_t len,
 }
 
 /** Evaluate one rule fully; @p anchor_end is where the anchor content ended */
+/** Remember where a chain stopped, so a later segment can continue it */
+static void chain_remember(const struct ids_packet *pkt, uint32_t rule_idx,
+                           uint8_t next_idx, uint8_t buffer, size_t cursor,
+                           size_t window_end, bool window_open)
+{
+    uint32_t i;
+    struct ids_chain_pending *e = NULL;
+
+    if (pkt->pending == NULL || pkt->pending_count == NULL) {
+        return;
+    }
+    for (i = 0; i < *pkt->pending_count && i < pkt->pending_cap; i++) {
+        if (pkt->pending[i].rule_idx == rule_idx) {
+            e = &pkt->pending[i];
+            break;
+        }
+    }
+    if (e == NULL) {
+        if (*pkt->pending_count >= pkt->pending_cap) {
+            return;             /* table full: this chain is not tracked */
+        }
+        e = &pkt->pending[(*pkt->pending_count)++];
+        e->rule_idx = rule_idx;
+    }
+    e->content_idx = next_idx;
+    e->buffer = buffer;
+    e->cursor_abs = (uint64_t)cursor + pkt->stream_offset;
+    e->end_abs = window_open ? (uint64_t)window_end + pkt->stream_offset : 0;
+}
+
 static bool rule_matches(const struct ids_rule *rule,
                          const struct ids_packet *pkt, bool reversed,
-                         size_t anchor_end)
+                         size_t anchor_end, uint32_t rule_idx,
+                         uint8_t resume_idx, size_t resume_end)
 {
     const uint8_t *buf;
     size_t buf_len;
@@ -2944,6 +2975,11 @@ static bool rule_matches(const struct ids_rule *rule,
 
     prev_end = anchor_end;
 
+    if (resume_idx > rule->anchor) {
+        idx = resume_idx;       /* continuing an interrupted chain */
+        goto resume_chain;
+    }
+
     /* Anchor modifiers: absolute window and edge constraints.
      * offsets are buffer-relative, translated via stream_offset (0 for a
      * whole payload). */
@@ -2954,6 +2990,13 @@ static bool rule_matches(const struct ids_rule *rule,
         size_t end = (c->depth >= 0) ? start + (size_t)c->depth
                                      : base + buf_len;
         size_t anchor_abs = base + prev_end;
+
+        /* A window reaching past this buffer is open-ended *here*: clamping is
+         * the difference between "no match" and "not all the data has arrived
+         * yet", and in a stream slice the latter is the normal case. */
+        if (end > base + buf_len) {
+            end = base + buf_len;
+        }
 
         if (anchor_abs > end || anchor_abs < start || prev_end < c->len) {
             return false;
@@ -2983,7 +3026,9 @@ static bool rule_matches(const struct ids_rule *rule,
     /* Contents after the anchor: sequential, honouring distance/within.
      * byte_jump moves the cursor between them, which is why the walk is
      * indexed and jumps are applied before each content. */
-    for (idx = (uint8_t)(rule->anchor + 1); idx <= rule->content_count; idx++) {
+    idx = (uint8_t)(rule->anchor + 1);
+resume_chain:
+    for (; idx <= rule->content_count; idx++) {
         const struct ids_content *c;
 
         if (rule->byte_jump_count > 0) {
@@ -3018,14 +3063,34 @@ static bool rule_matches(const struct ids_rule *rule,
             return false;
         }
         start = prev_end + ((c->distance > 0) ? (size_t)c->distance : 0);
-        end = (c->within >= 0) ? prev_end + (size_t)c->within : buf_len;
+        if (idx == resume_idx && resume_end != 0) {
+            /* Resumed chain: the window's end was fixed when the anchor
+             * matched, so use its absolute position, not the slid cursor. */
+            end = resume_end;
+            if (end > buf_len) {
+                end = buf_len;
+            }
+            if (end < start) {
+                return false;   /* the window closed while we waited */
+            }
+        } else {
+            end = (c->within >= 0) ? prev_end + (size_t)c->within : buf_len;
+        }
         if (c->depth >= 0 && c->offset >= 0) {
             end = ((size_t)c->offset + (size_t)c->depth < end)
                       ? (size_t)c->offset + (size_t)c->depth
                       : end;
         }
+        if (end > buf_len) {
+            end = buf_len;      /* open-ended window: clamp, never reject */
+        }
         pos = find_in_buf(buf, buf_len, c, start, end);
         if (pos < 0) {
+            /* Not here (yet): remember the cursor and the window end so the
+             * next segment can continue instead of starting over. */
+            chain_remember(pkt, rule_idx, idx, c->buffer, start,
+                           (c->within >= 0) ? prev_end + (size_t)c->within : 0,
+                           c->within >= 0);
             return false;
         }
         prev_end = (size_t)pos + c->len;
@@ -3082,14 +3147,15 @@ struct match_ctx {
 };
 
 /** Try both orientations (only "<>" allows the reversed one) */
-static bool verify_rule(const struct ids_rule *rule, const struct ids_packet *pkt,
+static bool verify_rule_idx(const struct ids_rule *rule, uint32_t rule_idx,
+                           const struct ids_packet *pkt,
                         size_t anchor_end)
 {
-    if (rule_matches(rule, pkt, false, anchor_end)) {
+    if (rule_matches(rule, pkt, false, anchor_end, rule_idx, 0, 0)) {
         return true;
     }
     if (rule->dir == IDS_DIR_BIDIR) {
-        return rule_matches(rule, pkt, true, anchor_end);
+        return rule_matches(rule, pkt, true, anchor_end, rule_idx, 0, 0);
     }
     return false;
 }
@@ -3135,7 +3201,7 @@ static bool on_anchor(void *user, uint32_t pattern, size_t end)
             m->buffer) {
         return true;
     }
-    if (verify_rule(&m->rs->rules[rule_idx], m->pkt, end)) {
+    if (verify_rule_idx(&m->rs->rules[rule_idx], rule_idx, m->pkt, end)) {
         report(m, rule_idx, &m->rs->rules[rule_idx]);
     }
     return m->found < m->max;
@@ -3170,6 +3236,73 @@ int ids_ruleset_match(const struct ids_ruleset *rs, const struct ids_packet *pkt
     m.found_rule = found_rule;
     m.max = limit;
 
+    /* Chains interrupted by an earlier segment boundary are continued first:
+     * their anchor matched back then, and only the rest is outstanding. */
+    if (pkt->pending != NULL && pkt->pending_count != NULL) {
+        uint32_t keep = 0;
+        uint32_t i;
+
+        for (i = 0; i < *pkt->pending_count && i < pkt->pending_cap; i++) {
+            struct ids_chain_pending e = pkt->pending[i];
+            const struct ids_rule *rule;
+            const uint8_t *bytes;
+            size_t bytes_len;
+            int64_t off;
+            size_t end = 0;
+
+            if (e.rule_idx >= rs->rule_count) {
+                continue;               /* stale entry */
+            }
+            rule = &rs->rules[e.rule_idx];
+            if (rule->anchor >= rule->content_count ||
+                e.content_idx >= rule->content_count) {
+                continue;
+            }
+            bytes = buffer_bytes(pkt, e.buffer, &bytes_len);
+            if (bytes == NULL || bytes_len == 0) {
+                pkt->pending[keep++] = e;   /* this pass does not carry it */
+                continue;
+            }
+            off = (int64_t)e.cursor_abs - (int64_t)pkt->stream_offset;
+            if (off < 0) {
+                off = 0;                    /* cursor is behind this slice */
+            }
+            if (e.end_abs != 0) {
+                if (e.end_abs <= pkt->stream_offset) {
+                    continue;               /* window closed: drop */
+                }
+                end = (size_t)(e.end_abs - pkt->stream_offset);
+            }
+            if ((size_t)off >= bytes_len) {
+                pkt->pending[keep++] = e;   /* need more data */
+                continue;
+            }
+            if (rule_matches(rule, pkt, false, (size_t)off, e.rule_idx,
+                             e.content_idx, end)) {
+                report(&m, e.rule_idx, rule);
+                continue;                   /* finished: drop the entry */
+            }
+            /* Still unfinished. rule_matches() rewrote the entry in place if
+             * it made progress; otherwise keep waiting with the old one. */
+            {
+                uint32_t j;
+
+                for (j = 0; j < *pkt->pending_count && j < pkt->pending_cap;
+                     j++) {
+                    if (pkt->pending[j].rule_idx == e.rule_idx) {
+                        if (pkt->pending[j].cursor_abs != e.cursor_abs ||
+                            pkt->pending[j].end_abs != e.end_abs) {
+                            e = pkt->pending[j];
+                        }
+                        break;
+                    }
+                }
+            }
+            pkt->pending[keep++] = e;
+        }
+        *pkt->pending_count = keep;
+    }
+
     /* Rules without a usable anchor (header/dsize only, or only negated
      * contents) are evaluated directly; there are few of them. */
     for (i = 0; i < rs->rule_count && m.found < m.max; i++) {
@@ -3178,7 +3311,7 @@ int ids_ruleset_match(const struct ids_ruleset *rs, const struct ids_packet *pkt
         if (rule->anchor < rule->content_count) {
             continue;                   /* covered by the passes below */
         }
-        if (verify_rule(rule, pkt, pkt->len)) {
+        if (verify_rule_idx(rule, i, pkt, pkt->len)) {
             report(&m, i, rule);
         }
     }
