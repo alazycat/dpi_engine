@@ -13,6 +13,7 @@
 #include "common/log.h"
 #include "dpi_errno.h"
 #include "dpdk/dpdk_mbuf.h"
+#include "rules/ids_engine.h"
 
 int dpi_packet_process(struct dpi_packet_ctx *ctx, struct rte_mbuf *mbuf,
                        struct dpi_packet_result *out)
@@ -45,6 +46,16 @@ int dpi_packet_process(struct dpi_packet_ctx *ctx, struct rte_mbuf *mbuf,
 
     if (out != NULL) {
         out->processed = true;
+    }
+
+    if (out != NULL) {
+        /* A blocked flow keeps its verdict even though later packets are not
+         * inspected any more; otherwise the engine's last verdict is what a
+         * forwarding layer acts on. */
+        out->ips_verdict = (flow->ips_blocked != 0)
+                               ? flow->ips_blocked
+                               : (uint8_t)ids_engine_last_verdict(
+                                     ctx->worker_id);
     }
 
     if (!flow->protocol_detected) {

@@ -335,12 +335,14 @@ static int worker_loop(void *arg)
          * the offline pcap replay, so both stay identical) */
         for (i = 0; i < nb_rx; i++) {
             enum ips_action action = IPS_ACTION_FORWARD;
+            struct dpi_packet_result res;
 
-            if (dpi_packet_process(&ctx->pkt, mbufs[i], NULL) == DPI_SUCCESS) {
+            memset(&res, 0, sizeof(res));
+            if (dpi_packet_process(&ctx->pkt, mbufs[i], &res) == DPI_SUCCESS) {
                 packets_processed++;
             }
             if (ctx->policy != NULL) {
-                enum ids_verdict v = ids_engine_last_verdict(ctx->worker_id);
+                enum ids_verdict v = (enum ids_verdict)res.ips_verdict;
                 bool block = (v == IDS_VERDICT_DROP ||
                               v == IDS_VERDICT_REJECT);
 
@@ -750,6 +752,10 @@ int main(int argc, char **argv)
 
                 ips_policy_init(&g_ips_policy, true, limit);
                 g_ips_active = true;
+                /* Remember blocked flows so their later packets are dropped
+                 * without being inspected again. */
+                dpi_flow_set_enforcement(
+                    config_get_bool("ips", "flow_block", true));
                 LOG_INFO("IPS inline: %u -> %u, drop enabled, fail-open after "
                          "%u failed bursts", ingress, egress,
                          g_ips_policy.tx_fail_limit);
@@ -900,6 +906,8 @@ int main(int argc, char **argv)
         g_egress_ctx = NULL;
     }
     if (g_ips_active) {
+        LOG_INFO("IPS: blocked flows %llu",
+                 (unsigned long long)dpi_flow_blocked_count());
         LOG_INFO("IPS: forwarded %llu, dropped %llu, TX unsent %llu",
                  (unsigned long long)g_ips_policy.forwarded,
                  (unsigned long long)g_ips_policy.dropped,

@@ -283,6 +283,27 @@ static uint32_t flow_key_v4(const struct dpi_ip_addr *addr)
 /* IDS rules inspect the same L4 payload the metadata stage sees: the flow
  * key and direction are already known here, so the rules' header (proto,
  * ports, addresses, flow:to_server) can be evaluated for real. */
+/* IPS enforcement: configured once at startup. While false the engine's
+ * verdicts are informational and the flow block is never set, which is what
+ * keeps the default build a sensor. */
+static bool s_ips_enforce;
+static uint64_t s_flows_blocked;
+
+void dpi_flow_set_enforcement(bool enabled)
+{
+    s_ips_enforce = enabled;
+}
+
+bool dpi_flow_enforcement_enabled(void)
+{
+    return s_ips_enforce;
+}
+
+uint64_t dpi_flow_blocked_count(void)
+{
+    return s_flows_blocked;
+}
+
 static void flow_entry_inspect_ids(struct dpi_flow_entry *entry,
                                     const uint8_t *payload,
                                     uint32_t payload_len,
@@ -296,6 +317,11 @@ static void flow_entry_inspect_ids(struct dpi_flow_entry *entry,
     enum ids_app_proto app_proto;
 
     if (!ids_engine_enabled() || payload == NULL || payload_len == 0) {
+        return;
+    }
+    /* A blocked flow stays blocked: matching its later packets gains
+     * nothing, and a packet that does not match must not unblock it. */
+    if (s_ips_enforce && entry->ips_blocked != 0) {
         return;
     }
     app_name[0] = '\0';
@@ -355,10 +381,22 @@ static void flow_entry_inspect_ids(struct dpi_flow_entry *entry,
             src_port = ntohs(key->dst_port);
             dst_port = ntohs(key->src_port);
         }
-        (void)ids_engine_inspect(worker_id, entry->flow_id, key, tcp_seq,
-                                 has_seq, src_ip, dst_ip, src_port, dst_port,
-                                 key->protocol, is_from_client, app_name,
-                                 app_proto, payload, payload_len);
+        {
+            enum ids_verdict verdict = IDS_VERDICT_NONE;
+
+            (void)ids_engine_inspect_v(worker_id, entry->flow_id, key, tcp_seq,
+                                       has_seq, src_ip, dst_ip, src_port,
+                                       dst_port, key->protocol, is_from_client,
+                                       app_name, app_proto, payload,
+                                       payload_len, &verdict);
+            /* Only an enforcing sensor remembers the block; otherwise the
+             * verdict stays informational and the flow keeps being seen. */
+            if (s_ips_enforce &&
+                (verdict == IDS_VERDICT_DROP || verdict == IDS_VERDICT_REJECT)) {
+                entry->ips_blocked = (uint8_t)verdict;
+                s_flows_blocked++;
+            }
+        }
     }
 }
 

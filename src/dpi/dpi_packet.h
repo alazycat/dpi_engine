@@ -48,6 +48,12 @@ struct dpi_packet_result {
     bool protocol_detected;
     uint16_t protocol_id;    /**< nDPI app protocol when detected */
     bool file_checked;       /**< File detector saw a non-empty payload */
+    /**
+     * Verdict for this packet (enum ids_verdict). Carries the flow's block
+     * state when the flow is already blocked, so a forwarding layer keeps
+     * dropping without the engine having to re-match.
+     */
+    uint8_t ips_verdict;
 };
 
 /**

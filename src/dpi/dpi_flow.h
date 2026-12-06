@@ -353,6 +353,20 @@ struct flow_table_shard *flow_table_get_local_shard(flow_table_t *table);
  */
 struct flow_table_shard *flow_table_get_shard(flow_table_t *table, uint32_t shard_id);
 
+/**
+ * @brief Enable IPS enforcement (flow blocking)
+ *
+ * Off by default: while false the engine's verdicts are informational and a
+ * flow is never remembered as blocked, which keeps the process a sensor.
+ */
+void dpi_flow_set_enforcement(bool enabled);
+
+/** @brief Whether enforcement is on */
+bool dpi_flow_enforcement_enabled(void);
+
+/** @brief Number of flows blocked since start (0 when not enforcing) */
+uint64_t dpi_flow_blocked_count(void);
+
 #ifdef __cplusplus
 }
 #endif

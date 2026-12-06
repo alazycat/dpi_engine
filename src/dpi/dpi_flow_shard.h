@@ -115,6 +115,14 @@ struct dpi_flow_entry {
     struct dpi_ip_addr init_src_ip;  /**< Initial packet source IP */
     uint16_t init_src_port;          /**< Initial packet source port */
 
+    /**
+     * IPS block state (0 = not blocked). Once a rule blocks this flow, the
+     * verdict sticks: later packets are dropped without being inspected
+     * again - a blocked flow must not come back to life because the next
+     * packet does not happen to match.
+     */
+    uint8_t ips_blocked;             /**< enum ids_verdict, 0 = none */
+
     /* Statistics */
     uint64_t bytes_in;               /**< Bytes from client */
     uint64_t bytes_out;              /**< Bytes from server */
