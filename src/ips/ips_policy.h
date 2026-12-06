@@ -70,6 +70,15 @@ enum ips_action ips_policy_decide(struct ips_policy *p, bool drop_verdict);
 void ips_policy_tx_result(struct ips_policy *p, uint16_t attempted,
                           uint16_t sent);
 
+/**
+ * @brief Should a reset be sent for this verdict?
+ *
+ * Only when dropping is active (enabled, not fail-open) and the rule asked for
+ * a reject. A reject that is not delivering its reset still blocks - the block
+ * is the safety property, the reset is the courtesy.
+ */
+bool ips_policy_send_reset(const struct ips_policy *p, bool reject_verdict);
+
 /** @brief Human-readable action, for logs */
 const char *ips_action_name(enum ips_action action);
 

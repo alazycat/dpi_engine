@@ -67,6 +67,14 @@ void ips_policy_tx_result(struct ips_policy *p, uint16_t attempted,
     p->degraded = false;
 }
 
+bool ips_policy_send_reset(const struct ips_policy *p, bool reject_verdict)
+{
+    if (p == NULL || !p->enabled || p->degraded) {
+        return false;
+    }
+    return reject_verdict;
+}
+
 const char *ips_action_name(enum ips_action action)
 {
     return (action == IPS_ACTION_DROP) ? "drop" : "forward";

@@ -35,6 +35,7 @@
 #include "dpi/dpi_flow_shard.h"
 #include "dpi/dpi_packet.h"
 #include "ips/ips_policy.h"
+#include "ips/ips_reset.h"
 #include "filexfer/file_detector.h"
 #include "ipc/ipc_ring.h"
 #include "ipc/ipc_msg.h"
@@ -89,6 +90,7 @@ struct worker_context {
      * the default bypass mode, which is what keeps this a sensor. */
     struct dpdk_port_ctx *egress_ctx;
     struct ips_policy *policy;
+    bool send_resets;                 /**< answer reject rules with a reset */
 };
 
 /* Flow timeout callback: abort in-progress transfers and notify the
@@ -241,6 +243,68 @@ static int parse_args(int argc, char **argv)
 }
 
 /* Worker thread main loop */
+/**
+ * Answer a rejected flow with a TCP reset.
+ *
+ * Built from the offending packet's own headers (swapped), so no flow state is
+ * needed. Allocation comes from the egress port's pool; any failure is counted
+ * and ignored - failing to notify must never disturb the block itself.
+ */
+static void worker_send_reset(struct worker_context *ctx,
+                              struct rte_mbuf *mbuf)
+{
+    struct dpi_pkt_info info;
+    struct ips_reset_params rp;
+    struct rte_mempool *pool;
+    struct rte_mbuf *rst;
+    uint8_t *frame;
+    size_t len;
+    const struct rte_ether_hdr *eth;
+
+    if (ctx == NULL || ctx->policy == NULL || ctx->egress_ctx == NULL ||
+        mbuf == NULL) {
+        return;
+    }
+    if (dpi_mbuf_parse(mbuf, &info) != DPI_SUCCESS ||
+        info.ip_proto != 6 || info.l3_proto != 4) {
+        return;                     /* only IPv4/TCP is answerable for now */
+    }
+    pool = dpdk_port_mbuf_pool(ctx->egress_ctx);
+    if (pool == NULL) {
+        return;
+    }
+    rst = rte_pktmbuf_alloc(pool);
+    if (rst == NULL) {
+        return;
+    }
+    eth = info.eth_hdr;
+
+    memset(&rp, 0, sizeof(rp));
+    /* Answer the sender: every field is the offending packet's, swapped */
+    rp.eth_src = eth->dst_addr.addr_bytes;
+    rp.eth_dst = eth->src_addr.addr_bytes;
+    rp.src_ip = info.dst_ip.v4;
+    rp.dst_ip = info.src_ip.v4;
+    rp.src_port = info.dst_port;
+    rp.dst_port = info.src_port;
+    rp.seq = info.tcp_seq + info.payload_len;
+    rp.ack = info.tcp_seq;
+    rp.ack_valid = true;
+    rp.ttl = info.ip_ttl;
+
+    frame = rte_pktmbuf_mtod(rst, uint8_t *);
+    len = ips_reset_build_tcp(&rp, frame,
+                              rte_pktmbuf_tailroom(rst));
+    if (len == 0) {
+        rte_pktmbuf_free(rst);
+        return;
+    }
+    rte_pktmbuf_append(rst, (uint16_t)len);
+    if (dpdk_tx_burst(ctx->egress_ctx, ctx->worker_id, &rst, 1) != 1) {
+        rte_pktmbuf_free(rst);      /* the driver did not take it */
+    }
+}
+
 static int worker_loop(void *arg)
 {
     struct worker_context *ctx = (struct worker_context *)arg;
@@ -276,10 +340,15 @@ static int worker_loop(void *arg)
                 packets_processed++;
             }
             if (ctx->policy != NULL) {
-                bool drop = ids_engine_last_verdict(ctx->worker_id) ==
-                            IDS_VERDICT_DROP;
+                enum ids_verdict v = ids_engine_last_verdict(ctx->worker_id);
+                bool block = (v == IDS_VERDICT_DROP ||
+                              v == IDS_VERDICT_REJECT);
 
-                action = ips_policy_decide(ctx->policy, drop);
+                if (v == IDS_VERDICT_REJECT && ctx->send_resets &&
+                    ips_policy_send_reset(ctx->policy, true)) {
+                    worker_send_reset(ctx, mbufs[i]);
+                }
+                action = ips_policy_decide(ctx->policy, block);
             }
             if (action == IPS_ACTION_DROP) {
                 rte_pktmbuf_free(mbufs[i]);     /* blocked, never queued */
@@ -726,6 +795,9 @@ int main(int argc, char **argv)
         worker_ctxs[i].dpi_ctx = dpi_ctx;
         worker_ctxs[i].egress_ctx = g_ips_active ? g_egress_ctx : NULL;
         worker_ctxs[i].policy = g_ips_active ? &g_ips_policy : NULL;
+        worker_ctxs[i].send_resets = g_ips_active &&
+                                     config_get_bool("ips", "reset_on_reject",
+                                                     false);
 
         /* Per-worker fragment reassembly (phase 4); creation failures
          * degrade to the disabled path with the legacy behavior */

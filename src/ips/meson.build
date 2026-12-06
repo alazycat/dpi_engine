@@ -5,4 +5,5 @@
 # and the health of the egress path. No DPDK here (decision only).
 ips_sources = files(
   'ips_policy.c',
+  'ips_reset.c',
 )

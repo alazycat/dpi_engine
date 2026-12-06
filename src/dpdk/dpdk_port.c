@@ -299,6 +299,11 @@ uint16_t dpdk_rx_burst(struct dpdk_port_ctx *ctx, uint16_t queue_id,
     return rte_eth_rx_burst(ctx->port_id, queue_id, mbufs, nb_mbufs);
 }
 
+struct rte_mempool *dpdk_port_mbuf_pool(struct dpdk_port_ctx *ctx)
+{
+    return (ctx != NULL) ? ctx->mbuf_pool : NULL;
+}
+
 uint16_t dpdk_tx_burst(struct dpdk_port_ctx *ctx, uint16_t queue_id,
                        struct rte_mbuf **mbufs, uint16_t nb_mbufs)
 {

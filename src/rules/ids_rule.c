@@ -588,10 +588,11 @@ static bool parse_header(const char *text, struct ids_rule *rule,
         strcmp(action, "reject") != 0 && strcmp(action, "pass") != 0) {
         return false;
     }
-    /* "reject" needs a reset to be sent, which a passive engine cannot do;
-     * treating it as drop is the conservative reading (it blocks). */
-    if (strcmp(action, "drop") == 0 || strcmp(action, "reject") == 0) {
+    if (strcmp(action, "drop") == 0) {
         rule->action = IDS_ACTION_DROP;
+    } else if (strcmp(action, "reject") == 0) {
+        /* Blocks like drop; the forwarding layer may also send a reset */
+        rule->action = IDS_ACTION_REJECT;
     } else if (strcmp(action, "pass") == 0) {
         rule->action = IDS_ACTION_PASS;
     } else {

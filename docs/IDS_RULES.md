@@ -1305,6 +1305,60 @@ action  = ips_policy_decide(&policy, verdict == DROP)
 默认关闭 + 配置错误即旁路 + fail-open 策略的单测；上线前必须在双口（或 veth 对）
 环境跑一次 `drop` 规则的端到端验证。
 
+## 29. IPS 第 3 步：`reject`（伪造 TCP RST）
+
+`reject` 不再等同于 `drop`：它**照旧阻断**，并额外回一个 TCP RST 告诉两端连接没了。
+
+### 29.1 判决分了三档
+
+```
+NONE(0) < PASS(1) < REJECT(2) < DROP(3)
+```
+
+`drop` 压过 `reject`——既然要静默阻断，就没必要再发通知。`reject` 压过 `pass`。
+
+### 29.2 两个必要条件
+
+发 RST 是**往链路里注入伪造包**，风险高于阻断本身，所以它有两道闸：
+
+1. `[ips] reset_on_reject = true`（**默认 false**）——运维显式打开
+2. `ips_policy_send_reset()` 还要满足：IPS 已启用、且未处于 fail-open 降级
+
+阻断本身不依赖这两条：RST 没发出去，包照样被丢。
+
+### 29.3 组包（`src/ips/ips_reset.{c,h}`）
+
+纯字节拼装，无状态、无分配：Ethernet(14) [+VLAN(4)] + IPv4(20) + TCP(20)。
+
+| 字段 | 取值 |
+|------|------|
+| L2 | 源/目的 MAC **互换**（回到发送方） |
+| L3 | 源/目的 IP 互换；TTL 沿用原包；IPv4 头校验和 |
+| L4 | 端口互换；`RST|ACK`；`seq = 原 seq + 载荷长度`，`ack = 原 seq` |
+| 校验和 | 伪首部 + TCP 头（RFC 1071），结果为 0 时写 0xFFFF |
+
+`reject` 目前**只对 IPv4/TCP** 生效；UDP 的 ICMP port-unreachable 未实现，
+UDP reject 行为等同 drop（文档记录）。
+
+### 29.4 测试（能测的都测了）
+
+| 用例 | 断言 |
+|------|------|
+| `ips_reset_build_tcp` | 帧长、EtherType、MAC 互换、IP 头 `0x45/6/40`、**IP 校验和重算为 0**、`RST|ACK`、seq/ack 字段、**TCP 伪首部校验和重算为 0** |
+| 无 ACK | 只有 RST（flags 0x04） |
+| VLAN | 整体偏移 4 字节、内层 EtherType、校验和仍成立 |
+| 缓冲区不足 / 缺 MAC | 返回 0（**拒绝截断**，不生成半截包） |
+| `ips_policy_send_reset` | 禁用 / 非 reject / fail-open 降级 → 都不发 |
+
+校验和是这类代码里最容易"看起来对"的地方：抓包里错了不会报错，只会在对端被静默丢弃。
+所以测试用**接收端的算法重算整帧**，要求结果为 0。
+
+### 29.5 未验证的部分
+
+RST 的**实际发送**（`rte_pktmbuf_alloc` + `dpdk_tx_burst`）与第 2 步一样，
+本机没有双口环境，没有自动化测试。代码路径做了 NULL 检查（无 egress / 无 pool /
+分配失败 / 驱动未接收 → 计数并继续），但上线前必须在双口环境验证一次。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

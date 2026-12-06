@@ -1014,11 +1014,22 @@ static int run_match_buffers(struct match_job *job, const uint8_t *payload,
          * does with the report itself: a drop rule must not be silenced by
          * dedup or threshold. */
         {
-            uint8_t want = (hits[i].action == IDS_ACTION_DROP)
-                               ? IDS_VERDICT_DROP
-                               : ((hits[i].action == IDS_ACTION_PASS)
-                                      ? IDS_VERDICT_PASS
-                                      : IDS_VERDICT_NONE);
+            uint8_t want;
+
+            switch (hits[i].action) {
+            case IDS_ACTION_DROP:
+                want = IDS_VERDICT_DROP;
+                break;
+            case IDS_ACTION_REJECT:
+                want = IDS_VERDICT_REJECT;
+                break;
+            case IDS_ACTION_PASS:
+                want = IDS_VERDICT_PASS;
+                break;
+            default:
+                want = IDS_VERDICT_NONE;
+                break;
+            }
 
             if (want > job->verdict) {
                 job->verdict = want;

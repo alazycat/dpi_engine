@@ -1026,7 +1026,7 @@ static void test_verdict(void **state)
                 "sid:6401;)\n"
                 "drop tcp any any -> any 80 (msg:\"d\"; content:\"DDD\"; "
                 "sid:6402;)\n"
-                "reject tcp any any -> any 8080 (msg:\"r\"; content:\"RRR\"; "
+                "reject tcp any any -> any 80 (msg:\"r\"; content:\"RRR\"; "
                 "sid:6403;)\n");
     assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
 
@@ -1068,12 +1068,20 @@ static void test_verdict(void **state)
                                           &verdict), 2);
     assert_int_equal(verdict, IDS_VERDICT_DROP);
 
-    /* "reject" blocks like drop (we cannot send a reset) */
+    /* "reject" blocks *and* asks for a reset */
     assert_int_equal(ids_engine_inspect_v(0, 56, &key, 0, false, 0x0A000001u,
-                                          0xC0A80102u, 40000, 8080, 6, true,
+                                          0xC0A80102u, 40000, 80, 6, true,
                                           "HTTP", IDS_APP_UNKNOWN,
                                           (const uint8_t *)"RRR", 3,
                                           &verdict), 1);
+    assert_int_equal(verdict, IDS_VERDICT_REJECT);
+
+    /* drop outranks reject: no reset is needed to block silently */
+    assert_int_equal(ids_engine_inspect_v(0, 58, &key, 0, false, 0x0A000001u,
+                                          0xC0A80102u, 40000, 80, 6, true,
+                                          "HTTP", IDS_APP_UNKNOWN,
+                                          (const uint8_t *)"DDDRRR", 6,
+                                          &verdict), 2);
     assert_int_equal(verdict, IDS_VERDICT_DROP);
 
     ids_engine_cleanup();

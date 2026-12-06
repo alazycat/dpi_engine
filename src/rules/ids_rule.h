@@ -84,14 +84,16 @@ extern "C" {
 enum ids_action {
     IDS_ACTION_ALERT = 0,   /**< Report it (detection only) */
     IDS_ACTION_PASS,        /**< Allow and stop caring about the flow */
-    IDS_ACTION_DROP,        /**< Block it */
+    IDS_ACTION_REJECT,      /**< Block it and say so (TCP reset) */
+    IDS_ACTION_DROP,        /**< Block it silently */
 };
 
 /** What the engine decides for one payload (ordered by severity) */
 enum ids_verdict {
     IDS_VERDICT_NONE = 0,   /**< Nothing matched: forward */
     IDS_VERDICT_PASS,       /**< A pass rule matched: forward, stop alerting */
-    IDS_VERDICT_DROP,       /**< A drop rule matched: do not forward */
+    IDS_VERDICT_REJECT,     /**< Do not forward, and reset the connection */
+    IDS_VERDICT_DROP,       /**< Do not forward, silently (beats reject) */
 };
 
 /* Rule severity (Snort classtype priority order) */

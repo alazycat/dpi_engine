@@ -153,6 +153,14 @@ uint16_t dpdk_rx_burst(struct dpdk_port_ctx *ctx, uint16_t queue_id,
  * @param nb_mbufs Number of mbufs to transmit
  * @return Number of packets transmitted
  */
+/**
+ * @brief The port's mbuf pool
+ *
+ * Exposed so a caller can build a packet of its own (a reset, for instance)
+ * from the same pool the port was set up with.
+ */
+struct rte_mempool *dpdk_port_mbuf_pool(struct dpdk_port_ctx *ctx);
+
 uint16_t dpdk_tx_burst(struct dpdk_port_ctx *ctx, uint16_t queue_id,
                        struct rte_mbuf **mbufs, uint16_t nb_mbufs);
 
