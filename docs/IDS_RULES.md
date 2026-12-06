@@ -1170,6 +1170,38 @@ struct ids_flow_facts {          /* 有界：告警是记录，不是抓包 */
 | `test_ids_engine::test_alert_enrichment` | 先用 HTTP 消息让引擎抓到事实，再让一条 **raw** 规则命中，断言告警里带 host/uri/method/user_agent 和 pkt_size/stream_offset |
 | `integration_ids_rules`（增强） | 每一行告警都必须能被 `json.loads` 解析，且含 `event`/`sid`/`pkt_size`/`stream_offset` |
 
+## 26. 告警富化：DNS 与 TLS
+
+沿用同一套 `ids_flow_facts`，把另外两个应用层的上下文也带给告警。
+
+### 26.1 三种键
+
+| 层 | 事实来源 | 存在哪 |
+|----|----------|--------|
+| HTTP | 消息缓冲集 | 每槽位 × 方向 |
+| TLS | ClientHello / 证书解析结果（SNI、叶证书 subject） | 每槽位 × 方向 |
+| DNS | `dns.query`（一问一报） | **每 worker 一条**——UDP 数据报没有流槽位 |
+
+DNS 那一行是关键：`ids_engine_inspect()` 对数据报走的是"provider → 原始 pass"，
+两步在同一个包、同一个 worker 上顺序执行，所以一条每 worker 的记录就够；
+`g_workers` 必须在构建 generation **之前**确定，否则无重组的配置下这条记录不会被分配
+（第一版就踩了这个坑，DNS 告警里没有 `dns` 块）。
+
+### 26.2 输出分层
+
+```json
+"...","pkt_size":22,"stream_offset":0,
+"dns":{"query":"evil"}
+```
+
+三层各自独立出现：HTTP 规则不会带 `tls` 块，DNS 规则不会带 `http` 块，
+没有应用层上下文时三者都不出现。上下文块整体超出缓冲时整块丢弃。
+
+### 26.3 测试
+
+`test_ids_engine::test_alert_enrichment_dns_tls`：一条 **raw** 规则匹配 DNS 数据报，
+断言告警带 `"dns":{"query":"evil"}` 且**不含** `http` / `tls` 块。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

@@ -72,8 +72,11 @@ struct ids_engine_gen {
     /* Chains interrupted by a segment boundary, per slot x direction */
     struct ids_chain_pending *pending;
     uint32_t *pending_count;
-    /* Per slot x direction: the HTTP facts of the last message seen */
+    /* Per slot x direction: the facts of the last message seen */
     struct ids_flow_facts *facts;
+    /* Datagram flows have no stream slot: one record per worker, filled by
+     * the emit and read by the raw pass of the very same packet. */
+    struct ids_flow_facts *datagram_facts;
     uint32_t slots;
     uint64_t epoch;
 };
@@ -116,12 +119,21 @@ static struct ids_dedup_slot *g_dedup;      /**< workers x slots */
 
 struct ids_flow_facts {
     bool valid;
+    bool has_http;
+    bool has_dns;
+    bool has_tls;
+    /* HTTP */
     char method[IDS_FACT_METHOD];
     char uri[IDS_FACT_URI];
     char host[IDS_FACT_HOST];
     char user_agent[IDS_FACT_UA];
     char status[IDS_FACT_STATUS];
     char content_type[IDS_FACT_UA];
+    /* DNS */
+    char dns_query[IDS_FACT_URI];
+    /* TLS */
+    char tls_sni[IDS_FACT_URI];
+    char tls_subject[IDS_FACT_URI];
 };
 
 /* What a reload needs to rebuild an identical-but-new generation */
@@ -223,31 +235,67 @@ static void alert_json(char *buf, size_t size, uint64_t flow_id,
     /* Context is appended only when it exists: a plain TCP rule must not
      * carry empty HTTP fields that a collector would have to filter. */
     ctx[0] = '\0';
+    used = 0;
     if (facts != NULL && facts->valid) {
-        char f_method[IDS_FACT_METHOD * 2] = "";
-        char f_uri[IDS_FACT_URI * 2] = "";
-        char f_host[IDS_FACT_HOST * 2] = "";
-        char f_ua[IDS_FACT_UA * 2] = "";
-        char f_ct[IDS_FACT_UA * 2] = "";
+        if (facts->has_http) {
+            char f_method[IDS_FACT_METHOD * 2] = "";
+            char f_uri[IDS_FACT_URI * 2] = "";
+            char f_host[IDS_FACT_HOST * 2] = "";
+            char f_ua[IDS_FACT_UA * 2] = "";
+            char f_ct[IDS_FACT_UA * 2] = "";
+            int w;
 
-        dpi_json_escape(facts->method, f_method, sizeof(f_method));
-        dpi_json_escape(facts->uri, f_uri, sizeof(f_uri));
-        dpi_json_escape(facts->host, f_host, sizeof(f_host));
-        dpi_json_escape(facts->user_agent, f_ua, sizeof(f_ua));
-        dpi_json_escape(facts->content_type, f_ct, sizeof(f_ct));
-        used = (size_t)snprintf(ctx, sizeof(ctx),
-                                ",\"http\":{\"method\":\"%s\","
-                                "\"uri\":\"%s\",\"host\":\"%s\","
-                                "\"user_agent\":\"%s\",\"status\":%u,"
-                                "\"content_type\":\"%s\"}",
-                                f_method, f_uri, f_host, f_ua,
-                                (unsigned)strtoul(facts->status, NULL, 10),
-                                f_ct);
-        if (used >= sizeof(ctx)) {
-            ctx[0] = '\0';             /* did not fit: drop the whole block */
-            used = 0;
+            dpi_json_escape(facts->method, f_method, sizeof(f_method));
+            dpi_json_escape(facts->uri, f_uri, sizeof(f_uri));
+            dpi_json_escape(facts->host, f_host, sizeof(f_host));
+            dpi_json_escape(facts->user_agent, f_ua, sizeof(f_ua));
+            dpi_json_escape(facts->content_type, f_ct, sizeof(f_ct));
+            w = snprintf(ctx + used, sizeof(ctx) - used,
+                         ",\"http\":{\"method\":\"%s\",\"uri\":\"%s\","
+                         "\"host\":\"%s\",\"user_agent\":\"%s\","
+                         "\"status\":%u,\"content_type\":\"%s\"}",
+                         f_method, f_uri, f_host, f_ua,
+                         (unsigned)strtoul(facts->status, NULL, 10), f_ct);
+            if (w < 0 || used + (size_t)w >= sizeof(ctx)) {
+                ctx[0] = '\0';
+                used = 0;
+                goto context_done;
+            }
+            used += (size_t)w;
+        }
+        if (facts->has_dns) {
+            char f_q[IDS_FACT_URI * 2] = "";
+            int w;
+
+            dpi_json_escape(facts->dns_query, f_q, sizeof(f_q));
+            w = snprintf(ctx + used, sizeof(ctx) - used,
+                         ",\"dns\":{\"query\":\"%s\"}", f_q);
+            if (w < 0 || used + (size_t)w >= sizeof(ctx)) {
+                ctx[0] = '\0';
+                used = 0;
+                goto context_done;
+            }
+            used += (size_t)w;
+        }
+        if (facts->has_tls) {
+            char f_sni[IDS_FACT_URI * 2] = "";
+            char f_subj[IDS_FACT_URI * 2] = "";
+            int w;
+
+            dpi_json_escape(facts->tls_sni, f_sni, sizeof(f_sni));
+            dpi_json_escape(facts->tls_subject, f_subj, sizeof(f_subj));
+            w = snprintf(ctx + used, sizeof(ctx) - used,
+                         ",\"tls\":{\"sni\":\"%s\",\"cert_subject\":\"%s\"}",
+                         f_sni, f_subj);
+            if (w < 0 || used + (size_t)w >= sizeof(ctx)) {
+                ctx[0] = '\0';
+                used = 0;
+                goto context_done;
+            }
+            used += (size_t)w;
         }
     }
+context_done:
 
     n = snprintf(buf, size,
                  "{\"ts\":\"%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ\","
@@ -370,6 +418,11 @@ static struct ids_engine_gen *build_generation(struct ids_load_stats *out_stats)
         return NULL;
     }
 
+    /* Datagrams never have a stream slot, so their record is per worker and
+     * exists whether or not reassembly is on. */
+    gen->datagram_facts = calloc(g_workers > 0 ? g_workers : 1,
+                                 sizeof(*gen->datagram_facts));
+
     if (g_stream_enabled) {
         struct ids_stream_config stream_cfg = g_stream_cfg;
         uint32_t anchor_len;
@@ -478,6 +531,7 @@ static void free_generation(struct ids_engine_gen *gen)
     free(gen->pending);
     free(gen->pending_count);
     free(gen->facts);
+    free(gen->datagram_facts);
     if (gen->pools != NULL) {
         for (i = 0; i < gen->pool_count; i++) {
             free(gen->pools[i].mem);
@@ -530,6 +584,8 @@ int ids_engine_init(const struct ids_engine_config *cfg)
                               ? cfg->stream_window_kb * 1024
                               : 0;
 
+    g_workers = cfg->num_workers;
+
     memset(&load_stats, 0, sizeof(load_stats));
     gen = build_generation(&load_stats);
     if (gen == NULL) {
@@ -538,7 +594,6 @@ int ids_engine_init(const struct ids_engine_config *cfg)
     gen->epoch = g_epoch_next++;
     g_gen = gen;
 
-    g_workers = cfg->num_workers;
     g_worker_epoch = calloc(g_workers, sizeof(*g_worker_epoch));
     if (ids_pcre_available()) {
         uint32_t i;
@@ -761,8 +816,20 @@ static void facts_update(struct ids_flow_facts *facts,
               IDS_BUF_HTTP_STAT_CODE);
     fact_copy(facts->content_type, sizeof(facts->content_type), set,
               IDS_BUF_HTTP_CONTENT_TYPE);
-    facts->valid = facts->method[0] != '\0' || facts->uri[0] != '\0' ||
-                   facts->host[0] != '\0';
+    facts->has_http = facts->method[0] != '\0' || facts->uri[0] != '\0' ||
+                      facts->host[0] != '\0';
+
+    fact_copy(facts->dns_query, sizeof(facts->dns_query), set,
+              IDS_BUF_DNS_QUERY);
+    facts->has_dns = facts->dns_query[0] != '\0';
+
+    fact_copy(facts->tls_sni, sizeof(facts->tls_sni), set, IDS_BUF_TLS_SNI);
+    fact_copy(facts->tls_subject, sizeof(facts->tls_subject), set,
+              IDS_BUF_TLS_CERT_SUBJECT);
+    facts->has_tls = facts->tls_sni[0] != '\0' ||
+                     facts->tls_subject[0] != '\0';
+
+    facts->valid = facts->has_http || facts->has_dns || facts->has_tls;
 }
 
 static uint64_t now_ms(void)
@@ -905,13 +972,21 @@ static int run_match_buffers(const struct match_job *job, const uint8_t *payload
                 facts = &local_facts;
             }
         }
-        if (facts == NULL && g_gen != NULL && g_gen->facts != NULL &&
-            job->stream_slot != UINT32_MAX && job->stream_slot < g_gen->slots) {
-            size_t slot_dir = (size_t)job->stream_slot * 2u +
-                              (job->to_server ? 0u : 1u);
+        if (facts == NULL && g_gen != NULL) {
+            const struct ids_flow_facts *stored = NULL;
 
-            if (g_gen->facts[slot_dir].valid) {
-                facts = &g_gen->facts[slot_dir];
+            if (g_gen->facts != NULL && job->stream_slot != UINT32_MAX &&
+                job->stream_slot < g_gen->slots) {
+                size_t slot_dir = (size_t)job->stream_slot * 2u +
+                                  (job->to_server ? 0u : 1u);
+
+                stored = &g_gen->facts[slot_dir];
+            } else if (g_gen->datagram_facts != NULL &&
+                       job->worker < g_workers) {
+                stored = &g_gen->datagram_facts[job->worker];
+            }
+            if (stored != NULL && stored->valid) {
+                facts = stored;
             }
         }
         facts_used = facts;
@@ -958,12 +1033,20 @@ static int emit_match(void *user, const struct ids_buffer_set *set)
     g_stats.app_sets++;
     /* Keep what the alert will want later: the rule that fires may well be
      * a raw-content one, evaluated in a pass that has no buffers. */
-    if (g_gen != NULL && g_gen->facts != NULL &&
-        job->stream_slot != UINT32_MAX && job->stream_slot < g_gen->slots) {
-        size_t slot_dir = (size_t)job->stream_slot * 2u +
-                          (job->to_server ? 0u : 1u);
+    if (g_gen != NULL && job->worker < g_workers) {
+        if (g_gen->facts != NULL && job->stream_slot != UINT32_MAX &&
+            job->stream_slot < g_gen->slots) {
+            size_t slot_dir = (size_t)job->stream_slot * 2u +
+                              (job->to_server ? 0u : 1u);
 
-        facts_update(&g_gen->facts[slot_dir], set);
+            facts_update(&g_gen->facts[slot_dir], set);
+        } else if (g_gen->datagram_facts != NULL) {
+            /* No slot: the raw pass of this same packet runs right after, on
+             * this worker, so a single record is enough. */
+            memset(&g_gen->datagram_facts[job->worker], 0,
+                   sizeof(*g_gen->datagram_facts));
+            facts_update(&g_gen->datagram_facts[job->worker], set);
+        }
     }
     job->alerts += run_match_buffers(job, NULL, 0, 0, set);
     return 0;

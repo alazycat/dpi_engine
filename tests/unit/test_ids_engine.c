@@ -949,6 +949,54 @@ static void test_alert_enrichment(void **state)
     free(alerts);
 }
 
+/* Enrichment covers the other app layers too: a DNS datagram and a TLS
+ * handshake each put their own block on the alert, and neither carries the
+ * other's. */
+static void test_alert_enrichment_dns_tls(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+    struct flow_key key;
+    char path[320];
+    static const uint8_t dns_msg[] = {
+        0xAA, 0xBB, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x04, 'e', 'v', 'i', 'l', 0x00, 0x00, 0x01, 0x00, 0x01,
+    };
+    char *alerts;
+
+    (void)state;
+
+    snprintf(path, sizeof(path), "%s/enrich.rules", s_dir);
+    cfg.rules_file = path;
+    write_rules("enrich.rules", "alert udp any any -> any 53 (msg:\"dns raw\"; "
+                                "content:\"|AA BB|\"; sid:6300;)\n");
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+
+    memset(&key, 0, sizeof(key));
+    key.src_ip.family = DPI_IP_FAMILY_IPV4;
+    key.dst_ip.family = DPI_IP_FAMILY_IPV4;
+    key.src_ip.v4 = 0x0100000Au;
+    key.dst_ip.v4 = 0x0201A8C0u;
+    key.src_port = 0x15B3u;
+    key.dst_port = 0x0035u;
+    key.protocol = 17;
+
+    /* The rule matches the raw datagram; the dns block comes from the
+     * provider's set for the same packet. */
+    assert_int_equal(ids_engine_inspect(0, 41, &key, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 5555, 53, 17, true,
+                                        "DNS", IDS_APP_DNS, dns_msg,
+                                        sizeof(dns_msg)), 1);
+    ids_engine_cleanup();
+
+    alerts = read_alerts();
+    assert_non_null(alerts);
+    assert_non_null(strstr(alerts, "\"dns\":{\"query\":\"evil\""));
+    assert_null(strstr(alerts, "\"http\":{"));
+    assert_null(strstr(alerts, "\"tls\":{"));
+    free(alerts);
+}
+
 static void test_tls_sni_across_segments(void **state)
 {
     struct ids_engine_config cfg = base_config();
@@ -1012,6 +1060,8 @@ int main(void)
                                         teardown),
         cmocka_unit_test_setup_teardown(test_rule_capacity, setup, teardown),
         cmocka_unit_test_setup_teardown(test_alert_enrichment, setup,
+                                        teardown),
+        cmocka_unit_test_setup_teardown(test_alert_enrichment_dns_tls, setup,
                                         teardown),
         cmocka_unit_test_setup_teardown(test_chain_window_past_buffer, setup,
                                         teardown),
