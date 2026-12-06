@@ -393,6 +393,14 @@ int ids_engine_init(const struct ids_engine_config *cfg)
     }
 
     g_stats.rules_loaded = load_stats.rules_loaded;
+    g_stats.rules_capped = load_stats.capped;
+    if (load_stats.capped) {
+        /* A partial rule set is a detection gap, not a detail: say so loudly
+         * instead of reporting a healthy count of the rules that did fit. */
+        LOG_ERROR("IDS rules: rule limit reached (%u loaded) - the rest of "
+                  "the file was dropped; raise IDS_MAX_RULES or split the "
+                  "feed", load_stats.rules_loaded);
+    }
     g_stats.rules_skipped = load_stats.rules_skipped;
     g_stats.options_ignored = load_stats.options_ignored;
 

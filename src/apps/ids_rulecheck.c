@@ -38,6 +38,7 @@ struct totals {
 };
 
 static bool verbose;
+static bool do_load;
 static unsigned max_examples = MAX_EXAMPLES;
 static struct ids_vars *g_vars;         /**< --vars / --yaml */
 
@@ -168,6 +169,12 @@ int main(int argc, char **argv)
             verbose = true;
             continue;
         }
+        if (strcmp(argv[i], "--load") == 0) {
+            /* Same loader the engine uses: proves what would really be
+             * installed, not just what parses */
+            do_load = true;
+            continue;
+        }
         if (strcmp(argv[i], "--vars") == 0 && i + 1 < argc) {
             uint32_t ignored = 0;
 
@@ -237,6 +244,34 @@ int main(int argc, char **argv)
         report_file(files[i], &t);
         if (verbose) {
             print_examples(files[i], g_vars);
+        }
+    }
+
+    if (do_load && file_count > 0) {
+        struct ids_load_stats ls;
+        struct ids_ruleset *rs;
+        int rc = 0;
+
+        memset(&ls, 0, sizeof(ls));
+        rs = ids_ruleset_load_vars(files[0], g_vars, &ls);
+        printf("engine load\n  %s\n    loaded %u, skipped %u%s\n", files[0],
+               ls.rules_loaded, ls.rules_skipped,
+               ls.capped ? ", CAPPED (rule limit hit)" : "");
+        if (rs != NULL) {
+            /* What the loader stored must be what it reported */
+            if (ids_ruleset_count(rs) != ls.rules_loaded) {
+                printf("    MISMATCH: reported %u, stored %u\n",
+                       ls.rules_loaded, ids_ruleset_count(rs));
+                rc = 1;
+            }
+            ids_ruleset_free(rs);
+        } else if (ls.rules_loaded > 0) {
+            printf("    MISMATCH: reported %u but nothing loaded\n",
+                   ls.rules_loaded);
+            rc = 1;
+        }
+        if (rc != 0) {
+            return rc;
         }
     }
 

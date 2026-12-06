@@ -627,6 +627,48 @@ static void test_threshold_limits_alerts(void **state)
     ids_engine_cleanup();
 }
 
+/* Capacity: a feed larger than the old 8,192 cap must load completely, and
+ * the rules at the end of the file must actually be evaluated. This is the
+ * regression for a rule set that silently kept only its first 8,192 rules -
+ * the coverage tool measured parseability, not what the engine installed. */
+static void test_rule_capacity(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+    struct ids_engine_stats stats;
+    char path[320];
+    FILE *fp;
+    const unsigned total = 8300;
+    unsigned i;
+
+    (void)state;
+
+    snprintf(path, sizeof(path), "%s/big.rules", s_dir);
+    fp = fopen(path, "w");
+    assert_non_null(fp);
+    for (i = 0; i < total; i++) {
+        fprintf(fp, "alert tcp any any -> any any (msg:\"r%u\"; "
+                    "content:\"T%05u\"; sid:%u;)\n", i, i, 100000 + i);
+    }
+    fclose(fp);
+
+    cfg.rules_file = path;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.rules_loaded, total);
+    /* A partial rule set must be visible to the caller, not only in a log */
+    assert_false(stats.rules_capped);
+
+    /* The last rule of the file must be in the rule set, not dropped */
+    assert_int_equal(ids_engine_inspect(0, 700, NULL, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 40000, 80, 6, true,
+                                        "HTTP", IDS_APP_UNKNOWN,
+                                        (const uint8_t *)"T08299", 6), 1);
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.alerts, 1);
+    ids_engine_cleanup();
+}
+
 static void test_tls_sni_across_segments(void **state)
 {
     struct ids_engine_config cfg = base_config();
@@ -688,6 +730,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_raw_rules_on_dns_flow, setup, teardown),
         cmocka_unit_test_setup_teardown(test_threshold_limits_alerts, setup,
                                         teardown),
+        cmocka_unit_test_setup_teardown(test_rule_capacity, setup, teardown),
         cmocka_unit_test_setup_teardown(test_slot_reuse_drops_provider_state,
                                         setup, teardown),
         cmocka_unit_test_setup_teardown(test_need_driven_allocation, setup,

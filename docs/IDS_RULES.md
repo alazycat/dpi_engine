@@ -949,6 +949,42 @@ body 缓冲满（或规则集根本没分配 body 缓冲，如文件级 stage）
 拷贝受容量限制，`off`/`body_left` 无条件前进。`test_body_is_skipped`
 （无 body 缓冲时解析两条消息）既是覆盖也是这个回归。
 
+## 22. 装载链条：报告数 == 装载数
+
+第 21 节暴露的根因不是内存，而是**度量与装载走了不同路径**：
+
+| 路径 | 用途 | 上限 |
+|------|------|------|
+| `ids_ruleset_check_vars()` | 覆盖率报告（只解析） | 无 |
+| `ids_ruleset_load_vars()` | 引擎真正装载 | 曾为 8,192 |
+
+现在把这条链钉死：
+
+**1) 装载器工具化。** `ids_rulecheck --load` 走**引擎同一个装载函数**，并自己做一致性
+检查——上报条数必须等于 `ids_ruleset_count()`，否则打印 `MISMATCH` 并非零退出：
+
+```
+engine load
+  /tmp/et.rules
+    loaded 50605, skipped 1236
+```
+
+**2) 上限不再沉默。** `ids_engine_stats` 新增 `rules_capped`；命中上限时
+`ids_engine_init()` 打 `LOG_ERROR`（"the rest of the file was dropped"），
+而不是只报一个看起来正常的已装载数。
+
+**3) 回归测试。**
+
+- `test_ids_engine::test_rule_capacity`：生成 8,300 条规则装载，断言
+  `rules_loaded == 8300`、`rules_capped == false`，并让**文件最后一条**规则
+  实际命中。把上限改回 8,192 时该测试报 `0x2000 != 0x206c`（8,192 vs 8,300），
+  即当年的真实缺陷。
+- `tests/integration/test_ids_rule_load.sh`（新增）：解析数与装载数必须一致、
+  8,500 条必须全部装载且不报 `CAPPED`、一致性检查不得报 `MISMATCH`。
+- 顺带修好两个**已经过期的集成脚本**：`test_ids_coverage.sh` 里
+  `byte_test`/`threshold`/`pcre` 早已支持、`test_ids_rules.sh` 的 pcre 规则
+  也已支持——它们一直在描述两轮之前的现实（默认构建未开启集成测试，所以没人发现）。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

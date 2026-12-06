@@ -26,6 +26,14 @@ test('integration_file_scan_sandbox',
   is_parallel: false,
 )
 
+test('integration_ids_rule_load',
+  find_program('test_ids_rule_load.sh'),
+  args: [meson.global_build_root()],
+  env: integration_env,
+  timeout: 180,
+  is_parallel: false,
+)
+
 test('integration_ids_coverage',
   find_program('test_ids_coverage.sh'),
   args: [meson.global_build_root()],

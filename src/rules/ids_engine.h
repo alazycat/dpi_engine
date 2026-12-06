@@ -90,6 +90,8 @@ struct ids_engine_stats {
     uint64_t alerts_suppressed;     /**< Same rule already alerted this flow */
     uint64_t alerts_thresholded;    /**< Held back by threshold/detection_filter */
     uint32_t rules_loaded;
+    /** The loader hit its rule ceiling: the set is incomplete (never silent) */
+    bool rules_capped;
     uint32_t rules_skipped;
     uint32_t options_ignored;
 };

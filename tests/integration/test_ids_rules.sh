@@ -61,8 +61,8 @@ alert tcp any any -> any 80 (msg:"ET TEST HTTP GET index"; content:"GET /index";
 alert tcp any any -> any 80 (msg:"must not fire"; content:"POST /admin"; sid:9000002; rev:1;)
 # Must stay silent: the header port does not match
 alert tcp any any -> any 8080 (msg:"wrong port"; content:"GET /index"; sid:9000004; rev:1;)
-# Must be skipped (PCRE) and counted
-alert tcp any any -> any 80 (msg:"pcre"; pcre:"/evil\d+/"; sid:9000003;)
+# Must be skipped and counted: we keep bodies decoded, not the raw bytes
+alert http any any -> any any (msg:"raw body"; http_raw_body; content:"evil"; sid:9000003;)
 RULES
 
 cat > "$WORK/dpi.conf" <<CFG
