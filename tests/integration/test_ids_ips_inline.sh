@@ -60,15 +60,15 @@ skip() {
 }
 
 [ -n "$DPI_MAIN" ] || skip "dpi_main not found in $BUILD_DIR"
-[ "$(id -u)" -eq 0 ] || skip "needs root (veth + hugepages + raw sockets)"
+[ "$(id -u)" -eq 0 ] || skip "needs root - in WSL run: wsl -u root -- bash $0 $BUILD_DIR"
 command -v ip >/dev/null || skip "needs iproute2"
 command -v python3 >/dev/null || skip "needs python3"
 
 WORK="$(mktemp -d /tmp/dpi_ips_inline.XXXXXX)"
-SRC_IF="${DPI_IPS_INGRESS:-dpi-ips-in}"
-SRC_PEER="${DPI_IPS_INGRESS_PEER:-dpi-ips-in-peer}"
-DST_IF="${DPI_IPS_EGRESS:-dpi-ips-out}"
-DST_PEER="${DPI_IPS_EGRESS_PEER:-dpi-ips-out-peer}"
+SRC_IF="${DPI_IPS_INGRESS:-dpi-in}"
+SRC_PEER="${DPI_IPS_INGRESS_PEER:-dpi-in-p}"
+DST_IF="${DPI_IPS_EGRESS:-dpi-out}"
+DST_PEER="${DPI_IPS_EGRESS_PEER:-dpi-out-p}"
 CREATED_VETH=0
 DPI_PID=""
 
@@ -127,7 +127,9 @@ cat > "$WORK/send.py" <<'PYEOF'
 # Inject one TCP segment on an interface, no capture needed.
 import socket, struct, sys
 
-iface, dst_port, payload = sys.argv[1], int(sys.argv[2]), sys.argv[3].encode()
+iface, dst_port = sys.argv[1], int(sys.argv[2])
+payload = sys.argv[3].encode()
+seq = int(sys.argv[4])          # cumulative, or the reassembler drops it
 
 def csum(data):
     if len(data) % 2:
@@ -141,7 +143,7 @@ def csum(data):
 
 src_ip = bytes([10, 0, 0, 1])
 dst_ip = bytes([192, 168, 1, 2])
-tcp = struct.pack('!HHIIBBHHH', 40000, dst_port, 1000, 0, 0x50, 0x18,
+tcp = struct.pack('!HHIIBBHHH', 40000, dst_port, seq, 0, 0x50, 0x18,
                   0x2000, 0, 0)
 pseudo = src_ip + dst_ip + struct.pack('!BBH', 0, 6, len(tcp) + len(payload))
 tcp = tcp[:16] + struct.pack('!H', csum(pseudo + tcp + payload)) + tcp[18:]
@@ -188,6 +190,8 @@ run_dpi() {
 [dpdk]
 port_id = 0
 nb_tx_queues = 1
+# af_packet reserves the whole frame plus headroom: 2048 leaves only 1920
+mbuf_data_size = 2176
 [ids]
 enabled = true
 rules_file = $WORK/ips.rules
@@ -198,11 +202,11 @@ file_prefix = alerts
 $extra_conf
 CFG
     mkdir -p "$WORK/alerts"
-    "$DPI_MAIN" -c "$WORK/dpi.conf" -l 0 \
-        --no-huge -m 256 \
+    local prefix="dpi_ips_$$_$(date +%s)"
+    "$DPI_MAIN" -l 0-1 -n 1 --no-huge -m 1024 --no-pci \
         --vdev="net_af_packet0,iface=$SRC_IF" \
         --vdev="net_af_packet1,iface=$DST_IF" \
-        --file-prefix=dpi_ips_test \
+        --file-prefix="$prefix" -- -c "$WORK/dpi.conf" -n 1 \
         > "$WORK/dpi.log" 2>&1 &
     DPI_PID=$!
     sleep 3
@@ -226,7 +230,7 @@ echo "=== A. bypass (ips.enabled = false) ==="
 if run_dpi "enabled = false"; then
     ( python3 "$WORK/capture.py" "$DST_PEER" 2 > "$WORK/capA.txt" & )
     sleep 0.3
-    python3 "$WORK/send.py" "$SRC_PEER" 80 "GET /evil2 HTTP/1.1"
+    python3 "$WORK/send.py" "$SRC_PEER" 80 "GET /evil2 HTTP/1.1" 1000
     sleep 2.5
     # A bypass sensor frees the packet; nothing is forwarded, so the capture
     # stays empty. This is the property that makes "not enabled" safe.
@@ -243,11 +247,13 @@ egress_port = 1
 flow_block = true"; then
     ( python3 "$WORK/capture.py" "$DST_PEER" 3 > "$WORK/capB.txt" & )
     sleep 0.3
-    python3 "$WORK/send.py" "$SRC_PEER" 80 "GET /benign HTTP/1.1"
+    # Sequence numbers must be cumulative: a retransmission is skipped by the
+    # reassembler and would never reach the matcher.
+    python3 "$WORK/send.py" "$SRC_PEER" 80 "GET /benign HTTP/1.1" 1000
     sleep 0.5
-    python3 "$WORK/send.py" "$SRC_PEER" 80 "GET /evil2 HTTP/1.1"
+    python3 "$WORK/send.py" "$SRC_PEER" 80 "GET /evil2 HTTP/1.1" 1022
     sleep 0.5
-    python3 "$WORK/send.py" "$SRC_PEER" 80 "GET /nothing HTTP/1.1"
+    python3 "$WORK/send.py" "$SRC_PEER" 80 "GET /nothing HTTP/1.1" 1047
     sleep 2.5
     check "a benign packet is forwarded" \
           "grep -q 'frames=1' '$WORK/capB.txt'"
@@ -268,7 +274,7 @@ egress_port = 1
 reset_on_reject = true"; then
     ( python3 "$WORK/capture.py" "$DST_PEER" 3 > "$WORK/capD.txt" & )
     sleep 0.3
-    python3 "$WORK/send.py" "$SRC_PEER" 8080 "GET /reject HTTP/1.1"
+    python3 "$WORK/send.py" "$SRC_PEER" 8080 "GET /reject HTTP/1.1" 1000
     sleep 2.5
     check "a reset appears on the egress side" \
           "grep -q 'rst=1' '$WORK/capD.txt'"

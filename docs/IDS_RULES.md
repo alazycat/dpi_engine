@@ -1500,6 +1500,49 @@ tests/integration/test_ids_ips_inline.sh [build_dir]
 前四层都能在无特权环境跑；只有最后一层需要真环境，这就是为什么它被单独写成脚本
 并且默认跳过。
 
+## 33. 纠正：WSL 可以验证（并发现一个新问题）
+
+上一节曾断言"没有 root ⇒ 无法验证"。**这个结论是错的**：
+
+```
+$ wsl -u root -- id -u          → 0
+$ ip link add ... type veth ... → VETH OK
+```
+
+WSL 可以直接以 root 运行，`net_af_packet` PMD 也不需要 IOMMU、不需要绑设备。
+实测跑通了这些：
+
+| 步骤 | 结果 |
+|------|------|
+| veth 对创建 + up | ✅ |
+| EAL（`--no-huge --no-pci` + `--vdev=net_af_packet0/1`） | ✅ 两个端口 up |
+| `dpi_main` 启动 | ✅ `IPS inline: 0 -> 1, drop enabled, fail-open after 64 failed bursts` |
+| 旁路组（A） | ✅ **PASS**：`ips.enabled=false` 时匹配 drop 规则的包不出现在对端 |
+| 转发 + TX | ✅ 对端抓到帧（说明 egress 转发真的工作） |
+| 注入流量触发 IDS | ❌ **未命中**（见下） |
+
+### 33.1 过程中修掉的脚本缺陷
+
+| 缺陷 | 现象 |
+|------|------|
+| `dpi-ips-out-peer` 16 字符 | IFNAMSIZ 15 ⇒ `ip link add` 失败（改名 `dpi-out-p`） |
+| `-l 0` 只有主 lcore | `Not enough worker lcores: 0 available`（改 `-l 0-1`） |
+| `mbuf_data_size=2048` | af_packet 要 2016 B 数据区（改 2176） |
+| 应用参数没放 `--` 之后 | `-c` 被 EAL 当成 coremask |
+| 注入用固定 seq=1000 | 重组器当重传丢弃（改累积 seq） |
+| file-prefix 固定 | 第二次启动 EAL 冲突（改每轮唯一） |
+
+### 33.2 打开的新问题（比脚本本身更重要）
+
+同样的帧：**离线 `pcap_replay` 能命中**（`protocols: HTTP=2`、告警 1 条），
+**在线注入却完全不被 IDS 看见**（`dpi_main` worker 侧 `packets_processed` 计数不增）。
+
+已排除：帧内容（同一份字节）、规则（同一份规则）、端口（egress 抓到了帧）。
+剩下的差异在**在线路径如何把 mbuf 喂进流水线**（af_packet PMD 的 headroom/offload、
+或 `dpi_packet_process` 对 live mbuf 的解析），需要单独定位。
+
+这正是"先做验证"的价值：它没有证明 IPS 就绪，而是**证明了一条从未被测到的路径有分歧**。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的
