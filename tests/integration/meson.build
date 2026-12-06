@@ -26,6 +26,14 @@ test('integration_file_scan_sandbox',
   is_parallel: false,
 )
 
+test('integration_ids_ips_dryrun',
+  find_program('test_ids_ips_dryrun.sh'),
+  args: [meson.global_build_root()],
+  env: integration_env,
+  timeout: 120,
+  is_parallel: false,
+)
+
 test('integration_ids_reload',
   find_program('test_ids_reload.sh'),
   args: [meson.global_build_root()],

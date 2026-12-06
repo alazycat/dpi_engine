@@ -16,9 +16,18 @@
 
 #include <getopt.h>
 #include <signal.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "ips/ips_policy.h"
+
+/* IPS dry run: exercise the enforcement path (verdicts, policy, flow
+ * blocking) without forwarding anything. Needs no second port, so it is what
+ * the integration tests can actually drive. */
+static bool g_ips_dry;
+static struct ips_policy g_ips_policy;
+static uint64_t ips_dropped;
+static uint64_t ips_forwarded;
 
 /* SIGHUP asks for a rule reload; the replay loop is the quiesce point */
 static volatile sig_atomic_t g_reload_request;
@@ -54,6 +63,7 @@ static void replay_signal_handler(int signum)
 #include "metadata/metadata_output.h"
 #include "audit/audit_output.h"
 #include "rules/ids_engine.h"
+#include "ips/ips_policy.h"
 #include "common/output_sink.h"
 #include "pcap/pcap_reader.h"
 
@@ -469,6 +479,20 @@ int main(int argc, char **argv)
                 LOG_WARN("IDS rules disabled");
             } else {
                 signal(SIGHUP, replay_signal_handler);
+                /* IPS enforcement path, dry: memory-and-CPU only, which is
+                 * what lets the tests cover sticky flow blocking */
+                if (config_get_bool("ips", "enabled", false)) {
+                    bool flow_block = config_get_bool("ips", "flow_block",
+                                                      true);
+
+                    ips_policy_init(&g_ips_policy, true,
+                                    config_get_uint("ips", "tx_fail_limit",
+                                                    IPS_TX_FAIL_LIMIT_DEFAULT));
+                    dpi_flow_set_enforcement(flow_block);
+                    g_ips_dry = true;
+                    printf("[replay] ips: dry run, flow_block=%s\n",
+                           flow_block ? "on" : "off");
+                }
             }
         }
     }
@@ -630,6 +654,21 @@ int main(int argc, char **argv)
             memcpy(rte_pktmbuf_mtod(mbuf, void *), pkt.data, pkt.caplen);
 
             (void)dpi_packet_process(&pkt_ctx, mbuf, &res);
+            if (g_ips_dry) {
+                enum ids_verdict v = (enum ids_verdict)res.ips_verdict;
+
+                bool block = (v == IDS_VERDICT_DROP ||
+                              v == IDS_VERDICT_REJECT);
+
+                switch (ips_policy_decide(&g_ips_policy, block)) {
+                case IPS_ACTION_DROP:
+                    ips_dropped++;
+                    break;
+                default:
+                    ips_forwarded++;
+                    break;
+                }
+            }
             stats_record(&stats, &res, pkt.caplen);
             rte_pktmbuf_free(mbuf);
 
@@ -660,6 +699,14 @@ int main(int argc, char **argv)
         struct ids_engine_stats is;
 
         ids_engine_get_stats(&is);
+        if (g_ips_dry) {
+            printf("[replay] ips: would drop %llu, forward %llu, "
+                   "blocked flows %llu\n",
+                   (unsigned long long)ips_dropped,
+                   (unsigned long long)ips_forwarded,
+                   (unsigned long long)dpi_flow_blocked_count());
+            dpi_flow_set_enforcement(false);
+        }
         printf("[replay] ids: %llu alert(s) from %u rule(s) "
                "(%u skipped, %llu suppressed)\n",
                (unsigned long long)is.alerts, is.rules_loaded,

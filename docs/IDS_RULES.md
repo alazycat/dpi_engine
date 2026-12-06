@@ -1410,6 +1410,54 @@ RST 的**实际发送**（`rte_pktmbuf_alloc` + `dpdk_tx_burst`）与第 2 步�
 策略门控与 RST 组包（`test_ips_policy`）。这条限制与内联转发、RST 发送同源，
 一并记录在 §28.4。
 
+## 31. IPS 验证：环境不允许双口，改用干跑
+
+想用 veth 对 + DPDK 做端到端验证，结论是**这个环境做不到**：
+
+```
+$ id -u                      → 1000
+$ ip link add veth0 ...      → RTNETLINK answers: Operation not permitted
+$ sudo -n true               → a password is required
+```
+
+没有 root ⇒ 建不了 veth、绑不了 DPDK 设备、配不了大页。所以"两端口真实转发"
+在本机不可能验证，这一点必须写清楚，不能靠"代码看起来对"。
+
+### 31.1 能做的是"决策链路"的干跑
+
+`pcap_replay` 增加 `[ips]` 干跑模式：走**真实的流表 + 真实规则 + 真实判决**，
+只把最后一步（TX）换成计数。
+
+```
+包 → dpi_packet_process（真流表、真引擎） → res.ips_verdict
+   → ips_policy_decide（真策略）           → would drop / would forward
+   → dpi_flow_blocked_count()
+```
+
+这恰好覆盖了上一节唯一没有测试的部分：**粘性流阻断**。
+
+### 31.2 实测（4 个包、一条流）
+
+| 抓包内容 | `flow_block = true` | `flow_block = false` |
+|----------|---------------------|----------------------|
+| ① `GET /evil`（匹配 alert） | 转发 | 转发 |
+| ② `GET /evil2`（匹配 drop） | **丢弃 + 记住流** | 丢弃 |
+| ③ `GET /benign`（不匹配） | **丢弃**（不再匹配） | 转发 |
+| ④ `GET /other`（不匹配） | **丢弃** | 丢弃（窗口里仍有旧字节） |
+| 汇总 | drop 3 / forward 1 / blocked 1 | drop 2 / forward 2 / blocked 0 |
+
+第三行就是这次要证明的东西：**被阻断的流不会因为后续包不匹配而复活**。
+
+第四行的 "off 也丢" 是重组语义：窗口里还留着 `GET /evil2` 的字节，所以独立评估
+仍会命中。测试因此断言"开着阻断比关着丢得更多（3 > 2）"，而不是"关着只丢一个包"。
+
+### 31.3 这个测试自己踩过的坑
+
+第一版把 pcap 的序号写成了**非累积**（1000/1024/1048/1072，而载荷长度各不相同），
+重组器把这些包当作空洞持有，判决整体**延迟一个包**——测试照样"通过"，
+但测的是错的东西。改成累积序号后才看到真实行为，也才发现"off 只丢一个包"的
+预期本身是错的。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的
