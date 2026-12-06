@@ -755,39 +755,39 @@ static void test_reload_pool_follows_rules(void **state)
     ids_engine_cleanup();
 }
 
-/* A content chain whose window (`within`) reaches past the current buffer
- * must still match: the window is open-ended there, not a failure. Before the
- * clamp, every split of this payload missed - and so did the whole buffer,
- * because find_in_buf() rejected a window beyond the buffer instead of
- * shortening it. Split at every boundary and require every split to match. */
-static void test_chain_window_past_buffer(void **state)
+/* Content chains across segment boundaries.
+ *
+ * Two things had to be fixed for this to work at all: a window that reaches
+ * past the current buffer is open-ended (find_in_buf() used to reject it
+ * outright, so even the whole buffer did not match), and the anchor's absolute
+ * position has to survive the boundary, because the stream only re-offers as
+ * many bytes as the longest anchor.
+ *
+ * Each case splits the payload at *every* byte boundary and requires every
+ * split to match. The stream table is sized for one flow per split: evicting a
+ * slot drops that flow's reassembly, and with it the chain - that is correct,
+ * and test_chain_survives_without_eviction() below shows the difference.
+ */
+struct chain_case {
+    const char *rule;
+    const char *tag;
+};
+
+static size_t chain_splits(const char *rule, const char *text, size_t len,
+                           uint32_t slots)
 {
     struct ids_engine_config cfg = base_config();
-    struct ids_engine_stats stats;
     char path[320];
-    /* The gap (44 bytes) exceeds the re-offered overlap (the rule set's
-     * longest anchor, 32 here), so only remembered chain state bridges it:
-     * without the continuation table 15 of these splits miss. */
-    static const char text[] =
-        "AAAA........................................BBBB";
-    size_t len = sizeof(text) - 1;
     size_t split;
-    int missed = 0;
-
-    (void)state;
+    size_t missed = 0;
 
     snprintf(path, sizeof(path), "%s/chain.rules", s_dir);
-    write_rules("chain.rules", "alert tcp any any -> any any (msg:\"chain\"; "
-                               "content:\"AAAA\"; content:\"BBBB\"; "
-                               "within:64; sid:6200;)\n");
+    write_rules("chain.rules", rule);
     cfg.rules_file = path;
     cfg.stream_enabled = true;
-    cfg.stream_slots = 64;
+    cfg.stream_slots = slots;
     cfg.stream_window_kb = 4;
     assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
-
-    /* The whole buffer is the reference: it must match on its own, which is
-     * exactly what the clamp fixed (the window ran 12 bytes past the end). */
     for (split = 1; split < len; split++) {
         struct flow_key key;
         uint16_t port = (uint16_t)(20000 + split);
@@ -808,14 +808,85 @@ static void test_chain_window_past_buffer(void **state)
         if (ids_engine_inspect(0, 3000 + split, &key, 7000 + (uint32_t)split,
                                true, 0x0A000001u, 0xC0A80102u, port, 80, 6,
                                true, "HTTP", IDS_APP_UNKNOWN,
-                               (const uint8_t *)text + split, len - split) <= 0) {
+                               (const uint8_t *)text + split,
+                               len - split) <= 0) {
             missed++;
         }
     }
-
-    ids_engine_get_stats(&stats);
-    assert_int_equal(missed, 0);
     ids_engine_cleanup();
+    return missed;
+}
+
+/* Window wider than the buffer it is evaluated against */
+static void test_chain_window_past_buffer(void **state)
+{
+    static const char text[] =
+        "AAAA........................................BBBB";
+
+    (void)state;
+    assert_int_equal(chain_splits(
+        "alert tcp any any -> any any (msg:\"w\"; content:\"AAAA\"; "
+        "content:\"BBBB\"; within:64; sid:6200;)", text, sizeof(text) - 1,
+        128), 0);
+}
+
+/* The gap (200 bytes) is far beyond the re-offered overlap, so the chain can
+ * only continue from remembered absolute positions. */
+static void test_chain_beyond_overlap(void **state)
+{
+    static char text[208];
+
+    (void)state;
+    memset(text, '.', sizeof(text));
+    memcpy(text, "AAAA", 4);
+    memcpy(text + sizeof(text) - 5, "BBBB", 4);
+    assert_int_equal(chain_splits(
+        "alert tcp any any -> any any (msg:\"f\"; content:\"AAAA\"; "
+        "content:\"BBBB\"; within:256; sid:6201;)", text, sizeof(text) - 1,
+        512), 0);
+}
+
+/* Three contents, two gaps: the continuation has to carry the chain over
+ * more than one boundary. */
+static void test_chain_three_steps(void **state)
+{
+    static char text[212];
+
+    (void)state;
+    memset(text, '.', sizeof(text));
+    memcpy(text, "AAAA", 4);
+    memcpy(text + 104, "BBBB", 4);
+    memcpy(text + 207, "CCCC", 4);        /* last byte inside len-1 */
+    assert_int_equal(chain_splits(
+        "alert tcp any any -> any any (msg:\"3\"; content:\"AAAA\"; "
+        "content:\"BBBB\"; within:256; content:\"CCCC\"; within:256; "
+        "sid:6202;)", text, sizeof(text) - 1, 512), 0);
+}
+
+/* Eviction is the honest boundary: when the stream table recycles a flow's
+ * slot, its reassembly is gone, so a chain that depended on it is gone too. */
+static void test_chain_survives_without_eviction(void **state)
+{
+    static char text[208];
+    size_t with_slots;
+    size_t without_slots;
+
+    (void)state;
+    memset(text, '.', sizeof(text));
+    memcpy(text, "AAAA", 4);
+    memcpy(text + sizeof(text) - 5, "BBBB", 4);
+
+    with_slots = chain_splits(
+        "alert tcp any any -> any any (msg:\"e\"; content:\"AAAA\"; "
+        "content:\"BBBB\"; within:256; sid:6203;)", text, sizeof(text) - 1,
+        512);
+    without_slots = chain_splits(
+        "alert tcp any any -> any any (msg:\"e\"; content:\"AAAA\"; "
+        "content:\"BBBB\"; within:256; sid:6203;)", text, sizeof(text) - 1,
+        4);
+
+    assert_int_equal(with_slots, 0);
+    assert_true(without_slots > 0);   /* slots recycled: chains lost */
 }
 
 static void test_tls_sni_across_segments(void **state)
@@ -882,6 +953,12 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_rule_capacity, setup, teardown),
         cmocka_unit_test_setup_teardown(test_chain_window_past_buffer, setup,
                                         teardown),
+        cmocka_unit_test_setup_teardown(test_chain_beyond_overlap, setup,
+                                        teardown),
+        cmocka_unit_test_setup_teardown(test_chain_three_steps, setup,
+                                        teardown),
+        cmocka_unit_test_setup_teardown(test_chain_survives_without_eviction,
+                                        setup, teardown),
         cmocka_unit_test_setup_teardown(test_reload, setup, teardown),
         cmocka_unit_test_setup_teardown(test_reload_pool_follows_rules, setup,
                                         teardown),
