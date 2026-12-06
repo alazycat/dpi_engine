@@ -1255,6 +1255,56 @@ drop/reject 生效与回滚开关。
 | 引擎未启用 | `NONE` |
 | 旧入口 `ids_engine_inspect()` | 仍然只报告警，行为不变 |
 
+## 28. IPS 第 2 步：内联转发（默认关闭）
+
+第 1 步给了判决，这一步给它接上转发。**默认仍然是旁路**：`[ips] enabled = false`
+时转发路径完全不介入，`ids_engine_last_verdict()` 的结果只被记录。
+
+### 28.1 生效条件（缺一不可）
+
+| 条件 | 不满足时 |
+|------|----------|
+| `[ips] enabled = true` | 旁路，行为与传感器完全一致 |
+| `egress_port` 已配置 | `LOG_ERROR` + 旁路（不会变成半吊子内联） |
+| `ingress_port != egress_port` | 同上 |
+| egress 端口 init/start 成功 | 同上 |
+
+也就是说：**任何配置错误都退化为旁路**，绝不会出现"以为在转发其实没转"的状态。
+
+### 28.2 数据面
+
+worker 收包后：
+
+```
+dpi_packet_process(...)                     # 与旁路完全相同的流水线
+verdict = ids_engine_last_verdict(worker)   # 判决通道（第 1 步）
+action  = ips_policy_decide(&policy, verdict == DROP)
+  DROP    -> rte_pktmbuf_free（不入 TX 队列）
+  FORWARD -> 攒进 tx_buf，本批末尾 dpdk_tx_burst 一次发出
+未发出的 -> free + 计入 tx_unsent，并喂给 ips_policy_tx_result()
+```
+
+判决用"每 worker 最后一条判决"读取，而不是把出参穿过四层函数
+（`dpi_packet_process` → `flow_table_process_packet_ex` → `flow_entry_inspect_ids`）：
+`ids_engine_inspect_v()` 在每次匹配前把该 worker 的记录清零，所以"本包无载荷"或
+"没走到匹配器"都不会继承上一条判决。
+
+### 28.3 fail-open 的两层含义
+
+1. **启动期**：端口对不成立 → 旁路（见 28.1）。
+2. **运行期**：连续 `tx_fail_limit`（默认 64）次突发出现未发出的包 → `degraded`，
+   **停止 drop**，直到一次完整成功的突发把它复位。
+
+第二层是这条链路上唯一会"悄悄改变行为"的地方，所以它被单元测试钉死：
+`test_ips_policy` 覆盖禁用/启用/降级/恢复/部分突发计数/空指针。
+
+### 28.4 测试边界（诚实说明）
+
+`ips_policy` 与判决通道都有单元测试；**端口对与真实 TX 路径没有**——本机只有一块
+可用网卡，无法构造 ingress→egress 的真实路径。因此这一段的保证来自：
+默认关闭 + 配置错误即旁路 + fail-open 策略的单测；上线前必须在双口（或 veth 对）
+环境跑一次 `drop` 规则的端到端验证。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

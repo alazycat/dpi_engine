@@ -34,6 +34,7 @@
 #include "dpi/dpi_flow.h"
 #include "dpi/dpi_flow_shard.h"
 #include "dpi/dpi_packet.h"
+#include "ips/ips_policy.h"
 #include "filexfer/file_detector.h"
 #include "ipc/ipc_ring.h"
 #include "ipc/ipc_msg.h"
@@ -67,6 +68,12 @@ static struct {
     .num_workers = DEFAULT_NUM_WORKERS,
 };
 
+/* Inline mode state. `[ips] enabled = false` (the default) keeps both NULL,
+ * which is what makes this binary a sensor unless somebody says otherwise. */
+static struct ips_policy g_ips_policy;
+static bool g_ips_active;
+static struct dpdk_port_ctx *g_egress_ctx;
+
 /* Worker thread context */
 struct worker_context {
     uint32_t worker_id;
@@ -78,6 +85,10 @@ struct worker_context {
     uint8_t *assemble_buf;            /**< Assembled-datagram scratch */
     struct dpi_packet_ctx pkt;        /**< Shared per-packet pipeline */
     dpi_engine_ctx_t *dpi_ctx;        /**< For protocol name resolution */
+    /* Inline mode (IPS): egress port and the drop policy. Both NULL/false in
+     * the default bypass mode, which is what keeps this a sensor. */
+    struct dpdk_port_ctx *egress_ctx;
+    struct ips_policy *policy;
 };
 
 /* Flow timeout callback: abort in-progress transfers and notify the
@@ -234,6 +245,8 @@ static int worker_loop(void *arg)
 {
     struct worker_context *ctx = (struct worker_context *)arg;
     struct rte_mbuf *mbufs[DPI_DEFAULT_BURST_SIZE];
+    struct rte_mbuf *tx_buf[DPI_DEFAULT_BURST_SIZE];
+    uint16_t tx_n;
     uint16_t nb_rx;
     uint16_t i;
     uint64_t last_cleanup = 0;
@@ -245,6 +258,7 @@ static int worker_loop(void *arg)
              ctx->worker_id, rte_lcore_id());
 
     while (g_running) {
+        tx_n = 0;
         /* Receive packets from dedicated RX queue */
         nb_rx = dpdk_rx_burst(ctx->port_ctx, ctx->worker_id,
                               mbufs, DPI_DEFAULT_BURST_SIZE);
@@ -256,10 +270,40 @@ static int worker_loop(void *arg)
         /* Process each packet through the shared pipeline (also used by
          * the offline pcap replay, so both stay identical) */
         for (i = 0; i < nb_rx; i++) {
+            enum ips_action action = IPS_ACTION_FORWARD;
+
             if (dpi_packet_process(&ctx->pkt, mbufs[i], NULL) == DPI_SUCCESS) {
                 packets_processed++;
             }
-            rte_pktmbuf_free(mbufs[i]);
+            if (ctx->policy != NULL) {
+                bool drop = ids_engine_last_verdict(ctx->worker_id) ==
+                            IDS_VERDICT_DROP;
+
+                action = ips_policy_decide(ctx->policy, drop);
+            }
+            if (action == IPS_ACTION_DROP) {
+                rte_pktmbuf_free(mbufs[i]);     /* blocked, never queued */
+                continue;
+            }
+            if (ctx->egress_ctx != NULL) {
+                tx_buf[tx_n++] = mbufs[i];      /* freed by the TX path */
+            } else {
+                rte_pktmbuf_free(mbufs[i]);
+            }
+        }
+
+        if (ctx->egress_ctx != NULL && tx_n > 0) {
+            uint16_t sent = dpdk_tx_burst(ctx->egress_ctx, ctx->worker_id,
+                                          (struct rte_mbuf **)tx_buf, tx_n);
+            uint16_t j;
+            /* Fail-open accounting: whatever the driver refused is freed and
+             * counted; the policy stops dropping if this keeps happening. */
+            for (j = sent; j < tx_n; j++) {
+                rte_pktmbuf_free(tx_buf[j]);
+            }
+            if (ctx->policy != NULL) {
+                ips_policy_tx_result(ctx->policy, tx_n, sent);
+            }
         }
 
         /* Periodic cleanup */
@@ -590,6 +634,63 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* Inline mode: a second port to forward to. Enabled only when the
+     * operator asked for it and both ports are configured; any failure here
+     * leaves the process a sensor rather than an inline hop that cannot
+     * forward. */
+    {
+        bool want_ips = config_get_bool("ips", "enabled", false);
+        uint32_t ingress = config_get_uint("ips", "ingress_port",
+                                           config_get_uint("dpdk", "port_id", 0));
+        uint32_t egress = config_get_uint("ips", "egress_port", UINT32_MAX);
+
+        g_ips_active = false;
+        if (want_ips && egress == UINT32_MAX) {
+            LOG_ERROR("IPS enabled but [ips] egress_port is not set: staying "
+                      "in bypass mode");
+        } else if (want_ips && egress == ingress) {
+            LOG_ERROR("IPS needs two ports (ingress %u == egress %u): staying "
+                      "in bypass mode", ingress, egress);
+        } else if (want_ips) {
+            struct dpdk_port_config ecfg;
+
+            memset(&ecfg, 0, sizeof(ecfg));
+            ecfg.port_id = (uint16_t)egress;
+            ecfg.nb_rx_queues = 0;              /* transmit only */
+            ecfg.nb_tx_queues = g_app_config.num_workers;
+            ecfg.rx_desc = port_config.rx_desc;
+            ecfg.tx_desc = port_config.tx_desc;
+            ecfg.mbuf_pool_size = port_config.mbuf_pool_size;
+            ecfg.mbuf_cache_size = port_config.mbuf_cache_size;
+            ecfg.mbuf_data_size = port_config.mbuf_data_size;
+            ecfg.socket_id = -1;
+            ecfg.promiscuous = false;
+            ecfg.rss_enable = false;
+
+            if (dpdk_port_init(&ecfg, &g_egress_ctx) != DPI_SUCCESS ||
+                dpdk_port_start(g_egress_ctx) != DPI_SUCCESS) {
+                LOG_ERROR("IPS egress port %u unusable: staying in bypass mode",
+                          egress);
+                if (g_egress_ctx != NULL) {
+                    dpdk_port_close(g_egress_ctx);
+                    g_egress_ctx = NULL;
+                }
+            } else {
+                uint32_t limit = config_get_uint("ips", "tx_fail_limit",
+                                                 IPS_TX_FAIL_LIMIT_DEFAULT);
+
+                ips_policy_init(&g_ips_policy, true, limit);
+                g_ips_active = true;
+                LOG_INFO("IPS inline: %u -> %u, drop enabled, fail-open after "
+                         "%u failed bursts", ingress, egress,
+                         g_ips_policy.tx_fail_limit);
+            }
+        } else {
+            LOG_INFO("IPS disabled: forwarding decisions are logged, packets "
+                     "are not modified");
+        }
+    }
+
     /* Configure RSS RETA to distribute flows across queues */
     ret = dpdk_port_setup_rss_reta(port_ctx, g_app_config.num_workers);
     if (ret != DPI_SUCCESS) {
@@ -623,6 +724,8 @@ int main(int argc, char **argv)
         worker_ctxs[i].ipc_ctx = ipc_ctx;
         worker_ctxs[i].file_detector = file_detector;
         worker_ctxs[i].dpi_ctx = dpi_ctx;
+        worker_ctxs[i].egress_ctx = g_ips_active ? g_egress_ctx : NULL;
+        worker_ctxs[i].policy = g_ips_active ? &g_ips_policy : NULL;
 
         /* Per-worker fragment reassembly (phase 4); creation failures
          * degrade to the disabled path with the legacy behavior */
@@ -719,6 +822,17 @@ int main(int argc, char **argv)
 
     /* Cleanup */
     LOG_INFO("Shutting down...");
+    if (g_egress_ctx != NULL) {
+        dpdk_port_stop(g_egress_ctx);
+        dpdk_port_close(g_egress_ctx);
+        g_egress_ctx = NULL;
+    }
+    if (g_ips_active) {
+        LOG_INFO("IPS: forwarded %llu, dropped %llu, TX unsent %llu",
+                 (unsigned long long)g_ips_policy.forwarded,
+                 (unsigned long long)g_ips_policy.dropped,
+                 (unsigned long long)g_ips_policy.tx_unsent);
+    }
 
     /* Flush the audit trail: flows still alive never hit the timeout path,
      * so they are expired here (audit-only callback, no IPC side effects) */

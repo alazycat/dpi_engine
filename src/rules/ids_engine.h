@@ -176,6 +176,15 @@ int ids_engine_inspect_v(uint32_t worker, uint64_t flow_id,
                          const uint8_t *payload, size_t len,
                          enum ids_verdict *verdict);
 
+/**
+ * @brief Verdict of the last payload @p worker inspected
+ *
+ * IDS_VERDICT_NONE when nothing matched, when the engine is disabled, or when
+ * the last packet carried no payload - the forwarding path treats all three
+ * the same way (forward).
+ */
+enum ids_verdict ids_engine_last_verdict(uint32_t worker);
+
 /** @brief Snapshot the counters */
 void ids_engine_get_stats(struct ids_engine_stats *out);
 

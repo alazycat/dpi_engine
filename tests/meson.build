@@ -45,6 +45,7 @@ simple_test_sources = [
   'unit/test_ids_dns.c',
   'unit/test_ids_tls.c',
   'unit/test_ids_engine.c',
+  'unit/test_ips_policy.c',
 ]
 
 # Unit test sources that use DPDK (avoid UNIT_TESTING macro conflict)

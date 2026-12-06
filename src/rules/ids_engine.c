@@ -77,6 +77,9 @@ struct ids_engine_gen {
     /* Datagram flows have no stream slot: one record per worker, filled by
      * the emit and read by the raw pass of the very same packet. */
     struct ids_flow_facts *datagram_facts;
+    /* Verdict of the last payload each worker inspected, so the forwarding
+     * loop can ask without threading an out-parameter through the pipeline */
+    uint8_t *last_verdict;
     uint32_t slots;
     uint64_t epoch;
 };
@@ -422,6 +425,8 @@ static struct ids_engine_gen *build_generation(struct ids_load_stats *out_stats)
      * exists whether or not reassembly is on. */
     gen->datagram_facts = calloc(g_workers > 0 ? g_workers : 1,
                                  sizeof(*gen->datagram_facts));
+    gen->last_verdict = calloc(g_workers > 0 ? g_workers : 1,
+                               sizeof(*gen->last_verdict));
 
     if (g_stream_enabled) {
         struct ids_stream_config stream_cfg = g_stream_cfg;
@@ -532,6 +537,7 @@ static void free_generation(struct ids_engine_gen *gen)
     free(gen->pending_count);
     free(gen->facts);
     free(gen->datagram_facts);
+    free(gen->last_verdict);
     if (gen->pools != NULL) {
         for (i = 0; i < gen->pool_count; i++) {
             free(gen->pools[i].mem);
@@ -749,6 +755,14 @@ int ids_engine_reload(void)
              load_stats.rules_loaded, load_stats.rules_skipped,
              g_vars != NULL ? g_vars->count : 0);
     return DPI_SUCCESS;
+}
+
+enum ids_verdict ids_engine_last_verdict(uint32_t worker)
+{
+    if (g_gen == NULL || g_gen->last_verdict == NULL || worker >= g_workers) {
+        return IDS_VERDICT_NONE;
+    }
+    return (enum ids_verdict)g_gen->last_verdict[worker];
 }
 
 bool ids_engine_enabled(void)
@@ -1166,6 +1180,11 @@ int ids_engine_inspect_v(uint32_t worker, uint64_t flow_id,
     if (verdict != NULL) {
         *verdict = IDS_VERDICT_NONE;    /* fail-open by default */
     }
+    if (g_gen != NULL && g_gen->last_verdict != NULL && worker < g_workers) {
+        /* Cleared before the pass: a packet with no payload, or one that
+         * does not reach the matcher, must not inherit the previous verdict */
+        g_gen->last_verdict[worker] = IDS_VERDICT_NONE;
+    }
     if (gen == NULL || gen->rules == NULL || payload == NULL || len == 0) {
         return 0;
     }
@@ -1212,6 +1231,10 @@ int ids_engine_inspect_v(uint32_t worker, uint64_t flow_id,
         if (verdict != NULL) {
             *verdict = (enum ids_verdict)job.verdict;
         }
+        if (g_gen != NULL && g_gen->last_verdict != NULL &&
+            worker < g_workers) {
+            g_gen->last_verdict[worker] = job.verdict;
+        }
         return job.alerts;
     }
 
@@ -1231,6 +1254,9 @@ int ids_engine_inspect_v(uint32_t worker, uint64_t flow_id,
     job.alerts += run_match(&job, payload, len, 0);
     if (verdict != NULL) {
         *verdict = (enum ids_verdict)job.verdict;
+    }
+    if (g_gen != NULL && g_gen->last_verdict != NULL && worker < g_workers) {
+        g_gen->last_verdict[worker] = job.verdict;
     }
     return job.alerts;
 }

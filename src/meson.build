@@ -27,6 +27,7 @@ subdir('filexfer')
 subdir('file_restore')
 subdir('scan')
 subdir('rules')
+subdir('ips')
 
 # Engine static library (data plane + control plane, no process entrypoints)
 dpi_engine_lib = static_library('dpi_engine',
@@ -35,7 +36,8 @@ dpi_engine_lib = static_library('dpi_engine',
   file_restore_sources +
   pcap_sources +
   scan_sources +
-  rules_sources,
+  rules_sources +
+  ips_sources,
   include_directories: inc_dir,
   dependencies: common_deps + dpdk_deps + dpi_deps + scan_deps +
                 rules_deps,
