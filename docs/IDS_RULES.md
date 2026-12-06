@@ -1532,28 +1532,35 @@ WSL 可以直接以 root 运行，`net_af_packet` PMD 也不需要 IOMMU、不�
 | 注入用固定 seq=1000 | 重组器当重传丢弃（改累积 seq） |
 | file-prefix 固定 | 第二次启动 EAL 冲突（改每轮唯一） |
 
-### 33.2 打开的新问题：在线注入不被 IDS 看见（已缩小范围）
+### 33.2 结论：卡在 WSL 的 af_packet PMD，不是 DPI 代码
 
-现象：同一份帧，**离线 `pcap_replay` 命中**（`protocols: HTTP=2`、产生告警），
-**在线注入（veth → af_packet → `dpi_main`）不产生告警**，而帧确实被收下并转发
-（egress 侧抓得到）。
+继续定位，用临时探针（`dpi_packet_process` 返回码、`dpi_mbuf_parse` 字段、
+`protocol_detected` 与 `flow_entry_inspect_ids()` 的计数）逐层排除：
 
-已用临时探针（`dpi_packet_process` 返回码 + `dpi_mbuf_parse` 字段）缩小范围：
+| 层 | 检查 | 结果 |
+|----|------|------|
+| 帧构造 | 同一份字节离线回放 | ✅ `detected=1 proto=7` → `inspect called` → 告警 |
+| veth + 注入 | 普通 AF_PACKET socket 监听 `dpi-in` | ✅ 3/3 帧收到（注入本身没问题） |
+| 混杂模式 | DPDK 启动后看 `ip link` | ✅ `PROMISC` 已置位 |
+| DPDK 收包 | 在线跑同一份帧（含完整握手、单播/广播/目的MAC=本口） | ❌ **零 `dbgflow` 输出**：帧根本没进流水线 |
+| 对照 | 同一进程里 veth 自身产生的 IPv6 ND 帧 | ✅ 收到了（但解析 `-DPI_EINVAL`，属正常噪声） |
 
-| 观察 | 结论 |
+也就是说：**内核把这帧交给了 `dpi-in`（普通 socket 能收到、PROMISC 已开），
+DPDK 的 `net_af_packet` 端口却只收到内核自己产生的组播，收不到对端注入的帧。**
+
+这是 PMD/环境层面的限制（WSL 的 veth + AF_PACKET 环形缓冲），**不是 DPI 代码的问题**：
+同一份帧走离线路径完全正常，且判决/策略/阻断/组包的单元测试与干跑测试都通过。
+
+### 33.3 真机验证还需要什么
+
+| 选项 | 说明 |
 |------|------|
-| 失败帧全是 `eth_type=0x86dd`、`l4=58` | veth 自身的 IPv6 ND/RS 噪声，`dpi_packet_process` 返回 `1000`（`-DPI_EINVAL`），与测试无关 |
-| 注入的 IPv4 帧不出现在失败列表里 | 它们 `rc=0`，**确实进了流水线** |
-| 单包注入（无握手） | nDPI 不判定 HTTP ⇒ `protocol_detected` 为假 ⇒ `flow_entry_inspect_ids()` 根本不调用（符合设计，不是缺陷） |
-| 带完整握手（SYN/SYN-ACK/ACK/GET/200）在线注入 | **仍然没有告警**，与离线回放同一份帧的结果相反 |
+| 真实网卡 + `vfio-pci`/`igb_uio` | 最接近生产；需要 IOMMU（WSL 没有） |
+| 物理机/VM 里的 veth + af_packet | 报告 af_packet 在裸机 veth 上工作正常，值得先在裸机 Linux 试 |
+| 两台机器 + 直连线 | 最真实，也最贵 |
 
-所以差异落在"在线 mbuf → 解析 → nDPI 判定"这一段，而不是帧内容、规则或端口。
-
-**下一步定位**（已留好钩子，一次运行即可）：在 `dpi_flow.c` 里对 live 路径统计
-`protocol_detected` 与 `flow_entry_inspect_ids()` 的调用次数，和离线跑同一份 pcap 的
-计数对比——如果在线路径 `protocol_detected` 一直为假，则问题在 nDPI 看到的载荷
-（af_packet 的 `data_off=128` 与 headroom 处理）；如果为真但没调用，则问题在
-`dpi_flow` 的分支条件。
+脚本已经按这个前提写好（`test_ids_ips_inline.sh`），换到上述环境直接跑即可；
+它现在在 WSL 里"能起来、能跳过 A 组之外的部分"，但**不能作为 IPS 已就绪的证据**。
 
 ## 8. 后续
 

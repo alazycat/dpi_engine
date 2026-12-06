@@ -1621,11 +1621,11 @@ IPS 真的生效；本机无 root，脚本以 **退出码 77 跳过**（meson �
 不足（af_packet 需 2016 B）、应用参数未放到 `--` 之后、注入 seq 非累积、
 file-prefix 未按轮唯一。
 
-**发现的新问题（已缩小范围）**：同一份帧离线命中 HTTP 并告警，在线注入却不告警。
-临时探针确认：失败帧全是 veth 自身的 IPv6 噪声（`-DPI_EINVAL`，无关）；
-注入的 IPv4 帧 `rc=0` 确实进了流水线；单包无握手时 nDPI 不判定（符合设计）；
-**带完整握手在线注入仍不告警**。差异落在"在线 mbuf → nDPI 判定"这一段，
-已留好定位钩子（统计 `protocol_detected` 与 `flow_entry_inspect_ids()` 调用次数）。
+**定位结论**：逐层排除后，问题不在 DPI 代码——离线回放同一份帧正常（`detected=1 proto=7`
+→ 告警），普通 AF_PACKET socket 能在 `dpi-in` 上收到注入帧（3/3），`PROMISC` 已由
+DPDK 置位；但 **DPDK `net_af_packet` 端口只收到内核自身的 IPv6 组播，收不到对端注入的
+单播/广播帧**（零 `dbgflow` 输出）。这是 WSL 的 PMD/环形缓冲限制。真机验证需
+vfio/igb_uio + 真实网卡，或裸机 Linux 上的 veth + af_packet。
 
 ---
 
