@@ -45,6 +45,9 @@
 
 /* Global state */
 static volatile int g_running = 1;
+/* SIGHUP asks for a rule reload; the main lcore does the work between
+ * sleeps, where no worker is inside a decision about which set to use. */
+static volatile sig_atomic_t g_reload_request;
 
 /* Configuration defaults */
 #define DEFAULT_NUM_WORKERS     4
@@ -149,6 +152,10 @@ static void worker_on_flow_timeout(struct dpi_flow_entry *flow, void *user_data)
 /* Signal handler */
 static void signal_handler(int signum)
 {
+    if (signum == SIGHUP) {
+        g_reload_request = 1;
+        return;
+    }
     if (signum == SIGINT || signum == SIGTERM) {
         LOG_INFO("Received signal %d, shutting down...", signum);
         g_running = 0;
@@ -320,6 +327,7 @@ int main(int argc, char **argv)
     /* Setup signal handlers */
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
+    signal(SIGHUP, signal_handler);
 
     /* Initialize DPDK EAL */
     ret = dpdk_eal_init(&argc, &argv);
@@ -688,9 +696,22 @@ int main(int argc, char **argv)
     }
 
     /* Workers drain their RX queues; file restore messages are left for
-     * the secondary process. The main lcore just waits for a signal. */
+     * the secondary process. The main lcore waits for signals and is the
+     * only place that reloads rules: ids_engine_reload() swaps a whole
+     * generation and retires the old one until every worker has moved on, so
+     * it needs no lock and touches no worker state. */
     while (g_running) {
         sleep(1);
+        if (g_reload_request) {
+            g_reload_request = 0;
+            if (ids_engine_enabled()) {
+                if (ids_engine_reload() == DPI_SUCCESS) {
+                    LOG_INFO("IDS rules reloaded");
+                } else {
+                    LOG_WARN("IDS reload failed, keeping previous rules");
+                }
+            }
+        }
     }
 
     /* Wait for all workers to complete */

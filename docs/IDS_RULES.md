@@ -985,6 +985,69 @@ engine load
   `byte_test`/`threshold`/`pcre` 早已支持、`test_ids_rules.sh` 的 pcre 规则
   也已支持——它们一直在描述两轮之前的现实（默认构建未开启集成测试，所以没人发现）。
 
+## 23. 能力面：规则热重载（SIGHUP）
+
+覆盖率到 97.6% 之后转能力面。第一项是**不重启换规则**——威胁情报每天更新，
+重启传感器意味着丢流量。
+
+### 23.1 一次指针交换，延迟释放
+
+运行时状态被打包成一个不可变的 **generation**：
+
+```c
+struct ids_engine_gen {
+    struct ids_ruleset   *rules;
+    struct ids_stream_table *stream;   /* overlap 依赖锚长度 */
+    struct ids_app_pool  *pools;       /* 按需分配的槽位池 */
+    uint32_t pool_count;
+    uint64_t epoch;
+};
+static struct ids_engine_gen *g_gen;   /* 只有一个指针 */
+```
+
+重载时**先在后台建好整个新 generation**（读文件、建自动机、分配槽位池），
+再一次指针交换。这样 worker 永远不可能看到"新规则 + 旧槽位池"的混合状态——
+这是把 `g_rules`/`g_pools`/`g_stream` 三个全局合成一个指针的全部理由。
+
+释放是延迟的：worker 在 `ids_engine_inspect()` 入口确认 epoch，等**所有** worker
+都确认后，旧 generation 才被释放。确认发生在下一次调用开始时，而那时上一次调用
+已经返回，所以"所有人都确认"蕴含"没有人还在用旧规则集匹配"。
+**热路径上没有原子操作**（一次比较 + 罕见分支），也没有锁。
+
+### 23.2 槽位池与重组表跟着规则走
+
+两个容易被忽略的耦合，重载时必须一起重建：
+
+| 依赖 | 不重建的后果 |
+|------|--------------|
+| provider 槽位池按 `used_mask` 分配 | 新规则用到 `tls.*` 但没有 TLS 池 → **加载成功却永不命中** |
+| `ids_stream` 的 overlap = 规则集最长锚 | 新规则锚更长 → 跨段匹配漏报 |
+
+两者都在 `build_generation()` 里按新规则集重新计算，`test_reload_pool_follows_rules`
+钉住了前者（重载前 `app_pool_bytes==0`，重载后 >0）。
+
+### 23.3 入口与安全边界
+
+| 进程 | 位置 | 说明 |
+|------|------|------|
+| `dpi_main` | SIGHUP → 主 lcore 在两个 sleep 之间调用 `ids_engine_reload()` | 主 lcore 是唯一 reload 点；worker 只做 epoch 确认 |
+| `file_scan_main` | 已有 SIGHUP 分支增加 `scan_ids_reload()` | 单线程，两个文件之间交换，无需延迟释放 |
+| `pcap_replay` | SIGHUP → 包循环内调用同一 API | 离线回放也能验证；顺带新增 `--pps` 限速（否则回放 3 ms 就跑完，没机会发信号） |
+
+失败安全：新文件不可用（语法、空集、读不到）时**保留当前规则集**并返回错误，
+`dpi_main` 打 `LOG_WARN`。规则数上限命中时同样按错误处理。
+
+### 23.4 测试
+
+| 测试 | 内容 |
+|------|------|
+| `test_ids_engine::test_reload` | 旧规则失效、新规则生效、损坏文件保留旧集 |
+| `test_ids_engine::test_reload_pool_follows_rules` | 重载后按新规则集重建槽位池 |
+| `integration_ids_reload` | 活进程 + SIGHUP：进程确实收到信号并装载了新文件（日志），新规则的语义由单元测试保证 |
+
+> 说明：集成脚本只断言"信号→重载"这条管道；重载后是否还有可匹配流量取决于
+> 抓包内容与节奏，所以告警里出现的 sid 以 `[INFO]` 报告而不做断言。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

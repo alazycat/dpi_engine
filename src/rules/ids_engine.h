@@ -142,6 +142,20 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
                        enum ids_app_proto app_proto, const uint8_t *payload,
                        size_t len);
 
+/**
+ * @brief Reload the rule file (SIGHUP)
+ *
+ * Builds a complete new generation (rules, provider pools, stream table) and
+ * swaps it in; a failure keeps the current one. Safe to call while workers are
+ * matching: the old generation is freed once every worker has acknowledged the
+ * new epoch, which happens at the top of its next ids_engine_inspect().
+ *
+ * Not safe to call concurrently with itself.
+ *
+ * @return DPI_SUCCESS, or a negative error code when the new file is unusable
+ */
+int ids_engine_reload(void);
+
 /** @brief Snapshot the counters */
 void ids_engine_get_stats(struct ids_engine_stats *out);
 

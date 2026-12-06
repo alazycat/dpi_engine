@@ -65,6 +65,16 @@ struct scan_ids_stats {
  */
 int scan_ids_init(const struct scan_ids_config *cfg);
 
+/**
+ * @brief Reload the rule file (SIGHUP)
+ *
+ * Single-threaded stage: the swap happens between two files. A file that
+ * yields no usable rule keeps the current set.
+ *
+ * @return DPI_SUCCESS or a negative error code
+ */
+int scan_ids_reload(void);
+
 /** @brief Release the rule set */
 void scan_ids_cleanup(void);
 

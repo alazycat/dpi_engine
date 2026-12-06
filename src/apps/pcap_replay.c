@@ -19,6 +19,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* SIGHUP asks for a rule reload; the replay loop is the quiesce point */
+static volatile sig_atomic_t g_reload_request;
+
+static void replay_signal_handler(int signum)
+{
+    if (signum == SIGHUP) {
+        g_reload_request = 1;
+    }
+}
+
 #include <time.h>
 #include <unistd.h>
 
@@ -92,6 +103,7 @@ static struct {
     char config_file[256];
     uint32_t loops;
     uint64_t limit;      /* 0 = every packet */
+    uint32_t pps;        /* 0 = as fast as possible */
     char log_level[16];
     bool file_detection;
     bool metadata;
@@ -101,6 +113,7 @@ static struct {
     .config_file = "config/dpi_engine.conf",
     .loops = 1,
     .limit = 0,
+    .pps = 0,
     .log_level = "warn",
     .file_detection = true,
     .metadata = true,
@@ -193,6 +206,7 @@ static int parse_args(int argc, char **argv)
         { "log-level", required_argument, NULL, 'L' },
         { "no-file-detection", no_argument, NULL, 'F' },
         { "no-metadata", no_argument, NULL, 'M' },
+        { "pps", required_argument, NULL, 'P' },
         { "quiet", no_argument, NULL, 'q' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -202,7 +216,7 @@ static int parse_args(int argc, char **argv)
     /* optind = 0 (not 1): parse_args() runs on a sliced argv, and glibc
      * needs a full reset to re-scan a different array */
     optind = 0;
-    while ((c = getopt_long(argc, argv, "p:c:l:n:qh", opts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "p:c:l:n:P:qh", opts, NULL)) != -1) {
         switch (c) {
         case 'p':
             dpi_strlcpy(g_opt.pcap_file, optarg, sizeof(g_opt.pcap_file));
@@ -218,6 +232,9 @@ static int parse_args(int argc, char **argv)
             break;
         case 'n':
             g_opt.limit = strtoull(optarg, NULL, 10);
+            break;
+        case 'P':
+            g_opt.pps = (uint32_t)strtoul(optarg, NULL, 10);
             break;
         case 'L':
             dpi_strlcpy(g_opt.log_level, optarg, sizeof(g_opt.log_level));
@@ -450,6 +467,8 @@ int main(int argc, char **argv)
             ids_cfg.rules_file != NULL && ids_cfg.rules_file[0] != '\0') {
             if (ids_engine_init(&ids_cfg) != DPI_SUCCESS) {
                 LOG_WARN("IDS rules disabled");
+            } else {
+                signal(SIGHUP, replay_signal_handler);
             }
         }
     }
@@ -545,6 +564,38 @@ int main(int argc, char **argv)
         while (!stop) {
             struct rte_mbuf *mbuf;
 
+            /* SIGHUP during a replay: same reload path as the live engine */
+            if (g_reload_request) {
+                g_reload_request = 0;
+                if (ids_engine_enabled()) {
+                    if (ids_engine_reload() == DPI_SUCCESS) {
+                        LOG_INFO("IDS rules reloaded");
+                    } else {
+                        LOG_WARN("IDS reload failed, keeping previous rules");
+                    }
+                }
+            }
+            /* Optional pacing: replay at a realistic rate instead of as fast
+             * as the CPU allows (also gives tests a window to signal us). */
+            if (g_opt.pps > 0) {
+                static uint64_t start_us;
+                static uint64_t sent;
+                struct timespec ts;
+                uint64_t now_us;
+                uint64_t due_us;
+
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                now_us = (uint64_t)ts.tv_sec * 1000000ull +
+                         (uint64_t)ts.tv_nsec / 1000ull;
+                if (start_us == 0) {
+                    start_us = now_us;
+                }
+                due_us = start_us + sent * 1000000ull / g_opt.pps;
+                if (due_us > now_us) {
+                    usleep((useconds_t)(due_us - now_us));
+                }
+                sent++;
+            }
             ret = pcap_reader_next(reader, &pkt);
             if (ret == -DPI_ENOENT) {
                 break; /* EOF */

@@ -33,6 +33,8 @@
 
 static struct ids_ruleset *s_rules;
 static struct ids_vars *s_vars;
+/* Kept so a reload can rebuild the rule set from the same file */
+static char s_rules_path[512];
 static struct scan_ids_stats s_stats;
 static uint32_t s_max_bytes;
 static uint32_t s_max_hits;
@@ -71,6 +73,7 @@ int scan_ids_init(const struct scan_ids_config *cfg)
     }
 
     memset(&load_stats, 0, sizeof(load_stats));
+    snprintf(s_rules_path, sizeof(s_rules_path), "%s", cfg->rules_file);
     s_rules = ids_ruleset_load_vars(cfg->rules_file, s_vars, &load_stats);
     if (s_rules == NULL || ids_ruleset_count(s_rules) == 0) {
         LOG_ERROR("Scan IDS: nothing usable in %s (%u skipped)",
@@ -94,12 +97,39 @@ int scan_ids_init(const struct scan_ids_config *cfg)
     return DPI_SUCCESS;
 }
 
+int scan_ids_reload(void)
+{
+    struct ids_load_stats load_stats;
+    struct ids_ruleset *fresh;
+
+    if (s_rules == NULL || s_rules_path[0] == '\0') {
+        return -DPI_EINVAL;         /* stage not enabled */
+    }
+    memset(&load_stats, 0, sizeof(load_stats));
+    fresh = ids_ruleset_load_vars(s_rules_path, s_vars, &load_stats);
+    if (fresh == NULL || ids_ruleset_count(fresh) == 0) {
+        /* Keep the working rule set: a broken file must not disable the
+         * stage silently. */
+        ids_ruleset_free(fresh);
+        LOG_ERROR("Scan IDS: reload failed, keeping the current rule set");
+        return -DPI_EINVAL;
+    }
+    ids_ruleset_free(s_rules);
+    s_rules = fresh;
+    s_stats.rules_loaded = load_stats.rules_loaded;
+    s_stats.rules_skipped = load_stats.rules_skipped;
+    LOG_INFO("Scan IDS: reloaded %u rule(s) (%u skipped)",
+             load_stats.rules_loaded, load_stats.rules_skipped);
+    return DPI_SUCCESS;
+}
+
 void scan_ids_cleanup(void)
 {
     ids_ruleset_free(s_rules);
     s_rules = NULL;
     ids_vars_free(s_vars);
     s_vars = NULL;
+    s_rules_path[0] = '\0';
     memset(&s_stats, 0, sizeof(s_stats));
     s_max_bytes = 0;
     s_max_hits = 0;

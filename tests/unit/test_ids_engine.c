@@ -669,6 +669,92 @@ static void test_rule_capacity(void **state)
     ids_engine_cleanup();
 }
 
+/* Hot reload: the new rules take effect, the old ones stop firing, and a
+ * broken file leaves the working rule set in place. */
+static void test_reload(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+    struct ids_engine_stats stats;
+    char path[320];
+
+    (void)state;
+
+    snprintf(path, sizeof(path), "%s/reload.rules", s_dir);
+    cfg.rules_file = path;
+
+    write_rules("reload.rules", "alert tcp any any -> any any (msg:\"one\"; "
+                                "content:\"AAA\"; sid:6000;)\n");
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+    assert_int_equal(ids_engine_inspect(0, 900, NULL, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 40000, 80, 6, true,
+                                        "HTTP", IDS_APP_UNKNOWN,
+                                        (const uint8_t *)"AAA", 3), 1);
+
+    /* A new rule set: sid 6001 replaces sid 6000 */
+    write_rules("reload.rules", "alert tcp any any -> any any (msg:\"two\"; "
+                                "content:\"BBB\"; sid:6001;)\n");
+    assert_int_equal(ids_engine_reload(), DPI_SUCCESS);
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.rules_loaded, 1);
+
+    assert_int_equal(ids_engine_inspect(0, 901, NULL, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 40000, 80, 6, true,
+                                        "HTTP", IDS_APP_UNKNOWN,
+                                        (const uint8_t *)"AAA", 3), 0);
+    assert_int_equal(ids_engine_inspect(0, 902, NULL, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 40000, 80, 6, true,
+                                        "HTTP", IDS_APP_UNKNOWN,
+                                        (const uint8_t *)"BBB", 3), 1);
+
+    /* A file with junk keeps the working generation */
+    {
+        FILE *fp = fopen(path, "w");
+
+        assert_non_null(fp);
+        fprintf(fp, "this is not a rule\n");
+        fclose(fp);
+    }
+    assert_int_not_equal(ids_engine_reload(), DPI_SUCCESS);
+    assert_int_equal(ids_engine_inspect(0, 903, NULL, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 40000, 80, 6, true,
+                                        "HTTP", IDS_APP_UNKNOWN,
+                                        (const uint8_t *)"BBB", 3), 1);
+
+    ids_engine_cleanup();
+}
+
+/* A reload that starts needing app-layer buffers must allocate their pool:
+ * otherwise the new rules would load and silently never match. */
+static void test_reload_pool_follows_rules(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+    struct ids_engine_stats stats;
+    char path[320];
+
+    (void)state;
+
+    snprintf(path, sizeof(path), "%s/pool.rules", s_dir);
+    cfg.rules_file = path;
+    cfg.stream_enabled = true;
+    cfg.stream_slots = 8;
+    cfg.stream_window_kb = 4;
+
+    write_rules("pool.rules", "alert tcp any any -> any any (msg:\"raw\"; "
+                              "content:\"AAA\"; sid:6100;)\n");
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.app_pool_bytes, 0);
+
+    write_rules("pool.rules", "alert tls any any -> any any (msg:\"sni\"; "
+                              "tls.sni; content:\"x\"; sid:6101;)\n");
+    assert_int_equal(ids_engine_reload(), DPI_SUCCESS);
+    ids_engine_get_stats(&stats);
+    assert_int_equal(stats.rules_loaded, 1);
+    assert_true(stats.app_pool_bytes > 0);
+
+    ids_engine_cleanup();
+}
+
 static void test_tls_sni_across_segments(void **state)
 {
     struct ids_engine_config cfg = base_config();
@@ -731,6 +817,9 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_threshold_limits_alerts, setup,
                                         teardown),
         cmocka_unit_test_setup_teardown(test_rule_capacity, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_reload, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_reload_pool_follows_rules, setup,
+                                        teardown),
         cmocka_unit_test_setup_teardown(test_slot_reuse_drops_provider_state,
                                         setup, teardown),
         cmocka_unit_test_setup_teardown(test_need_driven_allocation, setup,

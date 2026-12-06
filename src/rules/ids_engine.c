@@ -55,9 +55,25 @@ struct ids_dedup_slot {
     bool used;
 };
 
-static struct ids_ruleset *g_rules;
+/**
+ * One immutable "generation" of runtime state: the rule set and everything
+ * sized from it (provider pools, the stream table).
+ *
+ * A reload builds a complete new generation and swaps this single pointer, so
+ * a worker can never observe new rules with old pools. The old generation is
+ * freed only after every worker has acknowledged the new epoch - the match
+ * path itself stays free of atomics.
+ */
+struct ids_engine_gen {
+    struct ids_ruleset *rules;
+    struct ids_stream_table *stream;
+    struct ids_app_pool *pools;
+    uint32_t pool_count;
+    uint64_t epoch;
+};
+
+static struct ids_engine_gen *g_gen;
 static struct ids_vars *g_vars;
-static struct ids_stream_table *g_stream;
 /**
  * Slot state for stateless-by-design providers, one block per provider:
  * slots x 2 directions x provider->slot_size. Only providers whose buffers
@@ -70,14 +86,23 @@ struct ids_app_pool {
     size_t slot_size;
     uint32_t slots;
 };
-static struct ids_app_pool *g_pools;
-static uint32_t g_pool_count;
+
 /* PCRE2 match data cannot be shared between threads: one per worker */
 static void **g_pcre_scratch;
 static struct output_sink *g_sink;
 static struct ids_engine_stats g_stats;
 static uint32_t g_workers;
 static struct ids_dedup_slot *g_dedup;      /**< workers x slots */
+
+/* What a reload needs to rebuild an identical-but-new generation */
+static char g_rules_path[512];
+static struct ids_stream_config g_stream_cfg;
+static bool g_stream_enabled;
+static uint64_t g_epoch_next = 1;
+/** Per-worker epoch they are currently running; 0 = never synced */
+static uint64_t *g_worker_epoch;
+/** Retired generation waiting for the workers to move on */
+static struct ids_engine_gen *g_retired;
 
 /**
  * threshold/detection_filter counters.
@@ -191,12 +216,14 @@ static void alert_json(char *buf, size_t size, uint64_t flow_id,
  */
 static void slot_reused(void *user, uint32_t slot)
 {
+    const struct ids_engine_gen *gen = user;
     uint32_t i;
 
-    (void)user;
-
-    for (i = 0; i < g_pool_count; i++) {
-        struct ids_app_pool *pool = &g_pools[i];
+    if (gen == NULL) {
+        return;
+    }
+    for (i = 0; i < gen->pool_count; i++) {
+        struct ids_app_pool *pool = &gen->pools[i];
         uint32_t d;
 
         if (pool->prov->reset == NULL) {
@@ -235,9 +262,144 @@ static bool engine_open_sink(const struct ids_engine_config *cfg)
     return g_sink != NULL;
 }
 
+/**
+ * Build one generation: load the rules, then size the stream table and the
+ * provider pools from them. Everything it allocates is owned by the returned
+ * generation, so a reload can construct a whole new one before swapping.
+ *
+ * @param out_stats load counters (may be NULL)
+ * @return the generation, or NULL on failure
+ */
+static struct ids_engine_gen *build_generation(struct ids_load_stats *out_stats)
+{
+    struct ids_load_stats load_stats;
+    struct ids_engine_gen *gen;
+
+    memset(&load_stats, 0, sizeof(load_stats));
+    gen = calloc(1, sizeof(*gen));
+    if (gen == NULL) {
+        return NULL;
+    }
+    gen->rules = ids_ruleset_load_vars(g_rules_path, g_vars, &load_stats);
+    if (out_stats != NULL) {
+        *out_stats = load_stats;
+    }
+    if (gen->rules == NULL || ids_ruleset_count(gen->rules) == 0) {
+        LOG_ERROR("IDS rules: nothing usable in %s (%u skipped)", g_rules_path,
+                  load_stats.rules_skipped);
+        ids_ruleset_free(gen->rules);
+        free(gen);
+        return NULL;
+    }
+
+    if (g_stream_enabled) {
+        struct ids_stream_config stream_cfg = g_stream_cfg;
+        uint32_t anchor_len;
+
+        /* Only the longest anchor has to be re-offered: anything shorter
+         * than that cannot span the boundary. */
+        anchor_len = ids_ruleset_max_anchor_len(gen->rules);
+        stream_cfg.overlap = (anchor_len > 32) ? anchor_len : 32;
+        gen->stream = ids_stream_create(&stream_cfg);
+        if (gen->stream == NULL) {
+            LOG_WARN("IDS rules: cannot create the stream table, matching "
+                     "packet-by-packet only");
+        }
+    }
+
+    if (gen->stream != NULL) {
+        uint32_t used = ids_ruleset_used_buffers(gen->rules);
+        uint32_t n = ids_app_provider_count();
+        uint32_t i;
+        uint64_t pool_bytes = 0;
+
+        gen->pools = calloc(n > 0 ? n : 1, sizeof(*gen->pools));
+        for (i = 0; gen->pools != NULL && i < n; i++) {
+            const struct ids_app_provider *prov = ids_app_provider_at(i);
+            struct ids_app_pool *pool;
+            size_t slot_size;
+
+            if (prov == NULL || prov->slot_size == 0 ||
+                (prov->owns_mask & used) == 0) {
+                continue;           /* not needed by this ruleset */
+            }
+            slot_size = (prov->slot_size_for != NULL)
+                            ? prov->slot_size_for(prov->owns_mask & used)
+                            : prov->slot_size;
+            if (slot_size == 0) {
+                continue;
+            }
+            pool = &gen->pools[gen->pool_count];
+            pool->slot_size = slot_size;
+            pool->slots = ids_stream_slot_count(gen->stream);
+            pool->mem = calloc((size_t)pool->slots * 2, slot_size);
+            if (pool->mem == NULL) {
+                LOG_WARN("IDS rules: no memory for %s slot state, its buffers "
+                         "are disabled", prov->name);
+                memset(pool, 0, sizeof(*pool));
+                continue;
+            }
+            pool->prov = prov;
+            gen->pool_count++;
+            if (prov->slot_init != NULL) {
+                uint32_t d;
+
+                for (d = 0; d < pool->slots * 2u; d++) {
+                    prov->slot_init((uint8_t *)pool->mem + (size_t)d * slot_size,
+                                    slot_size);
+                }
+            }
+            pool_bytes += (uint64_t)pool->slots * 2u * (uint64_t)slot_size;
+            LOG_INFO("IDS rules: %s slot state %u slots x 2 x %zu B",
+                     prov->name, pool->slots, slot_size);
+        }
+        if (n > 0) {
+            LOG_INFO("IDS rules: app-layer slot state %.1f MiB (%u provider(s) "
+                     "in use)", (double)pool_bytes / (1024.0 * 1024.0),
+                     gen->pool_count);
+        }
+        /* A recycled slot must not hand its parser state to the next flow */
+        ids_stream_set_slot_listener(gen->stream, slot_reused, gen);
+        LOG_INFO("IDS rules: stream reassembly on (%u slots x %u KiB per "
+                 "direction ~= %u MiB)", ids_stream_slot_count(gen->stream),
+                 (g_stream_cfg.window > 0 ? g_stream_cfg.window
+                                          : IDS_STREAM_WINDOW_DEFAULT) / 1024,
+                 (unsigned)((ids_stream_slot_count(gen->stream) * 2ULL *
+                             (uint64_t)(g_stream_cfg.window > 0
+                                            ? g_stream_cfg.window
+                                            : IDS_STREAM_WINDOW_DEFAULT)) /
+                            (1024ULL * 1024ULL)));
+    }
+    return gen;
+}
+
+/** Release one generation (its rules, stream table and provider pools) */
+static void free_generation(struct ids_engine_gen *gen)
+{
+    uint32_t i;
+
+    if (gen == NULL) {
+        return;
+    }
+    ids_ruleset_free(gen->rules);
+    ids_stream_destroy(gen->stream);
+    if (gen->pools != NULL) {
+        for (i = 0; i < gen->pool_count; i++) {
+            free(gen->pools[i].mem);
+        }
+        free(gen->pools);
+    }
+    free(gen);
+}
+
+/* ============================================================================
+ * Lifecycle
+ * ============================================================================ */
+
 int ids_engine_init(const struct ids_engine_config *cfg)
 {
     struct ids_load_stats load_stats;
+    struct ids_engine_gen *gen;
 
     ids_engine_cleanup();
 
@@ -264,109 +426,25 @@ int ids_engine_init(const struct ids_engine_config *cfg)
         }
     }
 
+    /* Remember what a reload has to reproduce */
+    snprintf(g_rules_path, sizeof(g_rules_path), "%s", cfg->rules_file);
+    g_stream_enabled = cfg->stream_enabled;
+    memset(&g_stream_cfg, 0, sizeof(g_stream_cfg));
+    g_stream_cfg.slots = cfg->stream_slots;
+    g_stream_cfg.window = (cfg->stream_window_kb > 0)
+                              ? cfg->stream_window_kb * 1024
+                              : 0;
+
     memset(&load_stats, 0, sizeof(load_stats));
-    g_rules = ids_ruleset_load_vars(cfg->rules_file, g_vars, &load_stats);
-    if (g_rules == NULL || ids_ruleset_count(g_rules) == 0) {
-        LOG_ERROR("IDS rules: nothing usable in %s (%u skipped)",
-                  cfg->rules_file, load_stats.rules_skipped);
-        ids_ruleset_free(g_rules);
-        g_rules = NULL;
+    gen = build_generation(&load_stats);
+    if (gen == NULL) {
         return -DPI_EINVAL;
     }
-
-    if (cfg->stream_enabled) {
-        struct ids_stream_config stream_cfg;
-        uint32_t anchor_len;
-
-        memset(&stream_cfg, 0, sizeof(stream_cfg));
-        stream_cfg.slots = cfg->stream_slots;
-        stream_cfg.window = (cfg->stream_window_kb > 0)
-                                ? cfg->stream_window_kb * 1024
-                                : 0;
-        /* Only the longest anchor has to be re-offered: anything shorter
-         * than that cannot span the boundary. */
-        anchor_len = ids_ruleset_max_anchor_len(g_rules);
-        stream_cfg.overlap = (anchor_len > 32) ? anchor_len : 32;
-        g_stream = ids_stream_create(&stream_cfg);
-        if (g_stream == NULL) {
-            LOG_WARN("IDS rules: cannot create the stream table, matching "
-                     "packet-by-packet only");
-        } else {
-            /* Provider slot state, allocated only for what the ruleset
-             * can actually match on. */
-            {
-                uint32_t used = ids_ruleset_used_buffers(g_rules);
-                uint32_t n = ids_app_provider_count();
-                uint32_t i;
-
-                g_pools = calloc(n > 0 ? n : 1, sizeof(*g_pools));
-                for (i = 0; g_pools != NULL && i < n; i++) {
-                    const struct ids_app_provider *prov =
-                        ids_app_provider_at(i);
-                    struct ids_app_pool *pool;
-
-                    size_t slot_size;
-
-                    if (prov == NULL || prov->slot_size == 0 ||
-                        (prov->owns_mask & used) == 0) {
-                        continue;   /* not needed by this ruleset */
-                    }
-                    slot_size = (prov->slot_size_for != NULL)
-                                    ? prov->slot_size_for(prov->owns_mask & used)
-                                    : prov->slot_size;
-                    if (slot_size == 0) {
-                        continue;
-                    }
-                    pool = &g_pools[g_pool_count];
-                    pool->slot_size = slot_size;
-                    pool->slots = ids_stream_slot_count(g_stream);
-                    pool->mem = calloc((size_t)pool->slots * 2, slot_size);
-                    if (pool->mem == NULL) {
-                        LOG_WARN("IDS rules: no memory for %s slot state, "
-                                 "its buffers are disabled", prov->name);
-                        memset(pool, 0, sizeof(*pool));
-                        continue;
-                    }
-                    pool->prov = prov;
-                    g_pool_count++;
-                    if (prov->slot_init != NULL) {
-                        uint32_t d;
-
-                        for (d = 0; d < pool->slots * 2u; d++) {
-                            prov->slot_init((uint8_t *)pool->mem +
-                                                (size_t)d * slot_size,
-                                            slot_size);
-                        }
-                    }
-                    g_stats.app_pool_bytes +=
-                        (uint64_t)pool->slots * 2u * (uint64_t)slot_size;
-                    LOG_INFO("IDS rules: %s slot state %u slots x 2 x %zu B",
-                             prov->name, pool->slots, slot_size);
-                }
-                if (ids_app_provider_count() > 0) {
-                    LOG_INFO("IDS rules: app-layer slot state %.1f MiB "
-                             "(%u provider(s) in use)",
-                             (double)g_stats.app_pool_bytes / (1024.0 * 1024.0),
-                             g_pool_count);
-                }
-                /* A recycled slot must not hand its parser state to the
-                 * next flow: drop every provider's state for that index. */
-                ids_stream_set_slot_listener(g_stream, slot_reused, NULL);
-            }
-            LOG_INFO("IDS rules: stream reassembly on (%u slots x %u KiB "
-                     "per direction ~= %u MiB)",
-                     ids_stream_slot_count(g_stream),
-                     (stream_cfg.window > 0 ? stream_cfg.window
-                                            : IDS_STREAM_WINDOW_DEFAULT) / 1024,
-                     (unsigned)((ids_stream_slot_count(g_stream) * 2ULL *
-                                 (uint64_t)(stream_cfg.window > 0
-                                                ? stream_cfg.window
-                                                : IDS_STREAM_WINDOW_DEFAULT)) /
-                                (1024ULL * 1024ULL)));
-        }
-    }
+    gen->epoch = g_epoch_next++;
+    g_gen = gen;
 
     g_workers = cfg->num_workers;
+    g_worker_epoch = calloc(g_workers, sizeof(*g_worker_epoch));
     if (ids_pcre_available()) {
         uint32_t i;
 
@@ -394,6 +472,7 @@ int ids_engine_init(const struct ids_engine_config *cfg)
 
     g_stats.rules_loaded = load_stats.rules_loaded;
     g_stats.rules_capped = load_stats.capped;
+    g_stats.app_pool_bytes = 0;
     if (load_stats.capped) {
         /* A partial rule set is a detection gap, not a detail: say so loudly
          * instead of reporting a healthy count of the rules that did fit. */
@@ -416,22 +495,17 @@ int ids_engine_init(const struct ids_engine_config *cfg)
 
 void ids_engine_cleanup(void)
 {
-    ids_ruleset_free(g_rules);
-    g_rules = NULL;
+    free_generation(g_gen);
+    g_gen = NULL;
+    free_generation(g_retired);
+    g_retired = NULL;
     ids_vars_free(g_vars);
     g_vars = NULL;
-    ids_stream_destroy(g_stream);
-    g_stream = NULL;
-    if (g_pools != NULL) {
-        uint32_t i;
-
-        for (i = 0; i < g_pool_count; i++) {
-            free(g_pools[i].mem);
-        }
-        free(g_pools);
-        g_pools = NULL;
-        g_pool_count = 0;
-    }
+    free(g_worker_epoch);
+    g_worker_epoch = NULL;
+    g_rules_path[0] = '\0';
+    g_stream_enabled = false;
+    memset(&g_stream_cfg, 0, sizeof(g_stream_cfg));
     output_sink_destroy(g_sink);
     g_sink = NULL;
     if (g_pcre_scratch != NULL) {
@@ -452,9 +526,84 @@ void ids_engine_cleanup(void)
     memset(&g_stats, 0, sizeof(g_stats));
 }
 
+/**
+ * Free the retired generation once every worker has moved to the current one.
+ *
+ * A worker acknowledges an epoch at the top of ids_engine_inspect(), i.e. after
+ * its previous call returned - so when the last worker acknowledges, nobody can
+ * still be inside a match against the old rule set. That is what makes an
+ * atomic swap plus a deferred free enough, with no locks or atomics on the
+ * per-packet path.
+ */
+static void reap_retired(void)
+{
+    uint32_t i;
+
+    if (g_retired == NULL || g_gen == NULL || g_worker_epoch == NULL) {
+        return;
+    }
+    for (i = 0; i < g_workers; i++) {
+        if (g_worker_epoch[i] != g_gen->epoch) {
+            return;                 /* someone is still on the old set */
+        }
+    }
+    free_generation(g_retired);
+    g_retired = NULL;
+}
+
+int ids_engine_reload(void)
+{
+    struct ids_load_stats load_stats;
+    struct ids_engine_gen *gen;
+
+    if (g_gen == NULL || g_rules_path[0] == '\0') {
+        return -DPI_EINVAL;         /* engine disabled: nothing to reload */
+    }
+
+    /* Build the new generation while the workers keep matching the old one:
+     * this is the slow part (file I/O, automata) and it touches no shared
+     * state. */
+    memset(&load_stats, 0, sizeof(load_stats));
+    gen = build_generation(&load_stats);
+    if (gen == NULL) {
+        LOG_ERROR("IDS rules: reload failed, keeping the current rule set");
+        return -DPI_EINVAL;
+    }
+    gen->epoch = g_epoch_next++;
+
+    /* Single pointer store: workers see either the old or the new generation,
+     * never a mix of new rules with old pools. */
+    if (g_retired != NULL) {
+        /* A previous reload is still being drained; try once more now that
+         * some time has passed, and keep the newer one as the retiree. */
+        reap_retired();
+        if (g_retired != NULL) {
+            LOG_WARN("IDS rules: previous rule set still in use, dropping the "
+                     "older one now");
+            free_generation(g_retired);
+            g_retired = NULL;
+        }
+    }
+    g_retired = g_gen;
+    g_gen = gen;
+
+    g_stats.rules_loaded = load_stats.rules_loaded;
+    g_stats.rules_skipped = load_stats.rules_skipped;
+    g_stats.options_ignored = load_stats.options_ignored;
+    g_stats.rules_capped = load_stats.capped;
+    if (load_stats.capped) {
+        LOG_ERROR("IDS rules: rule limit reached (%u loaded) - the rest of "
+                  "the file was dropped", load_stats.rules_loaded);
+    }
+    LOG_INFO("IDS rules: reloaded %u rule(s) (%u skipped), %u variable(s)",
+             load_stats.rules_loaded, load_stats.rules_skipped,
+             g_vars != NULL ? g_vars->count : 0);
+    return DPI_SUCCESS;
+}
+
 bool ids_engine_enabled(void)
 {
-    return g_rules != NULL;
+    return g_gen != NULL && g_gen->rules != NULL;
 }
 
 /* Everything a match needs, captured once per payload */
@@ -591,7 +740,7 @@ static int run_match_buffers(const struct match_job *job, const uint8_t *payload
         pkt.regex_scratch = g_pcre_scratch[job->worker];
     }
 
-    matched = ids_ruleset_match(g_rules, &pkt, hits, IDS_MAX_ALERTS);
+    matched = ids_ruleset_match(g_gen->rules, &pkt, hits, IDS_MAX_ALERTS);
     if (matched <= 0) {
         return 0;
     }
@@ -657,6 +806,7 @@ static int stream_emit(void *user, bool from_client, const uint8_t *buf,
 {
     struct match_job *job = user;
     struct match_job oriented = *job;
+    const struct ids_engine_gen *gen = g_gen;
     uint32_t i;
     int alerts;
 
@@ -671,8 +821,8 @@ static int stream_emit(void *user, bool from_client, const uint8_t *buf,
     }
 
     /* Stateful providers: this flow's slot, this direction */
-    for (i = 0; i < g_pool_count; i++) {
-        struct ids_app_pool *pool = &g_pools[i];
+    for (i = 0; i < gen->pool_count; i++) {
+        struct ids_app_pool *pool = &gen->pools[i];
         void *slot;
 
         if (pool->prov->proto != job->app_proto || pool->prov->feed == NULL ||
@@ -709,8 +859,9 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
                        size_t len)
 {
     struct match_job job;
+    const struct ids_engine_gen *gen = g_gen;
 
-    if (g_rules == NULL || payload == NULL || len == 0) {
+    if (gen == NULL || gen->rules == NULL || payload == NULL || len == 0) {
         return 0;
     }
     if (worker >= g_workers) {
@@ -733,15 +884,25 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
     job.app_proto = app_proto;
     job.stream_slot = UINT32_MAX;
 
+    /* Acknowledge the current generation. Doing it here rather than in a
+     * worker loop means every caller (workers, replay, tests) is covered, and
+     * the retired rule set is only freed once nobody can be inside a match
+     * against it. */
+    if (g_worker_epoch != NULL && worker < g_workers &&
+        g_worker_epoch[worker] != gen->epoch) {
+        g_worker_epoch[worker] = gen->epoch;
+        reap_retired();
+    }
+
     g_stats.payloads_inspected++;
 
-    if (g_stream != NULL && ip_proto == 6 && has_seq && key != NULL) {
+    if (gen->stream != NULL && ip_proto == 6 && has_seq && key != NULL) {
         job.sizes_known = true;
         /* TCP: match across segment boundaries via the reassembly table.
          * The feed return is the number of stream bytes, the alert count
          * is collected in the job by the callback. */
-        (void)ids_stream_feed(g_stream, key, to_server, tcp_seq, payload, len,
-                              stream_emit, &job, &job.stream_slot,
+        (void)ids_stream_feed(gen->stream, key, to_server, tcp_seq, payload,
+                              len, stream_emit, &job, &job.stream_slot,
                               &job.sizes);
         return job.alerts;
     }
@@ -767,12 +928,20 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
 void ids_engine_get_stats(struct ids_engine_stats *out)
 {
     struct ids_stream_stats st;
+    uint32_t i;
 
     if (out == NULL) {
         return;
     }
     *out = g_stats;
-    ids_stream_get_stats(g_stream, &st);
+    if (g_gen != NULL) {
+        out->app_pool_bytes = 0;
+        for (i = 0; i < g_gen->pool_count; i++) {
+            out->app_pool_bytes += (uint64_t)g_gen->pools[i].slots * 2u *
+                                   (uint64_t)g_gen->pools[i].slot_size;
+        }
+    }
+    ids_stream_get_stats(g_gen != NULL ? g_gen->stream : NULL, &st);
     out->stream_emits = st.emitted;
     out->stream_gaps = st.gap_skips;
     out->stream_retransmits = st.retransmits;

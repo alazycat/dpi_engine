@@ -1300,6 +1300,16 @@ int main(int argc, char **argv)
             } else {
                 LOG_WARN("YARA reload failed, keeping previous rules");
             }
+            /* IDS rules are reloaded the same way; the stage swaps the rule
+             * set between two files, so no in-flight scan is affected. */
+            if (scan_ids_available()) {
+                if (scan_ids_reload() == DPI_SUCCESS) {
+                    LOG_INFO("IDS rules reloaded (%u rules)",
+                             scan_ids_rule_count());
+                } else {
+                    LOG_WARN("IDS reload failed, keeping previous rules");
+                }
+            }
         }
 
         if (g_stats_request) {
