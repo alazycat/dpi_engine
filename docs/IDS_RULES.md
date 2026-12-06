@@ -1202,6 +1202,59 @@ DNS 那一行是关键：`ids_engine_inspect()` 对数据报走的是"provider �
 `test_ids_engine::test_alert_enrichment_dns_tls`：一条 **raw** 规则匹配 DNS 数据报，
 断言告警带 `"dns":{"query":"evil"}` 且**不含** `http` / `tls` 块。
 
+## 27. IPS 第 1 步：判决通道（不做内联转发）
+
+IPS 立项。第一版**只做判决**，不接线、不改转发：先把"引擎对每个载荷决定什么"讲清楚，
+再谈"拿这个决定怎么办"。理由在 §27.3。
+
+### 27.1 规则动作不再被折叠
+
+`alert` / `pass` / `drop` / `reject` 四个动作原先都被当成 alert 处理。现在：
+
+| 动作 | 含义 | 备注 |
+|------|------|------|
+| `alert` | 报告，转发 | 探测模式 |
+| `pass` | 转发并停止关心该流 | 白名单 |
+| `drop` | 阻断 | |
+| `reject` | 阻断 | 需要发 RST，被动引擎做不到 → **保守当作 drop** |
+
+### 27.2 判决的取值与优先级
+
+```c
+enum ids_verdict { IDS_VERDICT_NONE = 0, IDS_VERDICT_PASS, IDS_VERDICT_DROP };
+```
+
+- 没有任何规则命中 → `NONE`（**fail-open**：转发）
+- 只有 alert 命中 → `NONE`（探测模式不改行为）
+- 有 `pass` 命中 → `PASS`；同时有 `drop` → `DROP`（按枚举大小取最大）
+- 引擎未启用（无规则文件）→ 永远 `NONE`
+
+关键实现细节：判决在**告警策略之前**累加——`dedup` 与 `threshold` 可以抑制一条告警，
+但**不能吞掉一个 drop**。`ids_engine_inspect_v()` 多一个 `enum ids_verdict *` 出参，
+旧的 `ids_engine_inspect()` 转调它并传 NULL，所以现有调用点（`dpi_flow.c`）行为不变。
+
+### 27.3 为什么这一轮不接转发
+
+内联转发需要：**端口对配置**（ingress → egress）、`rte_eth_tx_burst` 的批量与背压、
+TX 失败时的红线策略、以及"drop 后流状态如何处理"。这些在没有两块网卡的测试环境里
+无法验证，而 IPS 出错是**断网**——比漏报严重。
+
+所以顺序是：判决 + 单元测试（这一轮）→ 端口对与转发（下一轮，需真实双口或 veth）→
+drop/reject 生效与回滚开关。
+
+### 27.4 测试
+
+| 用例 | 断言 |
+|------|------|
+| 无命中 | `NONE` |
+| 仅 alert 命中 | `NONE`（仍转发） |
+| `pass` 命中 | `PASS` |
+| `drop` 命中 | `DROP` |
+| alert + drop 同时命中 | `DROP` |
+| `reject` 命中 | `DROP` |
+| 引擎未启用 | `NONE` |
+| 旧入口 `ids_engine_inspect()` | 仍然只报告警，行为不变 |
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

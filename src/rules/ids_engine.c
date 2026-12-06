@@ -774,6 +774,8 @@ struct match_job {
      * that include the bytes it is matching. */
     bool sizes_known;
     struct ids_stream_view sizes;
+    /* Strongest action any matching rule asked for (enum ids_verdict) */
+    uint8_t verdict;
     int alerts;             /**< Alerts emitted for this payload */
 };
 
@@ -914,7 +916,7 @@ static bool threshold_allows(const struct ids_threshold *thr,
     }
 }
 
-static int run_match_buffers(const struct match_job *job, const uint8_t *payload,
+static int run_match_buffers(struct match_job *job, const uint8_t *payload,
                              size_t len, size_t stream_offset,
                              const struct ids_buffer_set *buffers)
 {
@@ -994,6 +996,20 @@ static int run_match_buffers(const struct match_job *job, const uint8_t *payload
     for (i = 0; i < matched; i++) {
         char line[512];
 
+        /* The verdict is the strongest action, whatever the alert policy
+         * does with the report itself: a drop rule must not be silenced by
+         * dedup or threshold. */
+        {
+            uint8_t want = (hits[i].action == IDS_ACTION_DROP)
+                               ? IDS_VERDICT_DROP
+                               : ((hits[i].action == IDS_ACTION_PASS)
+                                      ? IDS_VERDICT_PASS
+                                      : IDS_VERDICT_NONE);
+
+            if (want > job->verdict) {
+                job->verdict = want;
+            }
+        }
         if (!dedup_first(job->worker, job->flow_id, hits[i].sid)) {
             g_stats.alerts_suppressed++;
             continue;
@@ -1053,7 +1069,7 @@ static int emit_match(void *user, const struct ids_buffer_set *set)
 }
 
 /** Match the raw bytes of one slice; returns alerts */
-static int run_match(const struct match_job *job, const uint8_t *payload,
+static int run_match(struct match_job *job, const uint8_t *payload,
                      size_t len, size_t stream_offset)
 {
     return run_match_buffers(job, payload, len, stream_offset, NULL);
@@ -1115,6 +1131,9 @@ static int stream_emit(void *user, bool from_client, const uint8_t *buf,
     oriented.stream_slot = job->stream_slot;
     alerts = run_match(&oriented, buf, len, stream_offset);
     job->alerts += oriented.alerts + alerts;
+    if (oriented.verdict > job->verdict) {
+        job->verdict = oriented.verdict;
+    }
     return alerts;
 }
 
@@ -1126,9 +1145,27 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
                        enum ids_app_proto app_proto, const uint8_t *payload,
                        size_t len)
 {
+    return ids_engine_inspect_v(worker, flow_id, key, tcp_seq, has_seq, src_ip,
+                                dst_ip, src_port, dst_port, ip_proto,
+                                to_server, app_name, app_proto, payload, len,
+                                NULL);
+}
+
+int ids_engine_inspect_v(uint32_t worker, uint64_t flow_id,
+                         const struct flow_key *key, uint32_t tcp_seq,
+                         bool has_seq, uint32_t src_ip, uint32_t dst_ip,
+                         uint16_t src_port, uint16_t dst_port,
+                         uint8_t ip_proto, bool to_server,
+                         const char *app_name, enum ids_app_proto app_proto,
+                         const uint8_t *payload, size_t len,
+                         enum ids_verdict *verdict)
+{
     struct match_job job;
     const struct ids_engine_gen *gen = g_gen;
 
+    if (verdict != NULL) {
+        *verdict = IDS_VERDICT_NONE;    /* fail-open by default */
+    }
     if (gen == NULL || gen->rules == NULL || payload == NULL || len == 0) {
         return 0;
     }
@@ -1172,6 +1209,9 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
         (void)ids_stream_feed(gen->stream, key, to_server, tcp_seq, payload,
                               len, stream_emit, &job, &job.stream_slot,
                               &job.sizes);
+        if (verdict != NULL) {
+            *verdict = (enum ids_verdict)job.verdict;
+        }
         return job.alerts;
     }
 
@@ -1189,6 +1229,9 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
 
     /* Exactly one raw pass over the bytes, whatever produced buffers above */
     job.alerts += run_match(&job, payload, len, 0);
+    if (verdict != NULL) {
+        *verdict = (enum ids_verdict)job.verdict;
+    }
     return job.alerts;
 }
 

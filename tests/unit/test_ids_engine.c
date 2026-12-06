@@ -997,6 +997,113 @@ static void test_alert_enrichment_dns_tls(void **state)
     free(alerts);
 }
 
+/* Verdicts: the rule's action decides, drop wins over pass and alert, and a
+ * flow with no matching rule is forwarded (fail-open). */
+static void test_verdict(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+    struct flow_key key;
+    enum ids_verdict verdict;
+    char path[320];
+
+    (void)state;
+
+    memset(&key, 0, sizeof(key));
+    key.src_ip.family = DPI_IP_FAMILY_IPV4;
+    key.dst_ip.family = DPI_IP_FAMILY_IPV4;
+    key.src_ip.v4 = 0x0100000Au;
+    key.dst_ip.v4 = 0x0201A8C0u;
+    key.src_port = 0x9C40u;
+    key.dst_port = 0x0050u;
+    key.protocol = 6;
+
+    snprintf(path, sizeof(path), "%s/verdict.rules", s_dir);
+    cfg.rules_file = path;
+    write_rules("verdict.rules",
+                "alert tcp any any -> any any (msg:\"a\"; content:\"AAA\"; "
+                "sid:6400;)\n"
+                "pass tcp any any -> any 80 (msg:\"p\"; content:\"PPP\"; "
+                "sid:6401;)\n"
+                "drop tcp any any -> any 80 (msg:\"d\"; content:\"DDD\"; "
+                "sid:6402;)\n"
+                "reject tcp any any -> any 8080 (msg:\"r\"; content:\"RRR\"; "
+                "sid:6403;)\n");
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+
+    /* No rule matches: forward */
+    assert_int_equal(ids_engine_inspect_v(0, 51, &key, 0, false, 0x0A000001u,
+                                          0xC0A80102u, 40000, 80, 6, true,
+                                          "HTTP", IDS_APP_UNKNOWN,
+                                          (const uint8_t *)"zzz", 3,
+                                          &verdict), 0);
+    assert_int_equal(verdict, IDS_VERDICT_NONE);
+
+    /* Alert only: detection, still forwarded */
+    assert_int_equal(ids_engine_inspect_v(0, 52, &key, 0, false, 0x0A000001u,
+                                          0xC0A80102u, 40000, 80, 6, true,
+                                          "HTTP", IDS_APP_UNKNOWN,
+                                          (const uint8_t *)"AAA", 3,
+                                          &verdict), 1);
+    assert_int_equal(verdict, IDS_VERDICT_NONE);
+
+    /* pass rule */
+    assert_int_equal(ids_engine_inspect_v(0, 53, &key, 0, false, 0x0A000001u,
+                                          0xC0A80102u, 40000, 80, 6, true,
+                                          "HTTP", IDS_APP_UNKNOWN,
+                                          (const uint8_t *)"PPP", 3,
+                                          &verdict), 1);
+    assert_int_equal(verdict, IDS_VERDICT_PASS);
+
+    /* drop rule, and drop wins when an alert rule matches too */
+    assert_int_equal(ids_engine_inspect_v(0, 54, &key, 0, false, 0x0A000001u,
+                                          0xC0A80102u, 40000, 80, 6, true,
+                                          "HTTP", IDS_APP_UNKNOWN,
+                                          (const uint8_t *)"DDD", 3,
+                                          &verdict), 1);
+    assert_int_equal(verdict, IDS_VERDICT_DROP);
+    assert_int_equal(ids_engine_inspect_v(0, 55, &key, 0, false, 0x0A000001u,
+                                          0xC0A80102u, 40000, 80, 6, true,
+                                          "HTTP", IDS_APP_UNKNOWN,
+                                          (const uint8_t *)"AAADDD", 6,
+                                          &verdict), 2);
+    assert_int_equal(verdict, IDS_VERDICT_DROP);
+
+    /* "reject" blocks like drop (we cannot send a reset) */
+    assert_int_equal(ids_engine_inspect_v(0, 56, &key, 0, false, 0x0A000001u,
+                                          0xC0A80102u, 40000, 8080, 6, true,
+                                          "HTTP", IDS_APP_UNKNOWN,
+                                          (const uint8_t *)"RRR", 3,
+                                          &verdict), 1);
+    assert_int_equal(verdict, IDS_VERDICT_DROP);
+
+    ids_engine_cleanup();
+
+    /* Engine disabled (no rules file): the sensor stays a sensor */
+    cfg.rules_file = NULL;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+    assert_int_equal(ids_engine_inspect_v(0, 57, &key, 0, false, 0x0A000001u,
+                                          0xC0A80102u, 40000, 80, 6, true,
+                                          "HTTP", IDS_APP_UNKNOWN,
+                                          (const uint8_t *)"DDD", 3,
+                                          &verdict), 0);
+    assert_int_equal(verdict, IDS_VERDICT_NONE);
+    ids_engine_cleanup();
+}
+
+/* The old entry point must keep working and stay detection-only. */
+static void test_inspect_without_verdict(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+
+    (void)state;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+    assert_int_equal(ids_engine_inspect(0, 58, NULL, 0, false, 0x0A000001u,
+                                        0xC0A80102u, 40000, 80, 6, true,
+                                        "HTTP", IDS_APP_UNKNOWN,
+                                        (const uint8_t *)"GET /x", 6), 1);
+    ids_engine_cleanup();
+}
+
 static void test_tls_sni_across_segments(void **state)
 {
     struct ids_engine_config cfg = base_config();
@@ -1059,6 +1166,9 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_threshold_limits_alerts, setup,
                                         teardown),
         cmocka_unit_test_setup_teardown(test_rule_capacity, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_verdict, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_inspect_without_verdict, setup,
+                                        teardown),
         cmocka_unit_test_setup_teardown(test_alert_enrichment, setup,
                                         teardown),
         cmocka_unit_test_setup_teardown(test_alert_enrichment_dns_tls, setup,

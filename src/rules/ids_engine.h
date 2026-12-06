@@ -156,6 +156,26 @@ int ids_engine_inspect(uint32_t worker, uint64_t flow_id,
  */
 int ids_engine_reload(void);
 
+/**
+ * @brief Inspect one payload and report the decision
+ *
+ * Same work as ids_engine_inspect(), plus the strongest action any matching
+ * rule asked for. IDS_VERDICT_NONE means "nothing matched, forward it" - the
+ * default when the engine is disabled, so a caller that ignores the verdict
+ * keeps pure sensor behaviour.
+ *
+ * @param verdict Out-parameter, may be NULL
+ * @return number of alerts emitted
+ */
+int ids_engine_inspect_v(uint32_t worker, uint64_t flow_id,
+                         const struct flow_key *key, uint32_t tcp_seq,
+                         bool has_seq, uint32_t src_ip, uint32_t dst_ip,
+                         uint16_t src_port, uint16_t dst_port,
+                         uint8_t ip_proto, bool to_server,
+                         const char *app_name, enum ids_app_proto app_proto,
+                         const uint8_t *payload, size_t len,
+                         enum ids_verdict *verdict);
+
 /** @brief Snapshot the counters */
 void ids_engine_get_stats(struct ids_engine_stats *out);
 

@@ -47,6 +47,7 @@ struct ids_rule {
     uint32_t rev;
     char msg[IDS_MSG_LEN];
     uint8_t severity;
+    uint8_t action;                 /**< enum ids_action */
     uint8_t app_proto;              /**< IDS_RULE_APP_* */
     uint8_t ip_proto;               /**< 6/17/1, 0 = any */
     uint8_t dir;
@@ -586,6 +587,15 @@ static bool parse_header(const char *text, struct ids_rule *rule,
     if (strcmp(action, "alert") != 0 && strcmp(action, "drop") != 0 &&
         strcmp(action, "reject") != 0 && strcmp(action, "pass") != 0) {
         return false;
+    }
+    /* "reject" needs a reset to be sent, which a passive engine cannot do;
+     * treating it as drop is the conservative reading (it blocks). */
+    if (strcmp(action, "drop") == 0 || strcmp(action, "reject") == 0) {
+        rule->action = IDS_ACTION_DROP;
+    } else if (strcmp(action, "pass") == 0) {
+        rule->action = IDS_ACTION_PASS;
+    } else {
+        rule->action = IDS_ACTION_ALERT;
     }
     /* Suricata accepts "<proto>-pkt" / "<proto>-stream" (packet vs stream
      * inspection); we only see packets, so both map to the L4 protocol. */
@@ -3180,6 +3190,7 @@ static void report(struct match_ctx *m, uint32_t rule_idx,
     m->out[m->found].sid = rule->sid;
     m->out[m->found].rev = rule->rev;
     m->out[m->found].severity = rule->severity;
+    m->out[m->found].action = rule->action;
     m->out[m->found].msg = rule->msg;
     m->out[m->found].threshold =
         rule->has_threshold ? &rule->threshold : NULL;

@@ -80,6 +80,20 @@ extern "C" {
 #define IDS_RULE_APP_SSH        7
 #define IDS_RULE_APP_DCERPC     8
 
+/** What a rule says to do with the packet */
+enum ids_action {
+    IDS_ACTION_ALERT = 0,   /**< Report it (detection only) */
+    IDS_ACTION_PASS,        /**< Allow and stop caring about the flow */
+    IDS_ACTION_DROP,        /**< Block it */
+};
+
+/** What the engine decides for one payload (ordered by severity) */
+enum ids_verdict {
+    IDS_VERDICT_NONE = 0,   /**< Nothing matched: forward */
+    IDS_VERDICT_PASS,       /**< A pass rule matched: forward, stop alerting */
+    IDS_VERDICT_DROP,       /**< A drop rule matched: do not forward */
+};
+
 /* Rule severity (Snort classtype priority order) */
 #define IDS_SEV_HIGH            1
 #define IDS_SEV_MEDIUM          2
@@ -232,6 +246,7 @@ struct ids_match_hit {
     uint32_t sid;
     uint32_t rev;
     uint8_t severity;
+    uint8_t action;         /**< enum ids_action */
     const char *msg;        /**< Points into the rule set (stable) */
     /** Alert-rate policy, NULL when the rule has none (the common case) */
     const struct ids_threshold *threshold;
