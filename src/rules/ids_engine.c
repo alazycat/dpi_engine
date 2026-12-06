@@ -72,6 +72,8 @@ struct ids_engine_gen {
     /* Chains interrupted by a segment boundary, per slot x direction */
     struct ids_chain_pending *pending;
     uint32_t *pending_count;
+    /* Per slot x direction: the HTTP facts of the last message seen */
+    struct ids_flow_facts *facts;
     uint32_t slots;
     uint64_t epoch;
 };
@@ -97,6 +99,30 @@ static struct output_sink *g_sink;
 static struct ids_engine_stats g_stats;
 static uint32_t g_workers;
 static struct ids_dedup_slot *g_dedup;      /**< workers x slots */
+
+/**
+ * What an alert can say about the flow beyond the five-tuple.
+ *
+ * Copied out of the app-layer buffers when a message is parsed, because a rule
+ * that fires on the *raw* bytes (most of them) has no buffers in hand at alert
+ * time - and the provider's own buffers may be gone by then. Bounded on
+ * purpose: an alert is a record, not a packet capture.
+ */
+#define IDS_FACT_METHOD         16
+#define IDS_FACT_URI            128
+#define IDS_FACT_HOST           64
+#define IDS_FACT_UA             64
+#define IDS_FACT_STATUS         8
+
+struct ids_flow_facts {
+    bool valid;
+    char method[IDS_FACT_METHOD];
+    char uri[IDS_FACT_URI];
+    char host[IDS_FACT_HOST];
+    char user_agent[IDS_FACT_UA];
+    char status[IDS_FACT_STATUS];
+    char content_type[IDS_FACT_UA];
+};
 
 /* What a reload needs to rebuild an identical-but-new generation */
 static char g_rules_path[512];
@@ -171,7 +197,9 @@ static void ip_to_str(uint32_t ip, char *buf, size_t size)
 static void alert_json(char *buf, size_t size, uint64_t flow_id,
                        uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
                        uint16_t dst_port, uint8_t ip_proto, bool to_server,
-                       const char *app_name, const struct ids_match_hit *hit)
+                       const char *app_name, const struct ids_match_hit *hit,
+                       const struct ids_flow_facts *facts, size_t pkt_size,
+                       size_t stream_offset)
 {
     struct timespec ts;
     struct tm tm;
@@ -179,7 +207,9 @@ static void alert_json(char *buf, size_t size, uint64_t flow_id,
     char dst[64];
     char app[64];
     char msg[IDS_MSG_LEN * 2];
+    char ctx[768];
     int n;
+    size_t used = 0;
 
     clock_gettime(CLOCK_REALTIME, &ts);
     if (gmtime_r(&ts.tv_sec, &tm) == NULL) {
@@ -190,18 +220,48 @@ static void alert_json(char *buf, size_t size, uint64_t flow_id,
     dpi_json_escape(app_name != NULL ? app_name : "", app, sizeof(app));
     dpi_json_escape(hit->msg, msg, sizeof(msg));
 
+    /* Context is appended only when it exists: a plain TCP rule must not
+     * carry empty HTTP fields that a collector would have to filter. */
+    ctx[0] = '\0';
+    if (facts != NULL && facts->valid) {
+        char f_method[IDS_FACT_METHOD * 2] = "";
+        char f_uri[IDS_FACT_URI * 2] = "";
+        char f_host[IDS_FACT_HOST * 2] = "";
+        char f_ua[IDS_FACT_UA * 2] = "";
+        char f_ct[IDS_FACT_UA * 2] = "";
+
+        dpi_json_escape(facts->method, f_method, sizeof(f_method));
+        dpi_json_escape(facts->uri, f_uri, sizeof(f_uri));
+        dpi_json_escape(facts->host, f_host, sizeof(f_host));
+        dpi_json_escape(facts->user_agent, f_ua, sizeof(f_ua));
+        dpi_json_escape(facts->content_type, f_ct, sizeof(f_ct));
+        used = (size_t)snprintf(ctx, sizeof(ctx),
+                                ",\"http\":{\"method\":\"%s\","
+                                "\"uri\":\"%s\",\"host\":\"%s\","
+                                "\"user_agent\":\"%s\",\"status\":%u,"
+                                "\"content_type\":\"%s\"}",
+                                f_method, f_uri, f_host, f_ua,
+                                (unsigned)strtoul(facts->status, NULL, 10),
+                                f_ct);
+        if (used >= sizeof(ctx)) {
+            ctx[0] = '\0';             /* did not fit: drop the whole block */
+            used = 0;
+        }
+    }
+
     n = snprintf(buf, size,
                  "{\"ts\":\"%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ\","
                  "\"event\":\"ids_alert\",\"flow_id\":%llu,"
                  "\"sid\":%u,\"rev\":%u,\"msg\":\"%s\",\"severity\":%u,"
                  "\"proto\":%u,\"src\":\"%s\",\"src_port\":%u,"
                  "\"dst\":\"%s\",\"dst_port\":%u,\"dir\":\"%s\","
-                 "\"app\":\"%s\"}",
+                 "\"app\":\"%s\",\"pkt_size\":%zu,\"stream_offset\":%zu%s}",
                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
                  tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000000,
                  (unsigned long long)flow_id, hit->sid, hit->rev, msg,
                  hit->severity, (unsigned)ip_proto, src, (unsigned)src_port,
-                 dst, (unsigned)dst_port, to_server ? "c2s" : "s2c", app);
+                 dst, (unsigned)dst_port, to_server ? "c2s" : "s2c", app,
+                 pkt_size, stream_offset, ctx);
     if (n < 0 || (size_t)n >= size) {
         buf[0] = '\0';
     }
@@ -225,6 +285,9 @@ static void slot_reused(void *user, uint32_t slot)
 
     if (gen == NULL) {
         return;
+    }
+    if (gen->facts != NULL && slot < gen->slots) {
+        memset(&gen->facts[(size_t)slot * 2u], 0, 2u * sizeof(*gen->facts));
     }
     /* Chains that belonged to the previous flow must not continue into the
      * next one */
@@ -375,6 +438,7 @@ static struct ids_engine_gen *build_generation(struct ids_load_stats *out_stats)
         }
         /* A recycled slot must not hand its parser state to the next flow */
         gen->slots = ids_stream_slot_count(gen->stream);
+        gen->facts = calloc((size_t)gen->slots * 2u, sizeof(*gen->facts));
         gen->pending = calloc((size_t)gen->slots * 2u * IDS_CHAIN_PENDING,
                               sizeof(*gen->pending));
         gen->pending_count = calloc((size_t)gen->slots * 2u,
@@ -413,6 +477,7 @@ static void free_generation(struct ids_engine_gen *gen)
     ids_stream_destroy(gen->stream);
     free(gen->pending);
     free(gen->pending_count);
+    free(gen->facts);
     if (gen->pools != NULL) {
         for (i = 0; i < gen->pool_count; i++) {
             free(gen->pools[i].mem);
@@ -658,6 +723,48 @@ struct match_job {
 };
 
 /** Run the rule set over one buffer and emit at most one alert per rule */
+/** Copy a buffer field into a fixed string (truncated, always terminated) */
+static void fact_copy(char *dst, size_t cap, const struct ids_buffer_set *set,
+                      uint8_t which)
+{
+    const uint8_t *bytes;
+    size_t len;
+
+    dst[0] = '\0';
+    if (set == NULL || cap == 0) {
+        return;
+    }
+    bytes = ids_buffer_at(set, which, &len);
+    if (bytes == NULL || len == 0) {
+        return;
+    }
+    if (len >= cap) {
+        len = cap - 1;
+    }
+    memcpy(dst, bytes, len);
+    dst[len] = '\0';
+}
+
+/** Refresh the flow facts from a message's buffers (app-layer pass) */
+static void facts_update(struct ids_flow_facts *facts,
+                         const struct ids_buffer_set *set)
+{
+    if (facts == NULL || set == NULL) {
+        return;
+    }
+    fact_copy(facts->method, sizeof(facts->method), set, IDS_BUF_HTTP_METHOD);
+    fact_copy(facts->uri, sizeof(facts->uri), set, IDS_BUF_HTTP_URI);
+    fact_copy(facts->host, sizeof(facts->host), set, IDS_BUF_HTTP_HOST);
+    fact_copy(facts->user_agent, sizeof(facts->user_agent), set,
+              IDS_BUF_HTTP_UA);
+    fact_copy(facts->status, sizeof(facts->status), set,
+              IDS_BUF_HTTP_STAT_CODE);
+    fact_copy(facts->content_type, sizeof(facts->content_type), set,
+              IDS_BUF_HTTP_CONTENT_TYPE);
+    facts->valid = facts->method[0] != '\0' || facts->uri[0] != '\0' ||
+                   facts->host[0] != '\0';
+}
+
 static uint64_t now_ms(void)
 {
     struct timespec ts;
@@ -746,6 +853,8 @@ static int run_match_buffers(const struct match_job *job, const uint8_t *payload
 {
     struct ids_match_hit hits[IDS_MAX_ALERTS];
     struct ids_packet pkt;
+    struct ids_flow_facts local_facts;
+    const struct ids_flow_facts *facts_used = NULL;
     int matched;
     int i;
     int emitted = 0;
@@ -783,6 +892,30 @@ static int run_match_buffers(const struct match_job *job, const uint8_t *payload
     if (matched <= 0) {
         return 0;
     }
+
+    /* App-layer pass: the buffers in hand are the freshest context. Raw pass:
+     * fall back to the facts captured when the message was parsed. */
+    {
+        const struct ids_flow_facts *facts = NULL;
+
+        if (buffers != NULL) {
+            memset(&local_facts, 0, sizeof(local_facts));
+            facts_update(&local_facts, buffers);
+            if (local_facts.valid) {
+                facts = &local_facts;
+            }
+        }
+        if (facts == NULL && g_gen != NULL && g_gen->facts != NULL &&
+            job->stream_slot != UINT32_MAX && job->stream_slot < g_gen->slots) {
+            size_t slot_dir = (size_t)job->stream_slot * 2u +
+                              (job->to_server ? 0u : 1u);
+
+            if (g_gen->facts[slot_dir].valid) {
+                facts = &g_gen->facts[slot_dir];
+            }
+        }
+        facts_used = facts;
+    }
     for (i = 0; i < matched; i++) {
         char line[512];
 
@@ -802,7 +935,8 @@ static int run_match_buffers(const struct match_job *job, const uint8_t *payload
         }
         alert_json(line, sizeof(line), job->flow_id, job->src_ip,
                    job->dst_ip, job->src_port, job->dst_port, job->ip_proto,
-                   job->to_server, job->app_name, &hits[i]);
+                   job->to_server, job->app_name, &hits[i], facts_used, len,
+                   stream_offset);
         if (line[0] == '\0') {
             continue;
         }
@@ -822,6 +956,15 @@ static int emit_match(void *user, const struct ids_buffer_set *set)
     struct match_job *job = user;
 
     g_stats.app_sets++;
+    /* Keep what the alert will want later: the rule that fires may well be
+     * a raw-content one, evaluated in a pass that has no buffers. */
+    if (g_gen != NULL && g_gen->facts != NULL &&
+        job->stream_slot != UINT32_MAX && job->stream_slot < g_gen->slots) {
+        size_t slot_dir = (size_t)job->stream_slot * 2u +
+                          (job->to_server ? 0u : 1u);
+
+        facts_update(&g_gen->facts[slot_dir], set);
+    }
     job->alerts += run_match_buffers(job, NULL, 0, 0, set);
     return 0;
 }

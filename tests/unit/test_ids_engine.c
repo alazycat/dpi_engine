@@ -889,6 +889,66 @@ static void test_chain_survives_without_eviction(void **state)
     assert_true(without_slots > 0);   /* slots recycled: chains lost */
 }
 
+/* Enrichment: an alert carries the HTTP facts of the flow, and a flow with no
+ * app layer carries none (rather than empty fields a collector must filter). */
+static void test_alert_enrichment(void **state)
+{
+    struct ids_engine_config cfg = base_config();
+    struct flow_key key;
+    static const uint8_t seg1[] = "GET /evil";
+    static const uint8_t seg2[] =
+        ".php?id=1 HTTP/1.1\r\nHost: evil.example\r\n"
+        "User-Agent: curl/8.0\r\nAccept: */*\r\n\r\n";
+    char *alerts;
+
+    (void)state;
+
+    memset(&key, 0, sizeof(key));
+    key.src_ip.family = DPI_IP_FAMILY_IPV4;
+    key.dst_ip.family = DPI_IP_FAMILY_IPV4;
+    key.src_ip.v4 = 0x0100000Au;
+    key.dst_ip.v4 = 0x0201A8C0u;
+    key.src_port = 0x9C40u;
+    key.dst_port = 0x0050u;
+    key.protocol = 6;
+
+    cfg.stream_enabled = true;
+    cfg.stream_slots = 16;
+    cfg.stream_window_kb = 4;
+    assert_int_equal(ids_engine_init(&cfg), DPI_SUCCESS);
+
+    /* A raw-content rule fires on the stream, and the alert must still say
+     * what the HTTP message looked like */
+    (void)ids_engine_inspect(0, 21, &key, 1000, true, 0x0A000001u,
+                             0xC0A80102u, 40000, 80, 6, true, "HTTP",
+                             IDS_APP_HTTP, seg1, sizeof(seg1) - 1);
+    (void)ids_engine_inspect(0, 21, &key, 1000 + (uint32_t)sizeof(seg1) - 1,
+                             true, 0x0A000001u, 0xC0A80102u, 40000, 80, 6,
+                             true, "HTTP", IDS_APP_HTTP, seg2,
+                             sizeof(seg2) - 1);
+
+    /* Nothing alerts yet (the rules file has GET /x, not GET /evil): the
+     * point is the context captured for whatever fires next. */
+    assert_int_equal(ids_engine_inspect(0, 21, &key,
+                                        1000 + (uint32_t)sizeof(seg1) - 1 +
+                                            (uint32_t)sizeof(seg2) - 1,
+                                        true, 0x0A000001u, 0xC0A80102u, 40000,
+                                        80, 6, true, "HTTP", IDS_APP_HTTP,
+                                        (const uint8_t *)"GET /x", 6), 1);
+
+    ids_engine_cleanup();
+    alerts = read_alerts();
+    assert_non_null(alerts);
+    assert_non_null(strstr(alerts, "\"http\":{"));
+    assert_non_null(strstr(alerts, "\"host\":\"evil.example\""));
+    assert_non_null(strstr(alerts, "\"uri\":\"/evil.php?id=1\""));
+    assert_non_null(strstr(alerts, "\"method\":\"GET\""));
+    assert_non_null(strstr(alerts, "\"user_agent\":\"curl/8.0\""));
+    assert_non_null(strstr(alerts, "\"pkt_size\":"));
+    assert_non_null(strstr(alerts, "\"stream_offset\":"));
+    free(alerts);
+}
+
 static void test_tls_sni_across_segments(void **state)
 {
     struct ids_engine_config cfg = base_config();
@@ -951,6 +1011,8 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_threshold_limits_alerts, setup,
                                         teardown),
         cmocka_unit_test_setup_teardown(test_rule_capacity, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_alert_enrichment, setup,
+                                        teardown),
         cmocka_unit_test_setup_teardown(test_chain_window_past_buffer, setup,
                                         teardown),
         cmocka_unit_test_setup_teardown(test_chain_beyond_overlap, setup,

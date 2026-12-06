@@ -1122,6 +1122,54 @@ struct ids_chain_pending {
 最后一行现在是**断言**而不是缺陷：槽位回收 ⇒ 该流的续接必须一起丢弃，
 否则上一条流的链会延续到下一条流（`test_chain_survives_without_eviction`）。
 
+## 25. 能力面：告警富化
+
+告警原先只有 sid/msg/五元组 + app。回溯一个事件时，最需要的是"这条流当时在干什么"。
+
+### 25.1 两类 pass，两种取数
+
+| pass | 手上有什么 | 告警上下文来源 |
+|------|-----------|----------------|
+| 应用层（provider emit） | 本条消息的缓冲集 | 直接从缓冲集读 |
+| 原始（raw） | 只有字节 | 回退到**消息解析时抓下来的流事实** |
+
+绝大多数 ET 规则是 raw content，落在第二类。所以引擎在 `emit_match()`
+（provider 把缓冲集交回来时）把 HTTP 事实拷进一个每槽位每方向的小结构：
+
+```c
+struct ids_flow_facts {          /* 有界：告警是记录，不是抓包 */
+    bool valid;
+    char method[16], uri[128], host[64], user_agent[64],
+         status[8], content_type[64];
+};
+```
+
+槽位回收时清零（与续接表同一处），上一条流的上下文不会挂到下一条流上。
+
+### 25.2 输出
+
+新增字段都**只在有值时出现**（采集端不需要过滤空值）：
+
+```json
+{"ts":"...","event":"ids_alert","flow_id":21,"sid":1000,...,"app":"HTTP",
+ "pkt_size":6,"stream_offset":34,
+ "http":{"method":"GET","uri":"/evil.php?id=1","host":"evil.example",
+         "user_agent":"curl/8.0","status":0,"content_type":""}}
+```
+
+`pkt_size` / `stream_offset` 是**这条告警对应的切片**大小与其在流中的绝对偏移——
+配合 `sid` 与 `flow_id`，可以定位到具体位置而不必存包。
+
+所有字符串走 `dpi_json_escape`；上下文块整体超出缓冲时**整块丢弃**，不产生
+半截 JSON。
+
+### 25.3 测试
+
+| 测试 | 内容 |
+|------|------|
+| `test_ids_engine::test_alert_enrichment` | 先用 HTTP 消息让引擎抓到事实，再让一条 **raw** 规则命中，断言告警里带 host/uri/method/user_agent 和 pkt_size/stream_offset |
+| `integration_ids_rules`（增强） | 每一行告警都必须能被 `json.loads` 解析，且含 `event`/`sid`/`pkt_size`/`stream_offset` |
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

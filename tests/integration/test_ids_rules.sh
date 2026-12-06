@@ -92,6 +92,23 @@ check "wrong-port rule stayed silent" \
 check "alert carries flow identity" "printf '%s' \"\$ALERTS\" | grep -q '\"flow_id\":'"
 check "alert carries direction and app" \
       "printf '%s' \"\$ALERTS\" | grep -q '\"dir\":\"c2s\".*\"app\":\"HTTP\"'"
+
+# The alert is a JSON document a collector parses: every line must load, and
+# the envelope fields must be there (the http block is optional by design).
+check "every alert line is valid JSON" \
+      "printf '%s' \"\$ALERTS\" | python3 -c '
+import json,sys
+n=0
+for line in sys.stdin:
+    line=line.strip()
+    if not line:
+        continue
+    doc=json.loads(line)
+    assert doc.get(\"event\")==\"ids_alert\", doc
+    assert isinstance(doc.get(\"sid\"), int), doc
+    assert \"pkt_size\" in doc and \"stream_offset\" in doc, doc
+    n+=1
+sys.exit(0 if n else 1)'"
 check "replay summary counts alerts" \
       "grep -q 'ids: 3 alert(s) from 3 rule(s)' '$WORK/replay.log'"
 
