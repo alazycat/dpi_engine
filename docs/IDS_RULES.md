@@ -1532,16 +1532,28 @@ WSL 可以直接以 root 运行，`net_af_packet` PMD 也不需要 IOMMU、不�
 | 注入用固定 seq=1000 | 重组器当重传丢弃（改累积 seq） |
 | file-prefix 固定 | 第二次启动 EAL 冲突（改每轮唯一） |
 
-### 33.2 打开的新问题（比脚本本身更重要）
+### 33.2 打开的新问题：在线注入不被 IDS 看见（已缩小范围）
 
-同样的帧：**离线 `pcap_replay` 能命中**（`protocols: HTTP=2`、告警 1 条），
-**在线注入却完全不被 IDS 看见**（`dpi_main` worker 侧 `packets_processed` 计数不增）。
+现象：同一份帧，**离线 `pcap_replay` 命中**（`protocols: HTTP=2`、产生告警），
+**在线注入（veth → af_packet → `dpi_main`）不产生告警**，而帧确实被收下并转发
+（egress 侧抓得到）。
 
-已排除：帧内容（同一份字节）、规则（同一份规则）、端口（egress 抓到了帧）。
-剩下的差异在**在线路径如何把 mbuf 喂进流水线**（af_packet PMD 的 headroom/offload、
-或 `dpi_packet_process` 对 live mbuf 的解析），需要单独定位。
+已用临时探针（`dpi_packet_process` 返回码 + `dpi_mbuf_parse` 字段）缩小范围：
 
-这正是"先做验证"的价值：它没有证明 IPS 就绪，而是**证明了一条从未被测到的路径有分歧**。
+| 观察 | 结论 |
+|------|------|
+| 失败帧全是 `eth_type=0x86dd`、`l4=58` | veth 自身的 IPv6 ND/RS 噪声，`dpi_packet_process` 返回 `1000`（`-DPI_EINVAL`），与测试无关 |
+| 注入的 IPv4 帧不出现在失败列表里 | 它们 `rc=0`，**确实进了流水线** |
+| 单包注入（无握手） | nDPI 不判定 HTTP ⇒ `protocol_detected` 为假 ⇒ `flow_entry_inspect_ids()` 根本不调用（符合设计，不是缺陷） |
+| 带完整握手（SYN/SYN-ACK/ACK/GET/200）在线注入 | **仍然没有告警**，与离线回放同一份帧的结果相反 |
+
+所以差异落在"在线 mbuf → 解析 → nDPI 判定"这一段，而不是帧内容、规则或端口。
+
+**下一步定位**（已留好钩子，一次运行即可）：在 `dpi_flow.c` 里对 live 路径统计
+`protocol_detected` 与 `flow_entry_inspect_ids()` 的调用次数，和离线跑同一份 pcap 的
+计数对比——如果在线路径 `protocol_detected` 一直为假，则问题在 nDPI 看到的载荷
+（af_packet 的 `data_off=128` 与 headroom 处理）；如果为真但没调用，则问题在
+`dpi_flow` 的分支条件。
 
 ## 8. 后续
 

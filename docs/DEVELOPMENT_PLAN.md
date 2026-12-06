@@ -1621,9 +1621,11 @@ IPS 真的生效；本机无 root，脚本以 **退出码 77 跳过**（meson �
 不足（af_packet 需 2016 B）、应用参数未放到 `--` 之后、注入 seq 非累积、
 file-prefix 未按轮唯一。
 
-**发现的新问题**：同一份帧在 `pcap_replay`（离线）命中 HTTP 并告警，在 `dpi_main`
-（在线 af_packet）却完全不被 IDS 看见——在线路径喂 mbuf 的方式与离线不同，
-待定位。这是本轮最有价值的产出。
+**发现的新问题（已缩小范围）**：同一份帧离线命中 HTTP 并告警，在线注入却不告警。
+临时探针确认：失败帧全是 veth 自身的 IPv6 噪声（`-DPI_EINVAL`，无关）；
+注入的 IPv4 帧 `rc=0` 确实进了流水线；单包无握手时 nDPI 不判定（符合设计）；
+**带完整握手在线注入仍不告警**。差异落在"在线 mbuf → nDPI 判定"这一段，
+已留好定位钩子（统计 `protocol_detected` 与 `flow_entry_inspect_ids()` 调用次数）。
 
 ---
 
