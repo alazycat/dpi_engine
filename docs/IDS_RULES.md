@@ -1458,6 +1458,48 @@ $ sudo -n true               → a password is required
 但测的是错的东西。改成累积序号后才看到真实行为，也才发现"off 只丢一个包"的
 预期本身是错的。
 
+## 32. 双口验证脚本（需 root，本机跳过）
+
+`tests/integration/test_ids_ips_inline.sh`：在**有 root 和两个端口**的机器上
+证明 IPS 真的生效；本机（无 root）以退出码 77 跳过，meson 显示 `Skipped: 1`
+而不是失败——把"需要硬件"这件事留在流水线里，而不是藏起来。
+
+### 32.1 拓扑
+
+```
+注入(python) →  veth-a  [DPDK ingress]  dpi_main  [DPDK egress]  veth-b  → 抓取(python)
+```
+
+用 `net_af_packet` PMD（不需要 IOMMU、不需要绑设备），所以只要有 root 和 `iproute2`
+就能跑；真实网卡用环境变量指定：
+
+```
+DPI_IPS_INGRESS=eth1 DPI_IPS_INGRESS_PEER=eth1 \
+DPI_IPS_EGRESS=eth2  DPI_IPS_EGRESS_PEER=eth2 \
+tests/integration/test_ids_ips_inline.sh [build_dir]
+```
+
+### 32.2 四组断言
+
+| 组 | 场景 | 断言 |
+|----|------|------|
+| A | `ips.enabled = false` | 匹配 drop 规则的包**也不出现在对端**（旁路不转发，这是默认安全） |
+| B | 内联 + drop 规则 | 不匹配的包**出现在对端**（frames=1） |
+| C | 同上，随后发不匹配的包 | 对端帧数**不增加**（粘性阻断）+ 日志 `blocked flows 1` |
+| D | `reset_on_reject = true` | 对端出现 **TCP RST**（`rst=1`） |
+
+### 32.3 与其它测试的分工
+
+| 层 | 覆盖者 |
+|----|--------|
+| 判决取值/优先级 | `test_ids_engine`（21 例） |
+| 策略门控 / fail-open / RST 组包 | `test_ips_policy`（7 例） |
+| 粘性流阻断（真实流表） | `integration_ids_ips_dryrun`（干跑，5 断言） |
+| **真实转发 / 真实 RST 上线** | **本脚本（需硬件）** |
+
+前四层都能在无特权环境跑；只有最后一层需要真环境，这就是为什么它被单独写成脚本
+并且默认跳过。
+
 ## 8. 后续
 
 1. 文件扫描 stage（§5）：把五元组/方向带进 `scan_file_ctx`，对还原后的

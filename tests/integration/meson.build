@@ -26,6 +26,16 @@ test('integration_file_scan_sandbox',
   is_parallel: false,
 )
 
+# Needs root and two ports; exits 77 (skip) everywhere else, which is how the
+# requirement stays visible instead of failing a developer build.
+test('integration_ids_ips_inline',
+  find_program('test_ids_ips_inline.sh'),
+  args: [meson.global_build_root()],
+  env: integration_env,
+  timeout: 300,
+  is_parallel: false,
+)
+
 test('integration_ids_ips_dryrun',
   find_program('test_ids_ips_dryrun.sh'),
   args: [meson.global_build_root()],
