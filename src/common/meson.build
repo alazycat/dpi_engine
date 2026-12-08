@@ -9,4 +9,5 @@ common_sources = files(
   'hash.c',
   'file_compress.c',
   'output_sink.c',
+  'dpi_ac.c',
 )

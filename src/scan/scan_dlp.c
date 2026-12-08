@@ -12,7 +12,7 @@
  *   bounded and a regex engine would only add backtracking risk.
  * - Literal patterns (operator keywords, PEM headers, password keys,
  *   cloud key prefixes) all go into ONE Aho-Corasick automaton
- *   (scan_ac.h), so the cost is one pass over the buffer no matter how
+ *   (dpi_ac.h), so the cost is one pass over the buffer no matter how
  *   many patterns are configured. Measured before/after: 1000 keywords
  *   on a 4 MiB file went from 1172 ms to a single-digit millisecond
  *   range (tests/perf/test_perf_dlp.c).
@@ -30,7 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "scan_ac.h"
+#include "common/dpi_ac.h"
 #include "scan_dlp.h"
 #include "common/log.h"
 #include "common/utils.h"
@@ -111,7 +111,7 @@ struct dlp_state {
     uint32_t enabled_mask;
     char keywords[SCAN_DLP_KEYWORD_MAX][SCAN_DLP_KEYWORD_LEN];
     uint32_t keyword_count;
-    struct scan_ac *ac;                 /**< all literal patterns, one pass */
+    struct dpi_ac *ac;                 /**< all literal patterns, one pass */
     struct dlp_lit_slot lit[DLP_LIT_MAX];
     uint32_t lit_count;
     uint32_t max_bytes;
@@ -183,7 +183,7 @@ static bool boundary_ok(const uint8_t *buf, size_t len, size_t start,
 }
 
 /* ============================================================================
- * Literal Matchers (one Aho-Corasick pass, see scan_ac.h)
+ * Literal Matchers (one Aho-Corasick pass, see dpi_ac.h)
  * ============================================================================ */
 
 /* Built-in literal pattern sets. Groups are appended to the pattern array
@@ -309,7 +309,7 @@ static bool dlp_lit_match(void *user, uint32_t pattern, size_t end)
     return h->total < h->budget;
 }
 
-/** Deadline hook: called by the automaton every SCAN_AC_POLL_STEP bytes */
+/** Deadline hook: called by the automaton every DPI_AC_POLL_STEP bytes */
 static bool dlp_lit_poll(void *user)
 {
     struct dlp_lit_hits *h = user;
@@ -328,7 +328,7 @@ static bool dlp_lit_poll(void *user)
 static void dlp_literal_pass(const uint8_t *buf, size_t len,
                              uint64_t deadline_us, struct dlp_lit_hits *h)
 {
-    struct scan_ac_hooks hooks;
+    struct dpi_ac_hooks hooks;
     bool aborted = false;
 
     memset(h, 0, sizeof(*h));
@@ -345,7 +345,7 @@ static void dlp_literal_pass(const uint8_t *buf, size_t len,
     hooks.on_poll = dlp_lit_poll;
     hooks.user = h;
 
-    (void)scan_ac_scan(s_state.ac, buf, len, &hooks, &aborted);
+    (void)dpi_ac_scan(s_state.ac, buf, len, &hooks, &aborted);
 
     if (h->timed_out) {
         s_stats.timeouts++;
@@ -861,7 +861,7 @@ static int build_literals(void)
     uint32_t n = 0;
     uint32_t i;
 
-    scan_ac_free(s_state.ac);
+    dpi_ac_free(s_state.ac);
     s_state.ac = NULL;
     s_state.lit_count = 0;
 
@@ -906,7 +906,7 @@ static int build_literals(void)
         return -DPI_EINVAL;
     }
 
-    s_state.ac = scan_ac_build(patterns, n);
+    s_state.ac = dpi_ac_build(patterns, n);
     if (s_state.ac == NULL) {
         return -DPI_ENOMEM;
     }
@@ -968,7 +968,7 @@ int scan_dlp_init(const struct scan_dlp_config *cfg)
 
 void scan_dlp_cleanup(void)
 {
-    scan_ac_free(s_state.ac);
+    dpi_ac_free(s_state.ac);
     memset(&s_state, 0, sizeof(s_state));
 }
 

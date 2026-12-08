@@ -164,7 +164,7 @@ fuzz 进程需要 `rte_eal_init`（hugepage/root）。现由
 [fuzz] meta: Redis      chunks=1 state=1 type=0 json=80
 ```
 
-### `fuzz_scan_ac`
+### `fuzz_dpi_ac`（原 `fuzz_scan_ac`，2026-12-08 迁移改名）
 
 输入按 NUL 切分为「模式表 + 干草堆」（空模式终止列表），同时覆盖建表
 （字母表压缩/trie/失败链/边布局）与扫描。除崩溃外校验语义不变量：每个

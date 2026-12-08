@@ -19,8 +19,8 @@
  * deviations.
  *
  * Layering: this module is pure text/bytes (no logging, no I/O beyond
- * reading the rule file) and depends only on scan_ac, so it can be tested
- * and fuzzed standalone.
+ * reading the rule file) and depends only on common/dpi_ac, so it can be
+ * tested and fuzzed standalone.
  */
 
 #ifndef IDS_RULE_H

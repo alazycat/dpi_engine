@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-3.0
  * Copyright (C) 2026 DPI Engine Authors
  *
- * fuzz_scan_ac.c - Fuzz target for the Aho-Corasick matcher
+ * fuzz_dpi_ac.c - Fuzz target for the Aho-Corasick matcher
  *
  * The input is split into a NUL-separated pattern list and a haystack:
  *
@@ -23,7 +23,7 @@
 #include <string.h>
 
 #include "fuzz_driver.h"
-#include "scan/scan_ac.h"
+#include "common/dpi_ac.h"
 #include "common/utils.h"
 
 #define MAX_INPUT       (64 * 1024)
@@ -83,8 +83,8 @@ static bool on_match(void *user, uint32_t pattern, size_t end)
 
 int fuzz_one(const uint8_t *data, size_t size)
 {
-    struct scan_ac *ac;
-    struct scan_ac_hooks hooks;
+    struct dpi_ac *ac;
+    struct dpi_ac_hooks hooks;
     struct verify v;
     bool aborted = false;
     size_t count = 0;
@@ -125,7 +125,7 @@ int fuzz_one(const uint8_t *data, size_t size)
         /* No usable pattern: the API must refuse the build, scan nothing */
         const char *bad[] = { "" };
 
-        if (scan_ac_build(bad, 1) != NULL) {
+        if (dpi_ac_build(bad, 1) != NULL) {
             return 1;
         }
         return 0;
@@ -137,7 +137,7 @@ int fuzz_one(const uint8_t *data, size_t size)
         for (i = 0; i < count; i++) {
             patterns[i] = s_patterns[i];
         }
-        ac = scan_ac_build(patterns, count);
+        ac = dpi_ac_build(patterns, count);
     }
     if (ac == NULL) {
         return 0;
@@ -150,16 +150,16 @@ int fuzz_one(const uint8_t *data, size_t size)
     hooks.on_poll = NULL;
     hooks.user = &v;
 
-    (void)scan_ac_scan(ac, hay, hay_len, &hooks, &aborted);
+    (void)dpi_ac_scan(ac, hay, hay_len, &hooks, &aborted);
 
     if (v.bogus != 0) {
         fprintf(stderr, "[fuzz] ac: %zu bogus matches of %zu\n", v.bogus,
                 v.matches);
-        scan_ac_free(ac);
+        dpi_ac_free(ac);
         return 1;
     }
 
-    scan_ac_free(ac);
+    dpi_ac_free(ac);
     return 0;
 }
 

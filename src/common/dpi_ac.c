@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: LGPL-3.0
  * Copyright (C) 2026 DPI Engine Authors
  *
- * scan_ac.c - Aho-Corasick multi-pattern matcher
+ * dpi_ac.c - Aho-Corasick multi-pattern matcher
  *
- * Design notes (see scan_ac.h for the why):
+ * Design notes (see dpi_ac.h for the why):
  *
  * - Alphabet compression: only the bytes that appear in the patterns get
  *   a symbol, everything else maps to one "other" symbol that has no
@@ -22,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "scan_ac.h"
+#include "dpi_ac.h"
 
 #define AC_NO_NODE      0xFFFFFFFFu
 #define AC_NO_PATTERN   0xFFFFFFFFu
@@ -43,7 +43,7 @@ struct ac_edge {
     uint32_t node;
 };
 
-struct scan_ac {
+struct dpi_ac {
     struct ac_node *nodes;
     struct ac_edge *edges;
     uint32_t *out_next;             /**< next pattern ending at the same node */
@@ -63,7 +63,7 @@ static uint8_t fold(uint8_t c)
 
 
 /** Transition by symbol; AC_NO_NODE when the node has no such edge */
-static uint32_t ac_child(const struct scan_ac *ac, uint32_t node, uint16_t sym)
+static uint32_t ac_child(const struct dpi_ac *ac, uint32_t node, uint16_t sym)
 {
     const struct ac_node *n = &ac->nodes[node];
     uint32_t i;
@@ -84,7 +84,7 @@ static uint32_t ac_child(const struct scan_ac *ac, uint32_t node, uint16_t sym)
  * trie degenerates into one chain per pattern and nodes with the same
  * symbol under the root become unreachable after the layout pass.
  */
-static uint32_t ac_trie_child(const struct scan_ac *ac, uint32_t node,
+static uint32_t ac_trie_child(const struct dpi_ac *ac, uint32_t node,
                               uint16_t sym)
 {
     uint32_t child = ac->nodes[node].first;
@@ -103,7 +103,7 @@ static uint32_t ac_trie_child(const struct scan_ac *ac, uint32_t node,
  * transition exists. Failure links of shallower nodes are already final
  * when BFS reaches this node, so the walk terminates.
  */
-static uint32_t ac_goto_build(const struct scan_ac *ac, uint32_t node,
+static uint32_t ac_goto_build(const struct dpi_ac *ac, uint32_t node,
                               uint16_t sym)
 {
     for (;;) {
@@ -120,7 +120,7 @@ static uint32_t ac_goto_build(const struct scan_ac *ac, uint32_t node,
 }
 
 /** Append a child node to @p parent's trie child list, return its index */
-static uint32_t ac_add_child(struct scan_ac *ac, uint32_t parent, uint16_t sym)
+static uint32_t ac_add_child(struct dpi_ac *ac, uint32_t parent, uint16_t sym)
 {
     uint32_t node = ac->node_count++;
 
@@ -143,11 +143,11 @@ static uint32_t ac_add_child(struct scan_ac *ac, uint32_t parent, uint16_t sym)
  * like "|00 01 86 A0|" starts with a NUL, which a C-string interface would
  * read as an empty pattern.
  */
-static struct scan_ac *ac_build(const uint8_t *const *patterns,
+static struct dpi_ac *ac_build(const uint8_t *const *patterns,
                                 const size_t *lens, size_t count,
                                 bool ignore_case)
 {
-    struct scan_ac *ac = NULL;
+    struct dpi_ac *ac = NULL;
     uint16_t rank[256];
     uint32_t *queue = NULL;
     bool used[256] = { false };
@@ -177,7 +177,7 @@ static struct scan_ac *ac_build(const uint8_t *const *patterns,
             used[ignore_case ? fold(c) : c] = true;
         }
     }
-    if (total == 0 || total >= SCAN_AC_MAX_PATTERN_BYTES) {
+    if (total == 0 || total >= DPI_AC_MAX_PATTERN_BYTES) {
         return NULL;
     }
 
@@ -310,16 +310,16 @@ static struct scan_ac *ac_build(const uint8_t *const *patterns,
 
 fail:
     free(queue);
-    scan_ac_free(ac);
+    dpi_ac_free(ac);
     return NULL;
 }
 
-struct scan_ac *scan_ac_build_ex(const char *const *patterns, size_t count,
+struct dpi_ac *dpi_ac_build_ex(const char *const *patterns, size_t count,
                                  bool ignore_case)
 {
     size_t *lens;
     size_t i;
-    struct scan_ac *ac;
+    struct dpi_ac *ac;
 
     if (patterns == NULL || count == 0) {
         return NULL;
@@ -336,7 +336,7 @@ struct scan_ac *scan_ac_build_ex(const char *const *patterns, size_t count,
     return ac;
 }
 
-struct scan_ac *scan_ac_build_bin(const uint8_t *const *patterns,
+struct dpi_ac *dpi_ac_build_bin(const uint8_t *const *patterns,
                                   const size_t *lens, size_t count,
                                   bool ignore_case)
 {
@@ -346,12 +346,12 @@ struct scan_ac *scan_ac_build_bin(const uint8_t *const *patterns,
     return ac_build(patterns, lens, count, ignore_case);
 }
 
-struct scan_ac *scan_ac_build(const char *const *patterns, size_t count)
+struct dpi_ac *dpi_ac_build(const char *const *patterns, size_t count)
 {
-    return scan_ac_build_ex(patterns, count, true);
+    return dpi_ac_build_ex(patterns, count, true);
 }
 
-void scan_ac_free(struct scan_ac *ac)
+void dpi_ac_free(struct dpi_ac *ac)
 {
     if (ac == NULL) {
         return;
@@ -363,15 +363,15 @@ void scan_ac_free(struct scan_ac *ac)
     free(ac);
 }
 
-uint32_t scan_ac_pattern_count(const struct scan_ac *ac)
+uint32_t dpi_ac_pattern_count(const struct dpi_ac *ac)
 {
     return (ac == NULL) ? 0 : ac->count;
 }
 
-size_t scan_ac_scan(const struct scan_ac *ac, const uint8_t *buf, size_t len,
-                    const struct scan_ac_hooks *hooks, bool *aborted)
+size_t dpi_ac_scan(const struct dpi_ac *ac, const uint8_t *buf, size_t len,
+                    const struct dpi_ac_hooks *hooks, bool *aborted)
 {
-    struct scan_ac_scan_state {
+    struct dpi_ac_scan_state {
         size_t matches;
         bool stop;
     } st = { 0, false };
@@ -440,7 +440,7 @@ size_t scan_ac_scan(const struct scan_ac *ac, const uint8_t *buf, size_t len,
         }
 
         if (hooks->on_poll != NULL &&
-            ((i + 1) & (SCAN_AC_POLL_STEP - 1)) == 0 &&
+            ((i + 1) & (DPI_AC_POLL_STEP - 1)) == 0 &&
             !hooks->on_poll(hooks->user)) {
             st.stop = true;
             break;

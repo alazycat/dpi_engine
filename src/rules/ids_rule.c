@@ -28,7 +28,7 @@
 #include <string.h>
 
 #include "ids_rule.h"
-#include "scan/scan_ac.h"
+#include "common/dpi_ac.h"
 #include "ids_pcre.h"
 
 /* ============================================================================
@@ -133,7 +133,7 @@ struct ids_ruleset {
     size_t anchor_pool_cap;
     /* One automaton pair per buffer: a rule anchored in http_uri cannot be
      * found by scanning the raw stream, so each buffer gets its own. */
-    struct scan_ac *ac[IDS_BUF_COUNT][2];   /* [buffer][0=cs, 1=nocase] */
+    struct dpi_ac *ac[IDS_BUF_COUNT][2];   /* [buffer][0=cs, 1=nocase] */
     uint32_t *rule_of[IDS_BUF_COUNT][2];    /* automaton index -> rule */
     uint32_t ac_count[IDS_BUF_COUNT][2];
     const struct ids_vars *vars;    /**< Borrowed; NULL = no variables */
@@ -2145,7 +2145,7 @@ void ids_ruleset_free(struct ids_ruleset *rs)
         for (b = 0; b < IDS_BUF_COUNT; b++) {
             for (c = 0; c < 2; c++) {
                 free(rs->rule_of[b][c]);
-                scan_ac_free(rs->ac[b][c]);
+                dpi_ac_free(rs->ac[b][c]);
             }
         }
     }
@@ -2326,7 +2326,7 @@ int ids_ruleset_build(struct ids_ruleset *rs)
             if (count[b][c] == 0) {
                 continue;
             }
-            rs->ac[b][c] = scan_ac_build_bin(pat[b][c], plen[b][c],
+            rs->ac[b][c] = dpi_ac_build_bin(pat[b][c], plen[b][c],
                                              count[b][c], c == 1);
             if (rs->ac[b][c] == NULL) {
                 ret = DPI_ENOMEM;
@@ -3226,7 +3226,7 @@ int ids_ruleset_match(const struct ids_ruleset *rs, const struct ids_packet *pkt
     uint32_t found_rule[IDS_MAX_ALERTS];
     struct match_ctx m;
     bool aborted = false;
-    struct scan_ac_hooks hooks;
+    struct dpi_ac_hooks hooks;
     uint32_t i;
     unsigned b;
     size_t limit = (max < IDS_MAX_ALERTS) ? max : IDS_MAX_ALERTS;
@@ -3347,7 +3347,7 @@ int ids_ruleset_match(const struct ids_ruleset *rs, const struct ids_packet *pkt
                 continue;
             }
             m.rule_of = rs->rule_of[b][mode];
-            (void)scan_ac_scan(rs->ac[b][mode], bytes, bytes_len, &hooks,
+            (void)dpi_ac_scan(rs->ac[b][mode], bytes, bytes_len, &hooks,
                                &aborted);
         }
     }

@@ -3,7 +3,7 @@
 
 # Post-restore file scan pipeline: consumes restore JSONL completion events,
 # runs detection stages, emits result JSONL. Depends on common (+file_magic
-# in later stages); never on dpdk/ipc/dpi.
+# and rules/ in later stages); never on dpdk/ipc/dpi.
 scan_sources = files(
   'scan_tail.c',
   'scan_queue.c',
@@ -15,6 +15,5 @@ scan_sources = files(
   'scan_unpack.c',
   'scan_ids.c',
   'scan_dlp.c',
-  'scan_ac.c',
   'scan_sandbox.c',
 )
